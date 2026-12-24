@@ -1,0 +1,14 @@
+{
+  "projectName": "HX-200 Bolted Pressure Nozzle Flange (PN40 / 220 C)",
+  "requiredModes": [
+    "ambient_20C",
+    "hydrotest_1p5x_60bar",
+    "operating_40bar_220C"
+  ],
+  "loadTolPermille": 10,
+  "massTolPermille": 20,
+  "heatTolPermille": 10,
+  "reqBucklingSFMilli": 4000,
+  "reqModalFreqMHz": 150000,
+  "minThreadMarginUm": 2000
+}

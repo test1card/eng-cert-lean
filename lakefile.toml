@@ -1,0 +1,6 @@
+name = "eng_cert"
+version = "0.1.0"
+defaultTargets = ["EngCert"]
+
+[[lean_lib]]
+name = "EngCert"
