@@ -14,12 +14,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-REPO_SCRIPTS = Path("/home/vladimir/projects/femis-skill/repo/scripts")
+import os
+
+REPO_SCRIPTS = Path(os.environ.get("FEMIS_SCRIPTS_DIR", "/home/vladimir/projects/femis-skill/repo/scripts"))
 sys.path.insert(0, str(REPO_SCRIPTS))
 import extract_solver  # noqa: E402
 
-KTI2 = Path("/home/vladimir/projects/femis-skill/cryo-k-meter-v2")
-OUT_ROOT = Path("/home/vladimir/projects/femis-skill/eng-cert-lean")
+KTI2 = Path(os.environ.get("KTI2_DIR", "/home/vladimir/projects/femis-skill/cryo-k-meter-v2"))
+OUT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def sha256_file(path: Path) -> str:
