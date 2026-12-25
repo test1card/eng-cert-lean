@@ -96,7 +96,19 @@ def scan_project_dir(
 
     all_files = _walk_files(root)
     step_files = [p for p in all_files if p.suffix.lower() in (".step", ".stp")]
-    selected_step = Path(step_override).resolve() if step_override else (max(step_files, key=lambda p: p.stat().st_size) if step_files else None)
+    # P1-2 fix: NEVER silently guess the largest STEP file when multiple STEP candidates exist!
+    if step_override:
+        selected_step = Path(step_override).resolve()
+        step_selection_reason = "explicit_cli_override"
+    elif len(step_files) == 1:
+        selected_step = step_files[0]
+        step_selection_reason = "single_step_in_project"
+    elif len(step_files) > 1:
+        selected_step = None
+        step_selection_reason = "ambiguous_multiple_step_files_require_explicit_selection"
+    else:
+        selected_step = None
+        step_selection_reason = "no_step_found"
     step_report = extract_step_evidence(selected_step, cache_dir=cache_dir) if (selected_step and not skip_step_audit) else None
 
     solver_candidates = [p for p in all_files if _is_candidate_solver_file(p)]
@@ -265,6 +277,7 @@ def scan_project_dir(
         "project_dir": str(root),
         "step_candidates": [_rel_str(p, odir) for p in step_files],
         "selected_step": _rel_str(selected_step, odir) if selected_step else None,
+        "step_selection_reason": step_selection_reason,
         "step_audit": step_report,
         "observed_runs": observed_runs,
         "skipped_solver_files": skipped_solver_files,

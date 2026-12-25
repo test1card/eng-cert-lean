@@ -1,4 +1,4 @@
-/- Frozen Charter SHA-256: 39236718499ef9d45e18903eaf93ef4fa5b61cec7c7f278fb12b1a9b4d9937dd -/
+/- Frozen Charter SHA-256: 93818a2ec47ecc60aac7c8884730457294d06e6fd9e9fbd0267887f3ee904759 -/
 import EngCert
 
 open EngCert EngCert.Core
@@ -36,7 +36,7 @@ def charter : Charter := {
     .artifactBound "R17_tol_top_lid_rem_wall" "assembly_eskd" "kti2_tol_dfm" "top_lid_rem_wall_um" 5000 50000,
     .artifactBound "R18_tol_s2_lab_rem_wall" "assembly_eskd" "kti2_tol_dfm" "s2_lab_rem_wall_um" 1500 50000,
     .artifactBound "R19_tol_dfm_all_pass" "assembly_eskd" "kti2_tol_dfm" "all_pass" 1 1,
-    .rkdPackage "R20_kti2_rkd_ssot_125row" "assembly_eskd" "kti2_rev3_rkd" { massRollupTolPermille := 5, requireMaterialOnDraws := true, requireE4Schematic := true, allowedStandards := [] }
+    .rkdPackage "R20_kti2_rkd_ssot_125row" "assembly_eskd" "kti2_rev3_rkd" { massRollupTolPermille := 5, requireMaterialOnDraws := true, requireE4Schematic := true, requireStandardsChecked := false, allowedStandards := [] }
   ]
 }
 
@@ -64,7 +64,7 @@ def evidence : EvidencePackage := {
       cadHash := "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
       runCompleted := true,
       solverErrors := 0,
-      metrics := [{ key := "reaction_mag_mN", value := 1285829 }, { key := "rf_boundary_coverage_permille", value := 1000 }, { key := "single_layer_pct", value := 0 }]
+      metrics := [{ key := "applied_pressure_kPa_max", value := 344 }, { key := "applied_pressure_kPa_min", value := 101 }, { key := "dload_face_count", value := 36705 }, { key := "reaction_fx_mN", value := (-31) }, { key := "reaction_fy_mN", value := 181 }, { key := "reaction_fz_mN", value := 1285829 }, { key := "reaction_mag_mN", value := 1285829 }, { key := "rf_boundary_coverage_permille", value := 1000 }, { key := "single_layer_pct", value := 0 }]
     },
     {
       runId := "vessel_mapdl",
@@ -75,7 +75,7 @@ def evidence : EvidencePackage := {
       cadHash := "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
       runCompleted := true,
       solverErrors := 0,
-      metrics := [{ key := "buckling_sf_milli", value := 7036 }, { key := "has_negative_buckling", value := 0 }, { key := "mesh_mass_g", value := 21252 }, { key := "min_signed_buckling_sf_milli", value := 7036 }, { key := "reaction_mag_mN", value := 1286319 }]
+      metrics := [{ key := "buckling_sf_milli", value := 7036 }, { key := "has_negative_buckling", value := 0 }, { key := "mesh_mass_g", value := 21252 }, { key := "min_signed_buckling_sf_milli", value := 7036 }, { key := "reaction_fx_mN", value := 31 }, { key := "reaction_fy_mN", value := (-181) }, { key := "reaction_fz_mN", value := (-1286319) }, { key := "reaction_mag_mN", value := 1286319 }]
     },
     {
       runId := "s1_modal_ccx",
@@ -97,7 +97,7 @@ def evidence : EvidencePackage := {
       cadHash := "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
       runCompleted := true,
       solverErrors := 0,
-      metrics := [{ key := "mesh_mass_g", value := 2776 }, { key := "mode_1_mHz", value := 359188 }, { key := "reaction_mag_mN", value := 136093 }]
+      metrics := [{ key := "mesh_mass_g", value := 2776 }, { key := "mode_1_mHz", value := 359188 }, { key := "reaction_fx_mN", value := 0 }, { key := "reaction_fy_mN", value := 0 }, { key := "reaction_fz_mN", value := (-136093) }, { key := "reaction_mag_mN", value := 136093 }]
     },
     {
       runId := "s2_modal_ccx",
@@ -149,6 +149,9 @@ def evidence : EvidencePackage := {
       cadHash := "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
       metrics := [{ key := "a10_outer_rim_land_um", value := 2375 }, { key := "all_pass", value := 1 }, { key := "m3_bearing_land_um", value := 800 }, { key := "m4_bearing_land_um", value := 900 }, { key := "s2_lab_rem_wall_um", value := 1768 }, { key := "top_lid_rem_wall_um", value := 5747 }]
     }
+  ],
+  externalChecks := [
+
   ]
 }
 

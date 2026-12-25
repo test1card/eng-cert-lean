@@ -326,6 +326,7 @@
         "massRollupTolPermille": 5,
         "requireMaterialOnDraws": true,
         "requireE4Schematic": true,
+        "requireStandardsChecked": false,
         "allowedStandards": []
       }
     }

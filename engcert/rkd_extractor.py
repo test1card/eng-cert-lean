@@ -72,7 +72,23 @@ def extract_rkd_package(
         raise FileNotFoundError(f"RKD SSOT package not found: {pkg_path}")
 
     pkg_sha = sha256_file(pkg_path)
-    data = json.loads(pkg_path.read_text(encoding="utf-8"))
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r} in {pkg_path}")
+            out[k] = v
+        return out
+
+    def _reject_const(tok: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant {tok!r} forbidden in {pkg_path}")
+
+    data = json.loads(
+        pkg_path.read_text(encoding="utf-8"),
+        object_pairs_hook=_no_dup_pairs,
+        parse_constant=_reject_const,
+    )
 
     # 1. Re-hash EVERY declared source artifact on disk (missing -> "", NEVER "FILE_MISSING"!)
     src_map = data.get("source_artifacts", {})

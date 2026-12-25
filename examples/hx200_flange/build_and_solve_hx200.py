@@ -363,13 +363,14 @@ def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
         bom_items.append({
             "part_number": pn,
             "balloon": bal,
+            "drawing_id": "HX200-SB",
             "qty": qty,
             "mass_each_kg": mass_each,
             "material": mat,
             "standard_ref": std_ref,
             "cad_status": "modeled",
         })
-        callouts.append({"balloon": bal, "part_number": pn, "qty": qty, "material": mat})
+        callouts.append({"drawing_id": "HX200-SB", "balloon": bal, "part_number": pn, "qty": qty, "material": mat})
         csv_lines.append(f"{bal},{pn},{qty},{mass_each:.6f},{mat},modeled")
 
     # Add 1 real non-modeled consumable (Loctite threadlocker) + 2 E4 sensors (kit)
@@ -383,13 +384,14 @@ def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
         bom_items.append({
             "part_number": pn,
             "balloon": bal,
+            "drawing_id": "HX200-SB",
             "qty": qty,
             "mass_each_kg": mass_each,
             "material": mat,
             "standard_ref": None,
             "cad_status": st,
         })
-        callouts.append({"balloon": bal, "part_number": pn, "qty": qty, "material": mat})
+        callouts.append({"drawing_id": "HX200-SB", "balloon": bal, "part_number": pn, "qty": qty, "material": mat})
         csv_lines.append(f"{bal},{pn},{qty},{mass_each:.6f},{mat},{st}")
 
     bom_csv.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
@@ -406,6 +408,7 @@ def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
             "title": "Bolted Pressure Flange Assembly PN25",
             "revision": "Rev B",
         },
+        "assembly_drawings": ["HX200-SB"],
         "declared_total_mass_kg": round(total_mass_kg, 6),
         "source_artifacts": {
             "cad_step": {"path": "../hx200_rev_b.step", "sha256": _sha256(asm_step)},
@@ -469,6 +472,22 @@ def main() -> int:
                 "mode": "pressure_2p5MPa",
                 "runId": "cover_static_fine",
                 "expectedUnits": "MM_N_tonne_s",
+            },
+            {
+                "reqId": "R1a_pressure_dload_min",
+                "type": "runLowerBound",
+                "mode": "pressure_2p5MPa",
+                "runId": "cover_static_fine",
+                "metric": "applied_pressure_kPa_min",
+                "minVal": 2500,
+            },
+            {
+                "reqId": "R1b_pressure_dload_max",
+                "type": "runUpperBound",
+                "mode": "pressure_2p5MPa",
+                "runId": "cover_static_fine",
+                "metric": "applied_pressure_kPa_max",
+                "maxVal": 2500,
             },
             {
                 "reqId": "R1_pressure_reaction_balance",
@@ -540,6 +559,7 @@ def main() -> int:
                     "massRollupTolPermille": 5,
                     "requireMaterialOnDraws": True,
                     "requireE4Schematic": True,
+                    "requireStandardsChecked": True,
                     "allowedStandards": ["GOST 33259-2015", "GOST 7798-70", "GOST 11371-78", "GOST 5915-70"],
                 },
             },

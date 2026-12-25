@@ -136,6 +136,17 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "metrics": [{"key": "err_count", "value": 0}],
     }
 
+    ext_chk = {
+        "checkId": f"mechdfx_ssot_{seed}",
+        "ownerTool": "mechdfx",
+        "toolVersion": "0.4.0",
+        "scope": "cad_bom_drawings_ssot",
+        "inputSha256": _hex64(f"in_{seed}"),
+        "reportSha256": _hex64(f"rep_{seed}"),
+        "cadHash": cad_hash,
+        "status": "pass",
+    }
+
     charter = {
         "projectName": f"RandomDomain_{seed}",
         "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.20},
@@ -185,10 +196,20 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
                     "massRollupTolPermille": 5,
                     "requireMaterialOnDraws": True,
                     "requireE4Schematic": True,
+                    "requireStandardsChecked": True,
                     "allowedStandards": ["GOST 33259-2015", "GOST 7798-70"],
                 },
             },
             {"reqId": "Q9_art", "type": "artifactBound", "mode": "mode_doc", "artifactId": art["artifactId"], "metric": "err_count", "minVal": 0, "maxVal": 0},
+            {
+                "reqId": "Q10_ext_mechdfx",
+                "type": "externalCheckPassed",
+                "mode": "mode_rkd",
+                "checkId": ext_chk["checkId"],
+                "expectedOwner": "mechdfx",
+                "expectedScope": "cad_bom_drawings_ssot",
+                "allowWarn": False,
+            },
         ],
     }
     evidence = {
@@ -214,6 +235,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "gci": [gci],
         "rkdPackages": [rkd_pkg],
         "artifacts": [art],
+        "externalChecks": [ext_chk],
     }
     return charter, evidence
 
@@ -272,6 +294,19 @@ def test_anti_gaming_exploits_all_blocked_v41():
         ("rkd_file_missing_sentinel_blocked", lambda c, e: e["rkdPackages"][0]["sourceDigests"].append({"artifactKey": "absent.pdf", "expectedSha256": "FILE_MISSING", "actualSha256": "FILE_MISSING"})),
         ("rkd_duplicate_balloon", lambda c, e: e["rkdPackages"][0]["bomItems"][1].update({"balloon": "1"})),
         ("rkd_fabricated_standard", lambda c, e: e["rkdPackages"][0]["citedStandards"].append("GOST 12172-85")),
+        ("rkd_empty_material_blocked", lambda c, e: (
+            e["rkdPackages"][0]["cadParts"][0].update({"material": ""}),
+            e["rkdPackages"][0]["bomItems"][0].update({"material": ""}),
+            e["rkdPackages"][0]["drawingCallouts"][0].update({"material": ""}),
+        )),
+        ("rkd_require_standards_with_empty_allowlist", lambda c, e: c["requirements"][9]["rkdCharter"].update({"requireStandardsChecked": True, "allowedStandards": []})),
+        ("gci_zero_f1_rejected", lambda c, e: e["gci"][0].update({"f1Scaled": 0, "f2Scaled": 1000, "f3Scaled": 5000})),
+        ("ext_check_missing", lambda c, e: e.update({"externalChecks": []})),
+        ("ext_check_fail", lambda c, e: e["externalChecks"][0].update({"status": "fail"})),
+        ("ext_check_warn_blocked", lambda c, e: e["externalChecks"][0].update({"status": "warn"})),
+        ("ext_check_inconclusive", lambda c, e: e["externalChecks"][0].update({"status": "inconclusive"})),
+        ("ext_check_wrong_owner", lambda c, e: e["externalChecks"][0].update({"ownerTool": "other_tool"})),
+        ("ext_check_stale_cad_hash", lambda c, e: e["externalChecks"][0].update({"cadHash": _hex64("stale_ext")})),
         ("collision_exceeds_allowed_vol", lambda c, e: e["cad"]["collisions"][0].update({"volumeMilliMm3": 5001})),
         ("cross_solver_same_solver", lambda c, e: e["runs"][1].update({"solver": e["runs"][0]["solver"]})),
     ]
@@ -357,3 +392,21 @@ def test_500_row_rkd_package_proves_without_timeout():
     }
     rep = _assert_lean_matches_python(ch, ev, expect_go=True)
     assert rep["lean_elapsed_s"] < 30.0, f"500-row RKD too slow: {rep['lean_elapsed_s']}s"
+
+
+def test_gci_asymmetric_step_ratio_accepted_when_monotone():
+    """P1-3: Asymmetric grids where r21 > r32 (e.g. h=[1000, 3000, 4000], r21=3.0, r32=1.333)
+    legitimately have |e21| > |e32| under monotone convergence and MUST NOT be falsely rejected!"""
+    ch, ev = _gen_valid_bundle(202)
+    ev["gci"][0].update(
+        {
+            "h1Um": 1000,
+            "h2Um": 3000,
+            "h3Um": 4000,
+            "f1Scaled": 1000,
+            "f2Scaled": 1004,
+            "f3Scaled": 1007,
+            "status": "pass",
+        }
+    )
+    _assert_lean_matches_python(ch, ev, expect_go=True)

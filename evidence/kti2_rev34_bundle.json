@@ -327,12 +327,13 @@
           "massRollupTolPermille": 5,
           "requireMaterialOnDraws": true,
           "requireE4Schematic": true,
+          "requireStandardsChecked": false,
           "allowedStandards": []
         }
       }
     ]
   },
-  "charter_sha256": "39236718499ef9d45e18903eaf93ef4fa5b61cec7c7f278fb12b1a9b4d9937dd",
+  "charter_sha256": "93818a2ec47ecc60aac7c8884730457294d06e6fd9e9fbd0267887f3ee904759",
   "evidence": {
     "revision": "Rev 3.4 (7/7 GO + 125-row raw RKD SSOT)",
     "cad": {
@@ -411,6 +412,30 @@
         "solverErrors": 0,
         "metrics": [
           {
+            "key": "applied_pressure_kPa_max",
+            "value": 344
+          },
+          {
+            "key": "applied_pressure_kPa_min",
+            "value": 101
+          },
+          {
+            "key": "dload_face_count",
+            "value": 36705
+          },
+          {
+            "key": "reaction_fx_mN",
+            "value": -31
+          },
+          {
+            "key": "reaction_fy_mN",
+            "value": 181
+          },
+          {
+            "key": "reaction_fz_mN",
+            "value": 1285829
+          },
+          {
             "key": "reaction_mag_mN",
             "value": 1285829
           },
@@ -449,6 +474,18 @@
           {
             "key": "min_signed_buckling_sf_milli",
             "value": 7036
+          },
+          {
+            "key": "reaction_fx_mN",
+            "value": 31
+          },
+          {
+            "key": "reaction_fy_mN",
+            "value": -181
+          },
+          {
+            "key": "reaction_fz_mN",
+            "value": -1286319
           },
           {
             "key": "reaction_mag_mN",
@@ -493,6 +530,18 @@
           {
             "key": "mode_1_mHz",
             "value": 359188
+          },
+          {
+            "key": "reaction_fx_mN",
+            "value": 0
+          },
+          {
+            "key": "reaction_fy_mN",
+            "value": 0
+          },
+          {
+            "key": "reaction_fz_mN",
+            "value": -136093
           },
           {
             "key": "reaction_mag_mN",
@@ -3320,6 +3369,7 @@
           }
         ]
       }
-    ]
+    ],
+    "externalChecks": []
   }
 }

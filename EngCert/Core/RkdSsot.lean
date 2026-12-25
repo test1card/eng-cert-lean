@@ -234,10 +234,11 @@ structure SourceDigestRow where
 
 /-- Frozen RKD acceptance criteria in Charter. -/
 structure RkdCharter where
-  massRollupTolPermille  : Nat
-  requireMaterialOnDraws : Bool
-  requireE4Schematic     : Bool
-  allowedStandards       : List String   -- empty => not enforced; non-empty => every cited standard must appear here
+  massRollupTolPermille   : Nat
+  requireMaterialOnDraws  : Bool
+  requireE4Schematic      : Bool
+  requireStandardsChecked : Bool         -- P1-1 fix: when true, allowedStandards & citedStandards must BOTH be non-empty!
+  allowedStandards        : List String  -- non-empty => every cited standard must appear here
   deriving Repr, DecidableEq
 
 structure RkdEvidence where
@@ -289,7 +290,8 @@ def bomCalloutsAligned (reqMat : Bool) : List BomRow → List CalloutRow → Boo
       (b.balloon == c.balloon) &&
       (b.partNumber == c.partNumber) &&
       (b.qty == c.qty) &&
-      (!reqMat || (b.material == c.material)) &&
+      -- P0-F fix: when requireMaterialOnDraws=true, FORBID empty-string "" == "" materials!
+      (!reqMat || (b.material != "" && b.material == c.material)) &&
       bomCalloutsAligned reqMat bs cs
   | _, _ => false
 
@@ -308,8 +310,13 @@ def allDesigsInBom (bomPns : List String) (ds : List DesignatorRow) : Bool :=
     let trie := StrTrie.ofList bomPns
     ds.all (fun d => trie.contains d.partNumber)
 
-def standardsAllowed (allowed cited : List String) : Bool :=
-  if allowed.isEmpty || cited.isEmpty then true
+def standardsAllowed (reqChecked : Bool) (allowed cited : List String) : Bool :=
+  if reqChecked then
+    if allowed.isEmpty || cited.isEmpty then false
+    else
+      let trie := StrTrie.ofList allowed
+      cited.all (fun st => trie.contains st)
+  else if allowed.isEmpty || cited.isEmpty then true
   else
     let trie := StrTrie.ofList allowed
     cited.all (fun st => trie.contains st)
@@ -344,7 +351,7 @@ def rkdCheckBool (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : 
   allDesigsInBom bomPns pkg.schematicDesigs &&
   relWithinBool (bomTotalMassMg pkg.bomItems) pkg.declaredTotalMassMg rc.massRollupTolPermille &&
   relWithinBool (bomModeledMassMg pkg.bomItems) (cadTotalMassMg pkg.cadParts) rc.massRollupTolPermille &&
-  standardsAllowed rc.allowedStandards pkg.citedStandards
+  standardsAllowed rc.requireStandardsChecked rc.allowedStandards pkg.citedStandards
 
 def RkdPackageSound (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : Prop :=
   rkdCheckBool rc cadStepHash pkg = true
@@ -378,8 +385,8 @@ def diagnoseRkd (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : L
     else [s!"[RKD/{pkg.packageId}] BOM total mass {bomTotalMassMg pkg.bomItems}mg vs declared {pkg.declaredTotalMassMg}mg exceeds {rc.massRollupTolPermille}‰"]
   let e15 := if relWithinBool (bomModeledMassMg pkg.bomItems) (cadTotalMassMg pkg.cadParts) rc.massRollupTolPermille then []
     else [s!"[RKD/{pkg.packageId}] Modeled BOM mass {bomModeledMassMg pkg.bomItems}mg vs CAD mass {cadTotalMassMg pkg.cadParts}mg exceeds {rc.massRollupTolPermille}‰"]
-  let e16 := if standardsAllowed rc.allowedStandards pkg.citedStandards then []
-    else [s!"[RKD/{pkg.packageId}] Cited standard outside Charter.allowedStandards whitelist"]
+  let e16 := if standardsAllowed rc.requireStandardsChecked rc.allowedStandards pkg.citedStandards then []
+    else [s!"[RKD/{pkg.packageId}] Standards check failed (missing whitelist/citations or standard outside Charter.allowedStandards)"]
   e1 ++ e2 ++ e3 ++ e4 ++ e5 ++ e6 ++ e7 ++ e8 ++ e9 ++ e10 ++ e11 ++ e12 ++ e13 ++ e14 ++ e15 ++ e16
 
 /-! ### Universal RKD meta-theorems (proved once for ALL possible RKD packages) -/

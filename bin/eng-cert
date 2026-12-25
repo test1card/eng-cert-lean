@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""eng-cert v4.1 — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
+"""eng-cert v4.2 — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
 
 Subcommands:
-  check-spec   Build EngCert v4.1 and verify all 13 universal theorems (0 sorryAx, 0 ofReduceBool).
+  check-spec   Build EngCert v4.2 and verify all 13 universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool).
   init         Auto-scan a project directory into 3 separate files:
                `charter.draft.json` (zero observed values), `manifest.draft.json`, `scan_report.json`.
   audit        Run end-to-end verification on physically separated `--charter` + `--manifest`.
@@ -72,7 +72,7 @@ def cmd_check_spec() -> int:
             if bad:
                 print(f"ERROR: non-standard axioms detected: {bad}\n{res.stdout}", file=sys.stderr)
                 return 2
-    print(f"OK: EngCert v4.1 compiled and all {len(theorems)} universal theorems verified ({dt:.2f}s).")
+    print(f"OK: EngCert v4.2 compiled and all {len(theorems)} universal theorems verified ({dt:.2f}s).")
     print(res.stdout.strip())
     return 0
 
@@ -142,10 +142,10 @@ def _print_human_report(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.1).")
+    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.2).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check-spec", help="Build EngCert v4.1 and audit all 13 universal theorems.")
+    sub.add_parser("check-spec", help="Build EngCert v4.2 and audit all 13 universal theorems.")
 
     p_init = sub.add_parser("init", help="Scan a project directory into separate charter.draft.json, manifest.draft.json, and scan_report.json.")
     p_init.add_argument("project_dir", help="Project root directory containing STEP, solver files, and/or RKD SSOT JSONs.")
@@ -156,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--cache-dir", default=None, help="Optional STEP audit cache directory.")
     p_init.add_argument("--json", action="store_true")
 
-    p_audit = sub.add_parser("audit", help="Run hardened v4.1 audit on separate frozen --charter and --manifest JSONs.")
+    p_audit = sub.add_parser("audit", help="Run hardened v4.2 audit on separate frozen --charter and --manifest JSONs.")
     p_audit.add_argument("--charter", required=True, help="Path to frozen charter.json.")
     p_audit.add_argument("--manifest", required=True, help="Path to artifact manifest.json.")
     p_audit.add_argument("--expected-charter-sha256", default=None, help="Optional CI lock: fail if charter SHA-256 differs.")

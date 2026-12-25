@@ -463,3 +463,177 @@ def test_rt11_thin_step_caught_by_live_submodel_mass_parity_even_if_manifest_for
     rep = audit_project(c_p, m_p)
     assert rep["verdict"] == "NO-GO"
     assert any("R5_step_mass_parity" in ob for ob in rep["open_obligations"]), rep["open_obligations"]
+
+
+def test_rt22_p0a_external_check_matrix_blocks_fail_warn_inconclusive(tmp_path):
+    """P0-A (Astra exploit): missing / FAIL / WARN / INCONCLUSIVE MechDfX report holds package (NO-GO);
+    only PASS bound to current STEP cadHash clears (GO)."""
+    ch, mf, c_p, m_p = _abs_beam_files(tmp_path)
+    step_sha = _sha256(Path(mf["geometry"]["stepPath"]))
+
+    in_file = tmp_path / "mechdfx_input.json"
+    in_file.write_text('{"cad_parts": [], "bom_items": []}\n', encoding="utf-8")
+    in_sha = _sha256(in_file)
+    rep_file = tmp_path / "mechdfx_report.json"
+    prov_file = tmp_path / "mechdfx_prov.json"
+
+    ch["requirements"].append(
+        {
+            "reqId": "R99_mechdfx_gate",
+            "type": "externalCheckPassed",
+            "mode": "static_500N",
+            "checkId": "mechdfx_ssot",
+            "expectedOwner": "mechdfx",
+            "expectedScope": "cad_bom_ssot",
+            "allowWarn": False,
+        }
+    )
+    c_p.write_text(json.dumps(ch, indent=2), encoding="utf-8")
+
+    mf["externalChecks"] = [
+        {
+            "checkId": "mechdfx_ssot",
+            "ownerTool": "mechdfx",
+            "toolVersion": "0.4.0",
+            "scope": "cad_bom_ssot",
+            "reportJsonPath": str(rep_file),
+            "inputPath": str(in_file),
+            "provenanceManifestPath": str(prov_file),
+        }
+    ]
+    m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+
+    def _write_report(status_str: str) -> None:
+        rep_file.write_text(json.dumps({"status": status_str, "tool_version": "0.4.0"}), encoding="utf-8")
+        prov_file.write_text(
+            json.dumps({"step_sha256": step_sha, "input_sha256": in_sha, "report_sha256": _sha256(rep_file)}),
+            encoding="utf-8",
+        )
+
+    for bad_status in ("FAIL", "WARN", "INCONCLUSIVE"):
+        _write_report(bad_status)
+        res = audit_project(c_p, m_p)
+        assert res["verdict"] == "NO-GO", f"Status {bad_status} bypassed externalCheckPassed!"
+        assert any("R99_mechdfx_gate" in ob for ob in res["open_obligations"])
+
+    _write_report("PASS")
+    res_ok = audit_project(c_p, m_p)
+    assert res_ok["verdict"] == "GO", res_ok["open_obligations"]
+
+
+def test_rt23_p0b_dload_pressure_mismatch_and_signed_reaction_flip(tmp_path):
+    """P0-B & P0-E: mutating HX-200 *DLOAD pressure 2.5 -> 1.0 MPa fails applied_pressure_kPa_min >= 2500;
+    flipping reaction sign +500 N -> -500 N flips signed reaction_fz_mN."""
+    # 1. HX-200 *DLOAD pressure downgrade 2.5 -> 1.0 MPa
+    hx_dat = ROOT / "examples" / "hx200_flange" / "raw_ccx" / "hx200_cover_fine.dat"
+    sub = tmp_path / "hx_1mpa"
+    sub.mkdir()
+    for ext in (".dat", ".sta", ".log"):
+        shutil.copy2(hx_dat.with_suffix(ext), sub / f"run{ext}")
+    inp_1mpa = hx_dat.with_suffix(".inp").read_text(encoding="utf-8").replace("2.500000", "1.000000")
+    (sub / "run.inp").write_text(inp_1mpa, encoding="utf-8")
+    rec, _ = extract_solver_run(
+        {"runId": "hx", "mode": "pressure_2p5MPa", "unitSystem": "MM_N_tonne_s", "path": str(sub / "run.dat")},
+        base_dir=sub,
+    )
+    ms = {m["key"]: m["value"] for m in rec["metrics"]}
+    assert ms["applied_pressure_kPa_min"] == 1000
+    assert ms["applied_pressure_kPa_max"] == 1000
+
+    # 2. Signed reaction component preserves sign flip (+500 N vs -500 N)
+    _, mf, _, _ = _abs_beam_files(tmp_path)
+    bdat = Path(mf["runs"][0]["path"])
+    sub2 = tmp_path / "flip_rf"
+    sub2.mkdir()
+    for ext in (".inp", ".sta", ".log"):
+        shutil.copy2(bdat.with_suffix(ext), sub2 / f"b{ext}")
+    (sub2 / "b.dat").write_text(
+        bdat.read_text(encoding="utf-8").replace(" 5.000000E+02", "-5.000000E+02"),
+        encoding="utf-8",
+    )
+    rec_orig, _ = extract_solver_run(
+        {"runId": "orig", "mode": "m", "unitSystem": "MM_N_tonne_s", "path": str(bdat)},
+        base_dir=bdat.parent,
+    )
+    rec_flip, _ = extract_solver_run(
+        {"runId": "flip", "mode": "m", "unitSystem": "MM_N_tonne_s", "path": str(sub2 / "b.dat")},
+        base_dir=sub2,
+    )
+    m_orig = {m["key"]: m["value"] for m in rec_orig["metrics"]}
+    m_flip = {m["key"]: m["value"] for m in rec_flip["metrics"]}
+    assert m_orig["reaction_fz_mN"] == -m_flip["reaction_fz_mN"]
+    assert abs(m_orig["reaction_fz_mN"]) > 490_000
+
+
+def test_rt24_p0e_femis_journal_conflict_and_anisotropic_modal_mass(tmp_path):
+    """P0-E: MAPDL .out (0 errors) + conflicting .err (*** ERROR ***) MUST fail closed (`runCompleted=False`);
+    anisotropic modal effective mass MUST NOT be emitted as `mesh_mass_g`."""
+    sub = tmp_path / "mapdl_conflict"
+    sub.mkdir()
+    out_p = sub / "job.out"
+    err_p = sub / "job.err"
+    out_p.write_text(
+        " | Ansys MAPDL 2026 R1 |\n"
+        " NUMBER OF WARNING MESSAGES ENCOUNTERED=          0\n"
+        " NUMBER OF ERROR   MESSAGES ENCOUNTERED=          0\n"
+        " RUN COMPLETED\n",
+        encoding="utf-8",
+    )
+    err_p.write_text("*** ERROR *** CP = 1.234\n Element 42 is highly distorted.\n", encoding="utf-8")
+    rec, prov = extract_solver_run(
+        {"runId": "mc", "mode": "m", "unitSystem": "SI_m_kg_s", "path": str(out_p)},
+        base_dir=sub,
+    )
+    assert prov["journalConflict"] is True
+    assert rec["runCompleted"] is False
+    assert rec["solverErrors"] >= 1
+
+    # Anisotropic modal effective mass (X=10, Y=10, Z=50) MUST NOT populate mesh_mass_g!
+    sub2 = tmp_path / "mapdl_aniso"
+    sub2.mkdir()
+    out2 = sub2 / "modal.out"
+    out2.write_text(
+        " | Ansys MAPDL 2026 R1 |\n"
+        "  ***** PARTICIPATION FACTOR CALCULATION *****  X  DIRECTION\n"
+        "  SUM OF EFFECTIVE MASSES =  10.0000\n"
+        "  ***** PARTICIPATION FACTOR CALCULATION *****  Y  DIRECTION\n"
+        "  SUM OF EFFECTIVE MASSES =  10.0000\n"
+        "  ***** PARTICIPATION FACTOR CALCULATION *****  Z  DIRECTION\n"
+        "  SUM OF EFFECTIVE MASSES =  50.0000\n"
+        " NUMBER OF WARNING MESSAGES ENCOUNTERED=          0\n"
+        " NUMBER OF ERROR   MESSAGES ENCOUNTERED=          0\n"
+        " RUN COMPLETED\n",
+        encoding="utf-8",
+    )
+    rec2, _ = extract_solver_run(
+        {"runId": "ma", "mode": "m", "unitSystem": "SI_m_kg_s", "path": str(out2)},
+        base_dir=sub2,
+    )
+    ms2 = {m["key"]: m["value"] for m in rec2["metrics"]}
+    assert "mesh_mass_g" not in ms2
+
+
+def test_rt25_p1_rkd_fractional_qty_and_ar_rejected(tmp_path):
+    """P1-1: rkd_extractor MUST reject fractional qty (1.75) and 'AR' explicitly (never truncate 1.75 -> 1)."""
+    dummy_step = tmp_path / "p.step"
+    dummy_step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    base_pkg = {
+        "document_header": {"document_id": "X-1", "revision": "Rev 1"},
+        "declared_total_mass_kg": 0.1,
+        "source_artifacts": {"cad_step": {"path": "p.step", "sha256": _sha256(dummy_step)}},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "SS304L"}],
+        "bom_items": [{"balloon": "1", "part_number": "P1", "qty": 1.75, "mass_each_kg": 0.1, "material": "SS304L", "cad_status": "bulk_consumable"}],
+        "drawing_callouts": [{"balloon": "1", "part_number": "P1", "qty": 1, "material": "SS304L"}],
+        "schematic_designators": [],
+        "bom_designators": [],
+    }
+    p1 = tmp_path / "frac.json"
+    p1.write_text(json.dumps(base_pkg), encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-integer qty"):
+        extract_rkd_package({"packageId": "f", "ssotPackagePath": str(p1)}, base_dir=tmp_path)
+
+    base_pkg["bom_items"][0]["qty"] = "AR"
+    p2 = tmp_path / "ar.json"
+    p2.write_text(json.dumps(base_pkg), encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-numeric qty"):
+        extract_rkd_package({"packageId": "a", "ssotPackagePath": str(p2)}, base_dir=tmp_path)

@@ -2,6 +2,7 @@
 """End-to-end CLI tests across 3 independent live engineering domains (v4.1)."""
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -106,6 +107,24 @@ def test_domain1_cantilever_beam_live_v41_and_verify_envelope(tmp_path):
 
 
 def test_domain2_hx200_flange_live_2p5MPa_ccx_and_rkd_v41(tmp_path):
+    # P1-1: HX-200 raw RKD package MUST pass MechDfX 0.4.0 ssot_bom_check.py with exit 0!
+    mechdfx_ssot = Path("/home/vladimir/projects/mechdfx-skill/scripts/ssot_bom_check.py")
+    if mechdfx_ssot.is_file():
+        mres = subprocess.run(
+            [
+                sys.executable,
+                str(mechdfx_ssot),
+                "--input", "examples/hx200_flange/rkd/hx200_ssot_package.json",
+                "--initial-release",
+                "--bom-csv", "examples/hx200_flange/rkd/hx200_bom_rev_b.csv",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert mres.returncode == 0, f"MechDfX ssot_bom_check failed:\n{mres.stdout}\n{mres.stderr}"
+
     cert = tmp_path / "Hx200Cert.lean"
     r_ok = _run_cli(
         "audit",
@@ -119,7 +138,10 @@ def test_domain2_hx200_flange_live_2p5MPa_ccx_and_rkd_v41(tmp_path):
     assert d_ok["verdict"] == "GO"
     assert d_ok["kernel_verified"] is True
     assert d_ok["extraction"]["step"]["total_solids"] == 16  # separated bolts + nuts!
-    assert d_ok["extraction"]["runs"][0]["metrics"]["reaction_mag_mN"] > 90_000_000  # genuine 2.5 MPa (>90 kN)!
+    run0_m = d_ok["extraction"]["runs"][0]["metrics"]
+    assert run0_m["reaction_mag_mN"] > 90_000_000  # genuine 2.5 MPa (>90 kN)!
+    assert run0_m["applied_pressure_kPa_min"] == 2500
+    assert run0_m["applied_pressure_kPa_max"] == 2500
     assert d_ok["extraction"]["rkdPackages"][0]["n_bom_items"] == 10
     assert cert.is_file()
 
@@ -152,13 +174,42 @@ def test_init_scanner_emits_three_clean_files_and_fails_closed(tmp_path):
     assert "__CONFIRM_FROM_TZ__" in ch_text
 
     mf = json.loads(mf_p.read_text(encoding="utf-8"))
+    sr = json.loads(sr_p.read_text(encoding="utf-8"))
     assert "volTolMm3" not in mf["geometry"]
+    # P1-2: Multi-STEP directory MUST NOT auto-pick largest STEP (hx200_draft_a.step); require explicit confirmation!
+    assert mf["geometry"]["stepPath"] == "__CONFIRM_FROM_TZ__"
+    assert sr.get("step_selection_reason") == "ambiguous_multiple_step_files_require_explicit_selection"
     assert len(mf["runs"]) >= 4
     assert len(mf["gciStudies"]) == 1
     assert len(mf["rkdPackages"]) == 1
 
+    # Explicit --step override resolves cleanly
+    out_dir2 = tmp_path / "hx_init_explicit"
+    r2 = _run_cli(
+        "init",
+        "examples/hx200_flange",
+        "--step", "examples/hx200_flange/hx200_rev_b.step",
+        "--skip-step-audit",
+        "--out-dir", str(out_dir2),
+    )
+    assert r2.returncode == 0, r2.stderr + r2.stdout
+    mf2 = json.loads((out_dir2 / "manifest.draft.json").read_text(encoding="utf-8"))
+    assert mf2["geometry"]["stepPath"].endswith("hx200_rev_b.step")
+
     with pytest.raises(ValueError, match="__CONFIRM_FROM_TZ__"):
         audit_project(ch_p, mf_p)
+
+
+def test_python_311_ast_syntax_compatibility():
+    """P1-7: Every runtime Python module MUST parse cleanly under Python 3.11 syntax (no PEP 701 backslashes in f-strings)."""
+    targets = [
+        ROOT / "bin" / "eng-cert",
+        *sorted((ROOT / "engcert").glob("*.py")),
+        *sorted((ROOT / "bridge").glob("*.py")),
+    ]
+    assert len(targets) >= 7
+    for p in targets:
+        ast.parse(p.read_text(encoding="utf-8"), filename=str(p), feature_version=(3, 11))
 
 
 @pytest.mark.skipif(not (FEMIS_ROOT / "open-cryostat-demo/cad/cryostat_open.step").is_file(), reason="local dataset absent")

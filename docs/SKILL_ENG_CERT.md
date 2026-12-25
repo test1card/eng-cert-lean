@@ -12,7 +12,7 @@ description: >-
   `mechdfx`) or to set up/solve FEA/CFD models (use `femis`).
 license: Apache-2.0
 metadata:
-  version: "4.1.0"
+  version: "4.2.0"
 ---
 
 # `eng-cert` — Formal Lean 4 Engineering & RKD/ESKD CI Gate
@@ -24,12 +24,11 @@ metadata:
 >
 > **Honest Scope (Never Overclaim):** `eng-cert` `GO (QUALIFIED/PROVED)` proves **only** that the presented extracted facts satisfy the encoded Charter predicates. It does **NOT** automatically grant `RELEASE-CANDIDATE`, validate physical modeling assumptions, OCR PDF drawings, or replace `mechdfx`/`femis` scripts and responsible engineer / OEM Gate 0 / hardware bench sign-off.
 
-## Locating the `eng-cert` CLI (v4.1)
+## Locating the `eng-cert` CLI (v4.2)
 
-Resolve `ENGCERT_ROOT` in this order (confirm `check-spec` reports `EngCert v4.1` and 13 theorems):
+Resolve `ENGCERT_ROOT` in this order (confirm `check-spec` reports `EngCert v4.2` and 13 theorems):
 1. `$ENGCERT_ROOT` if set,
-2. `/home/vladimir/.bb/plugins/environment-git-worktree/host-data/worktrees/thr_py5hmj4kg6-1/eng-cert-lean` (active v4.1 checkout until merged to `main`),
-3. `/home/vladimir/projects/eng-cert-lean`.
+2. `/home/vladimir/projects/eng-cert-lean`.
 
 ```bash
 export PATH="$HOME/.elan/bin:$PATH"
@@ -92,7 +91,7 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
     ```
     For `mesh_mass_g` + `mode_1_mHz`, run a `*FREQUENCY` step (plain `*STATIC` does not emit `TOTAL EFFECTIVE MASS`).
   - **3-Mesh GCI grid sizing:** When `hValuesMm` is omitted, `eng-cert` computes `h_i = N_elems^(-1/3)` from each `.inp`. Target **≥ 2.3× element-count growth per level** so `r21, r32 >= 1.30`. Freeze `formalOrderMilli = round(formalOrder * 1000)` in `charter.json` (`gci.py` flags `marginal` if `|p_obs - formalOrder|/formalOrder > 25%` or `r < 1.30`; reasons appear in `extraction.gci[].warnings`).
-- **RKD/ESKD (`mechdfx`-compatible `ssot_package.json`):** Place standard codes in `bom_items[].standard_ref` (unioned with `cited_standards` if present) and use `cad_status` in `{modeled, bulk_consumable, unmodeled_discrete, consumable, reference}`. Run `mechdfx/scripts/ssot_bom_check.py` as well as `eng-cert audit`.
+- **RKD/ESKD (`mechdfx`-compatible `ssot_package.json`):** Place standard codes in `bom_items[].standard_ref` (unioned with `cited_standards` if present), keep `material` non-empty when `requireMaterialOnDraws: true`, and use `cad_status` in `{modeled, bulk_consumable, unmodeled_discrete, consumable, reference}`. Run `mechdfx/scripts/ssot_bom_check.py` as well as `eng-cert audit`, and bind the `mechdfx` report into `charter.json` via `externalCheckPassed` so a `FAIL`/`WARN`/`INCONCLUSIVE` report holds the package.
 
 ### Step 3 — Run the Formal Lean 4 Gate (and Re-Verify)
 ```bash
@@ -110,7 +109,7 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
 
 ---
 
-## Complete Schema Reference (v4.1)
+## Complete Schema Reference (v4.2)
 
 ### `charter.json` top-level skeleton
 ```json
@@ -134,13 +133,14 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
 - `runUnitSystem` (does NOT cover a mode): `{"reqId", "type": "runUnitSystem", "mode", "runId", "expectedUnits": "SI_m_kg_s"|"MM_N_tonne_s"|"MM_N_kg_ms"}`
 - `runParity` (covers `.physics`): `{"reqId", "type": "runParity", "mode", "runId", "metric", "target", "absTol", "relTolPermille"}`
 - `runLowerBound` / `runUpperBound` (covers `.physics`): `{"reqId", "type", "mode", "runId", "metric", "minVal"|"maxVal"}`
-  - Auto-extracted run metrics: `reaction_mag_mN`, `mesh_mass_g`, `max_disp_um`, `max_mises_kPa`, `mode_1_mHz`, `buckling_sf_milli`, `has_negative_buckling`, `min_signed_buckling_sf_milli`, `heat_abs_mW`, `heat_net_mW`, `max_temp_mK`, `min_temp_mK`, `stress_elset_coverage_permille`, `disp_nset_coverage_permille`, `rf_boundary_coverage_permille`, `single_layer_pct`.
+  - Auto-extracted run metrics: `reaction_mag_mN`, `reaction_fx_mN`, `reaction_fy_mN`, `reaction_fz_mN`, `applied_pressure_kPa_min`, `applied_pressure_kPa_max`, `dload_face_count`, `mesh_mass_g`, `max_disp_um`, `max_mises_kPa`, `mode_1_mHz`, `buckling_sf_milli`, `has_negative_buckling`, `min_signed_buckling_sf_milli`, `heat_abs_mW`, `heat_net_mW`, `max_temp_mK`, `min_temp_mK`, `stress_elset_coverage_permille`, `disp_nset_coverage_permille`, `rf_boundary_coverage_permille`, `single_layer_pct`.
 - `submodelMassParity` (covers `.physics`): `{"reqId", "type": "submodelMassParity", "mode", "runId", "parts": [{"partName": "*"|"<STEP Label>", "densityKgM3": 7850}], "tolPermille": 15}` (unique parts, positive densities, `"*"` cannot mix with named parts).
 - `crossSolver` (covers `.physics`): `{"reqId", "type": "crossSolver", "mode", "runA", "runB", "metric", "absTol", "relTolPermille"}`
 - `gciConverged` (covers `.physics`): `{"reqId", "type": "gciConverged", "mode", "studyId", "targetRunId", "qoiKey", "formalOrderMilli", "maxGciPermille", "allowMarginal": false}`
 - `cadLowerBound` / `cadUpperBound` (covers NO mode): `{"reqId", "type", "metric", "minVal"|"maxVal"}`
-- `rkdPackage` (covers `.rkd` / `.artifact` ONLY): `{"reqId", "type": "rkdPackage", "mode", "packageId", "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": true, "requireE4Schematic": false, "allowedStandards": []}}`
+- `rkdPackage` (covers `.rkd` / `.artifact` ONLY): `{"reqId", "type": "rkdPackage", "mode", "packageId", "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": true, "requireE4Schematic": false, "requireStandardsChecked": false, "allowedStandards": []}}`
 - `artifactBound` (covers `.artifact` ONLY): `{"reqId", "type": "artifactBound", "mode", "artifactId", "metric", "minVal", "maxVal"}`
+- `externalCheckPassed` (covers `.rkd` / `.artifact` ONLY): `{"reqId", "type": "externalCheckPassed", "mode", "checkId", "expectedOwner": "mechdfx", "expectedScope": "cad_bom_ssot", "allowWarn": false}` — binds an external `mechdfx`/`femis` JSON report + input SHA-256 + STEP provenance (`manifest.externalChecks[]`) so missing/`FAIL`/`WARN`/`INCONCLUSIVE` holds `NO-GO`.
 
 ### `manifest.json` top-level skeleton (paths ONLY)
 ```json
@@ -160,7 +160,8 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
      "coarseMeshManifestPath": "fem/coarse_mesh_manifest.json"}
   ],
   "rkdPackages": [{"packageId": "rkd", "ssotPackagePath": "rkd/ssot_package.json"}],
-  "artifacts": []
+  "artifacts": [],
+  "externalChecks": []
 }
 ```
 

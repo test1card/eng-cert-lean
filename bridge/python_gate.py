@@ -58,6 +58,8 @@ def _req_covers_mode(req: dict[str, Any], ms: dict[str, str]) -> bool:
         return req.get("mode") == name and kind in ("rkd", "artifact")
     if t == "artifactBound":
         return req.get("mode") == name and kind == "artifact"
+    if t == "externalCheckPassed":
+        return req.get("mode") == name and kind == "artifact"
     return False
 
 
@@ -91,7 +93,7 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
     for b, c in zip(boms, calls):
         if (b["balloon"], b["partNumber"], b["qty"]) != (c["balloon"], c["partNumber"], c["qty"]):
             return False
-        if req_mat and b["material"] != c["material"]:
+        if req_mat and (not b["material"] or b["material"] != c["material"]):
             return False
     if rc.get("requireE4Schematic") and not schs:
         return False
@@ -111,7 +113,11 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
     if not rel_within_permille(bom_mod, cad_tot, tol):
         return False
     allowed_std = rc.get("allowedStandards", [])
-    if allowed_std and any(st not in allowed_std for st in pkg.get("citedStandards", [])):
+    cited_std = pkg.get("citedStandards", [])
+    if rc.get("requireStandardsChecked"):
+        if not allowed_std or not cited_std or any(st not in allowed_std for st in cited_std):
+            return False
+    elif allowed_std and any(st not in allowed_std for st in cited_std):
         return False
     return True
 
@@ -209,6 +215,19 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         ):
             errs.append(f"[ARTIFACT/INTEGRITY] {a['artifactId']}")
 
+    exts = pkg.get("externalChecks", [])
+    if not _all_distinct([ec["checkId"] for ec in exts]):
+        errs.append("[EXTCHECK] Duplicate checkId")
+    for ec in exts:
+        if not (
+            ec["cadHash"] == cad_hash
+            and bool(ec.get("ownerTool"))
+            and bool(ec.get("toolVersion"))
+            and is_valid_sha256_hex(ec["inputSha256"])
+            and is_valid_sha256_hex(ec["reportSha256"])
+        ):
+            errs.append(f"[EXTCHECK/INTEGRITY] {ec['checkId']}")
+
     for req in reqs:
         t = req["type"]
         rid = req["reqId"]
@@ -279,8 +298,9 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
                     and g["h1Um"] > 0
                     and g["h2Um"] * 1000 >= 1300 * g["h1Um"]
                     and g["h3Um"] * 1000 >= 1300 * g["h2Um"]
+                    and g["f1Scaled"] != 0
                     and (e21 * e32 > 0)
-                    and abs(e21) < abs(e32)
+                    and ((g["h2Um"] * g["h2Um"] > g["h1Um"] * g["h3Um"]) or (abs(e21) < abs(e32)))
                     and g["gciFinePermille"] <= req["maxGciPermille"]
                     and st_ok
                 )
@@ -298,6 +318,11 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
             if a and a["mode"] == req["mode"]:
                 v = _lookup_metric(a["metrics"], req["metric"])
                 ok = v is not None and req["minVal"] <= v <= req["maxVal"]
+        elif t == "externalCheckPassed":
+            ec = _lookup_by_id(exts, "checkId", req["checkId"])
+            if ec and ec["ownerTool"] == req["expectedOwner"] and ec["scope"] == req["expectedScope"]:
+                st = ec["status"]
+                ok = st == "pass" or (st == "warn" and bool(req.get("allowWarn", False)))
         if not ok:
             errs.append(f"[REQ/{rid}] failed")
 

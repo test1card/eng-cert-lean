@@ -1,32 +1,33 @@
-# eng-cert-lean — Formal Engineering & RKD/ESKD CI Gate (v4.1)
+# eng-cert-lean — Formal Engineering & RKD/ESKD CI Gate (v4.2)
 
-Lean 4 (`0` Mathlib, `0` `sorryAx`, `0` `ofReduceBool`) verification gate designed as an **additional CI stage** alongside `mechdfx` (CAD/DFM/DFA/SSOT) and `femis` (FEA/CFD/V&V).
+Lean 4 (zero Mathlib, standard Lean axioms `[propext, Classical.choice, Quot.sound]` only, `0` `sorryAx`, `0` `ofReduceBool`) verification gate designed as an **additional CI stage** alongside `mechdfx` (CAD/DFM/DFA/SSOT) and `femis` (FEA/CFD/V&V).
 
 It takes:
-- a **frozen Charter** (`charter.json`, optionally pinned in CI via `--expected-charter-sha256`), owning ALL acceptance thresholds, `geometryPolicy`, `artifactPolicies`, `runAuditPolicies`, and typed `requiredModes` (`physics | rkd | artifact`),
-- a **path-only Manifest** (`manifest.json`) pointing to real 3D `.step` geometry, complete solver bundles (`.dat/.inp/.sta/.log` + `*INCLUDE`s, or MAPDL `.out`), and raw-table RKD/ESKD `ssot_package.json` + source files on disk,
+- a **frozen Charter** (`charter.json`, optionally pinned in CI via `--expected-charter-sha256`), owning ALL acceptance thresholds, `geometryPolicy`, `artifactPolicies`, `runAuditPolicies`, typed `requiredModes` (`physics | rkd | artifact`), and mandatory `externalCheckPassed` gates (`mechdfx` / `femis` reports),
+- a **path-only Manifest** (`manifest.json`) pointing to real 3D `.step` geometry, complete solver bundles (`.dat/.inp/.sta/.log` + `*INCLUDE`s, or MAPDL `.out`/`.err`), raw-table RKD/ESKD `ssot_package.json` + source files on disk, and external tool reports (`externalChecks`),
 
 and outputs a Lean 4 kernel-verified **`PROVED` (`GO`, exit `0`)**, **`REFUTED` (`NO-GO`, exit `2`)**, or **`INDETERMINATE` (`NO-GO`, exit `3`)** verdict.
 
-> **Honest Scope & TCB:** A `GO (QUALIFIED/PROVED)` verdict proves **only** that the extracted evidence satisfies the encoded predicates in the frozen `charter.json` inside the Lean 4 kernel. It does **not** prove physical modeling adequacy, replace `mechdfx`/`femis` domain checks, OCR drawing PDFs, or authorize fabrication without responsible engineer sign-off and physical/OEM Gate 0 tests.
+> **Honest Scope & TCB:** A `GO (QUALIFIED/PROVED)` verdict proves **only** that the extracted evidence satisfies the encoded predicates in the frozen `charter.json` inside the Lean 4 kernel. It does **not** prove physical modeling adequacy, replace `mechdfx`/`femis` domain checks (use `externalCheckPassed` in Charter to require their `PASS` reports), OCR drawing PDFs, or authorize fabrication without responsible engineer sign-off and physical/OEM Gate 0 tests.
 
-## Architecture (`EngCert` v4.1 — Hardened After Carbon & GPT-6.3-Astra Audits)
+## Architecture (`EngCert` v4.2 — Hardened After Carbon & GPT-6.3-Astra Audits)
 
 1. **Modular Lean 4 Core (`EngCert/Core/` + `EngCert/Spec.lean`, 13 Universal Theorems):**
    - [`EngCert/Core/Units.lean`](EngCert/Core/Units.lean): coherent `UnitSystem` (`SI_m_kg_s | MM_N_tonne_s | MM_N_kg_ms`) with formal dimensional-consistency theorem `unit_system_power_consistent : force * length * freq = heat * 10^9` (0 axioms).
-   - [`EngCert/Core/Physics.lean`](EngCert/Core/Physics.lean): strict 64-hex `isValidSha256Hex`, `absOrRelWithin` (safe at zero balance), live OCCT multi-material `submodelMassParity` (`∑ V_i · ρ_i`), and 3-mesh `GciRawStudy` checking health/CAD/units across all 3 grids.
-   - [`EngCert/Core/RkdSsot.lean`](EngCert/Core/RkdSsot.lean): certified `O(n · L)` character-trie (`StrTrie`) RKD/ESKD table checker scaling cleanly to **500+ BOM rows** without `whnf` timeouts, strict 64-hex live SHA-256 verification, and 4 universal meta-theorems.
-   - [`EngCert/Spec.lean`](EngCert/Spec.lean): typed `ModeSpec` (`physics` modes cannot be covered by `rkdPackage`, `artifactBound`, `runUnitSystem`, or `cad*Bound`), Charter-frozen `maxVolTolMilliMm3` / `maxContactTolUm`, zero collision truncation (`collisions.length = reportedCollisionCount`), `booleanErrors = 0`, non-overlapping `SubmodelDomainValid`, and `diagnose_iff_qualified`.
+   - [`EngCert/Core/Physics.lean`](EngCert/Core/Physics.lean): strict 64-hex `isValidSha256Hex`, `absOrRelWithin` (safe at zero balance), live OCCT multi-material `submodelMassParity` (`∑ V_i · ρ_i`), and 3-mesh `GciRawStudy` checking health/CAD/units across all 3 grids, forbidding `f1Scaled = 0`, and handling asymmetric step ratios (`h2^2 ≤ h1 * h3`).
+   - [`EngCert/Core/RkdSsot.lean`](EngCert/Core/RkdSsot.lean): certified `O(n · L)` character-trie (`StrTrie`) RKD/ESKD table checker scaling cleanly to **500+ BOM rows** without `whnf` timeouts, non-empty material enforcement (`requireMaterialOnDraws`), explicit `requireStandardsChecked` (no silent empty allowlist bypass), strict 64-hex live SHA-256 verification, and 4 universal meta-theorems.
+   - [`EngCert/Spec.lean`](EngCert/Spec.lean): typed `ModeSpec` (`physics` modes cannot be covered by `rkdPackage`, `artifactBound`, `runUnitSystem`, `externalCheckPassed`, or `cad*Bound`), Charter-frozen `maxVolTolMilliMm3` / `maxContactTolUm`, zero collision truncation (`collisions.length = reportedCollisionCount`), `booleanErrors = 0`, non-overlapping `SubmodelDomainValid`, `externalCheckPassed` matrix (`mechdfx`/`femis` `PASS` enforcement), and `diagnose_iff_qualified`.
 2. **Hardened Fail-Closed Extractors & CLI (`engcert/`, `bin/eng-cert`):**
    - [`engcert/step_extractor.py`](engcert/step_extractor.py): isolated `FREECAD_USER_HOME`, unclosed + mixed stray shells → `invalid_solids`, collision-free unique naming, ZERO `[:100]` collision truncation, separate `boolean_errors`, self-verifying cache digest.
-   - [`engcert/fem_extractor.py`](engcert/fem_extractor.py): whole-run attestation (`meshManifestPath` verifies live `inp_sha256` AND `dat_sha256` + `*INCLUDE`s), mandatory `.inp`/`.sta`/`.log` for CalculiX, actual `.dat` element/node coverage intersection, `NaN`/`Inf` failure detection, coherent power & frequency scaling, full 3-mesh GCI provenance.
-   - [`engcert/rkd_extractor.py`](engcert/rkd_extractor.py): missing source files emit `""` (never `"FILE_MISSING"`), unions `cited_standards` + `bom_items[].standard_ref`, strict integer `qty` and `cad_status` whitelist.
-   - [`engcert/pipeline.py`](engcert/pipeline.py): strict JSON parsing (rejects duplicate keys, `NaN`/`Inf`, string `"false"` booleans, unknown keys), deletes stale `Cert.lean` on `NO-GO`, Lean timeout → `INDETERMINATE`, `verify` accepts `--out-evidence` envelopes directly.
+   - [`engcert/fem_extractor.py`](engcert/fem_extractor.py): whole-run attestation (`meshManifestPath` verifies live `inp_sha256` AND `dat_sha256` + `*INCLUDE`s), mandatory `.inp`/`.sta`/`.log` for CalculiX, `*DLOAD` pressure basis extraction (`applied_pressure_kPa_min/max`), signed reaction components (`reaction_fx/fy/fz_mN`), synced `FEMis` `journal_conflict` & `anisotropic_effective_modal_mass` guards, actual `.dat` element/node coverage intersection, `NaN`/`Inf` failure detection, coherent power & frequency scaling, full 3-mesh GCI provenance.
+   - [`engcert/rkd_extractor.py`](engcert/rkd_extractor.py): strict JSON parsing, missing source files emit `""` (never `"FILE_MISSING"`), unions `cited_standards` + `bom_items[].standard_ref`, strict integer `qty` (rejects fractional `1.75` and `"AR"`) and `cad_status` whitelist.
+   - [`engcert/init_scanner.py`](engcert/init_scanner.py): emits 3 separated files (`charter.draft.json`, `manifest.draft.json`, `scan_report.json`); refuses to auto-pick a STEP file by size when multiple `.step` candidates exist (`stepPath = "__CONFIRM_FROM_TZ__"`).
+   - [`engcert/pipeline.py`](engcert/pipeline.py): Python 3.11+ compatible, strict JSON parsing (rejects duplicate keys, `NaN`/`Inf`, string `"false"` booleans, unknown keys), atomic `Cert.lean` publication (and unlinks stale `Cert.lean` on `NO-GO`), Lean timeout → `INDETERMINATE`, `verify` accepts `--out-evidence` envelopes directly.
 
 ## Quick Start
 
 ```bash
-# 1. Compile EngCert v4.1 and audit all 13 universal theorems (0 sorryAx, 0 ofReduceBool)
+# 1. Compile EngCert v4.2 and audit all 13 universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool)
 ./bin/eng-cert check-spec
 
 # 2. Scaffold 3 separated drafts for a project (fails closed until __CONFIRM_FROM_TZ__ replaced)

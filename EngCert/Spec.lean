@@ -50,50 +50,74 @@ structure CollisionRecord where
   volumeMilliMm3 : Nat
   deriving Repr, DecidableEq
 
+/-- Status emitted by an external deterministic domain checker (e.g. MechDfX 0.4.0 / FEMis). -/
+inductive CheckStatus where
+  | pass
+  | warn
+  | fail
+  | inconclusive
+  | usageError
+  deriving Repr, DecidableEq
+
+/-- P0-A: Explicit record of a mandatory external check (MechDfX / FEMis) bound to STEP revision. -/
+structure ExternalCheckRecord where
+  checkId      : String
+  ownerTool    : String    -- e.g. "mechdfx", "femis"
+  toolVersion  : String    -- e.g. "0.4.0", "1.3.0"
+  scope        : String    -- e.g. "ergonomics", "cots", "ssot_bom", "tolerance_bearing"
+  inputSha256  : String    -- valid 64-hex SHA-256 of the checked input artifact
+  reportSha256 : String    -- valid 64-hex SHA-256 of the tool's raw JSON report on disk
+  cadHash      : String    -- verified STEP SHA-256
+  status       : CheckStatus
+  deriving Repr, DecidableEq
+
 /-- Domain-independent engineering & RKD requirement frozen in the Charter. -/
 inductive Requirement where
-  | runParity          (reqId mode runId metric : String) (target : Int) (absTol : Nat) (relTolPermille : Nat)
-  | runLowerBound      (reqId mode runId metric : String) (minVal : Int)
-  | runUpperBound      (reqId mode runId metric : String) (maxVal : Int)
-  | runUnitSystem      (reqId mode runId : String) (expectedUnits : UnitSystem)
-  | submodelMassParity (reqId mode runId : String) (parts : List PartMaterial) (tolPermille : Nat)
-  | crossSolver        (reqId mode runA runB metric : String) (absTol : Nat) (relTolPermille : Nat)
-  | gciConverged       (reqId mode studyId targetRunId qoiKey : String) (formalOrderMilli maxGciPermille : Nat) (allowMarginal : Bool)
-  | cadLowerBound      (reqId metric : String) (minVal : Int)
-  | cadUpperBound      (reqId metric : String) (maxVal : Int)
-  | rkdPackage         (reqId mode packageId : String) (rkdCharter : RkdCharter)
-  | artifactBound      (reqId mode artifactId metric : String) (minVal maxVal : Int)
+  | runParity           (reqId mode runId metric : String) (target : Int) (absTol : Nat) (relTolPermille : Nat)
+  | runLowerBound       (reqId mode runId metric : String) (minVal : Int)
+  | runUpperBound       (reqId mode runId metric : String) (maxVal : Int)
+  | runUnitSystem       (reqId mode runId : String) (expectedUnits : UnitSystem)
+  | submodelMassParity  (reqId mode runId : String) (parts : List PartMaterial) (tolPermille : Nat)
+  | crossSolver         (reqId mode runA runB metric : String) (absTol : Nat) (relTolPermille : Nat)
+  | gciConverged        (reqId mode studyId targetRunId qoiKey : String) (formalOrderMilli maxGciPermille : Nat) (allowMarginal : Bool)
+  | cadLowerBound       (reqId metric : String) (minVal : Int)
+  | cadUpperBound       (reqId metric : String) (maxVal : Int)
+  | rkdPackage          (reqId mode packageId : String) (rkdCharter : RkdCharter)
+  | artifactBound       (reqId mode artifactId metric : String) (minVal maxVal : Int)
+  | externalCheckPassed (reqId mode checkId expectedOwner expectedScope : String) (allowWarn : Bool)
   deriving Repr, DecidableEq
 
 def Requirement.id : Requirement → String
-  | .runParity id ..          => id
-  | .runLowerBound id ..      => id
-  | .runUpperBound id ..      => id
-  | .runUnitSystem id ..      => id
-  | .submodelMassParity id .. => id
-  | .crossSolver id ..        => id
-  | .gciConverged id ..       => id
-  | .cadLowerBound id ..      => id
-  | .cadUpperBound id ..      => id
-  | .rkdPackage id ..         => id
-  | .artifactBound id ..      => id
+  | .runParity id ..           => id
+  | .runLowerBound id ..       => id
+  | .runUpperBound id ..       => id
+  | .runUnitSystem id ..       => id
+  | .submodelMassParity id ..  => id
+  | .crossSolver id ..         => id
+  | .gciConverged id ..        => id
+  | .cadLowerBound id ..       => id
+  | .cadUpperBound id ..       => id
+  | .rkdPackage id ..          => id
+  | .artifactBound id ..       => id
+  | .externalCheckPassed id .. => id
 
 /-- Check whether requirement `r` is allowed to cover a required `ModeSpec`.
     CRITICAL (P0-8): `runUnitSystem` and `cad*Bound` cover NOTHING; a `.physics` mode
     can ONLY be covered by a physical FEM requirement (`runParity`, `runLowerBound`,
     `runUpperBound`, `submodelMassParity`, `crossSolver`, `gciConverged`)! -/
 def Requirement.coversMode (ms : ModeSpec) : Requirement → Prop
-  | .runParity _ m ..          => ms.name = m ∧ ms.kind = .physics
-  | .runLowerBound _ m ..      => ms.name = m ∧ ms.kind = .physics
-  | .runUpperBound _ m ..      => ms.name = m ∧ ms.kind = .physics
-  | .submodelMassParity _ m .. => ms.name = m ∧ ms.kind = .physics
-  | .crossSolver _ m ..        => ms.name = m ∧ ms.kind = .physics
-  | .gciConverged _ m ..       => ms.name = m ∧ ms.kind = .physics
-  | .runUnitSystem ..          => False
-  | .cadLowerBound ..          => False
-  | .cadUpperBound ..          => False
-  | .rkdPackage _ m ..         => ms.name = m ∧ (ms.kind = .rkd ∨ ms.kind = .artifact)
-  | .artifactBound _ m ..      => ms.name = m ∧ ms.kind = .artifact
+  | .runParity _ m ..           => ms.name = m ∧ ms.kind = .physics
+  | .runLowerBound _ m ..       => ms.name = m ∧ ms.kind = .physics
+  | .runUpperBound _ m ..       => ms.name = m ∧ ms.kind = .physics
+  | .submodelMassParity _ m ..  => ms.name = m ∧ ms.kind = .physics
+  | .crossSolver _ m ..         => ms.name = m ∧ ms.kind = .physics
+  | .gciConverged _ m ..        => ms.name = m ∧ ms.kind = .physics
+  | .runUnitSystem ..           => False
+  | .cadLowerBound ..           => False
+  | .cadUpperBound ..           => False
+  | .rkdPackage _ m ..          => ms.name = m ∧ (ms.kind = .rkd ∨ ms.kind = .artifact)
+  | .artifactBound _ m ..       => ms.name = m ∧ ms.kind = .artifact
+  | .externalCheckPassed _ m .. => ms.name = m ∧ ms.kind = .artifact
 
 instance (ms : ModeSpec) (r : Requirement) : Decidable (r.coversMode ms) := by
   cases r <;> (unfold Requirement.coversMode; infer_instance)
@@ -149,11 +173,12 @@ structure ArtifactRecord where
 
 /-- Complete extracted evidence package (pure raw measurements + cryptographic digests). -/
 structure EvidencePackage where
-  cad         : CadEvidence
-  runs        : List SolverRun
-  gci         : List GciRawStudy
-  rkdPackages : List RkdEvidence
-  artifacts   : List ArtifactRecord
+  cad            : CadEvidence
+  runs           : List SolverRun
+  gci            : List GciRawStudy
+  rkdPackages    : List RkdEvidence
+  artifacts      : List ArtifactRecord
+  externalChecks : List ExternalCheckRecord := []
   deriving Repr, DecidableEq
 
 /-! ### Deterministic lookups & uniqueness -/
@@ -184,6 +209,9 @@ def lookupRkd (pkgs : List RkdEvidence) (id : String) : Option RkdEvidence :=
 
 def lookupArtifact (arts : List ArtifactRecord) (id : String) : Option ArtifactRecord :=
   arts.find? (fun a => a.artifactId == id)
+
+def lookupExternalCheck (checks : List ExternalCheckRecord) (id : String) : Option ExternalCheckRecord :=
+  checks.find? (fun c => c.checkId == id)
 
 /-! ### Integrity predicates -/
 
@@ -246,6 +274,25 @@ def ArtifactIntegrity (cadHash : String) (a : ArtifactRecord) : Prop :=
 
 instance (h : String) (a : ArtifactRecord) : Decidable (ArtifactIntegrity h a) := by
   unfold ArtifactIntegrity; infer_instance
+
+def ExternalCheckIntegrity (cadHash : String) (ec : ExternalCheckRecord) : Prop :=
+  ec.cadHash = cadHash ∧
+  ec.ownerTool ≠ "" ∧
+  ec.toolVersion ≠ "" ∧
+  isValidSha256Hex ec.inputSha256 = true ∧
+  isValidSha256Hex ec.reportSha256 = true
+
+instance (h : String) (ec : ExternalCheckRecord) : Decidable (ExternalCheckIntegrity h ec) := by
+  unfold ExternalCheckIntegrity; infer_instance
+
+def CheckStatusAllowed (allowWarn : Bool) (st : CheckStatus) : Prop :=
+  match st with
+  | .pass => True
+  | .warn => allowWarn = true
+  | _     => False
+
+instance (aw : Bool) (st : CheckStatus) : Decidable (CheckStatusAllowed aw st) := by
+  cases st <;> (unfold CheckStatusAllowed; infer_instance)
 
 def resolvePartVolumes (cad : CadEvidence) : List PartMaterial → Option (List MaterialVolume)
   | [] => some []
@@ -354,6 +401,13 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           match lookupMetric a.metrics metric with
           | none     => False
           | some val => minVal ≤ val ∧ val ≤ maxVal
+  | .externalCheckPassed _ _ checkId expectedOwner expectedScope allowWarn =>
+      match lookupExternalCheck p.externalChecks checkId with
+      | none    => False
+      | some ec =>
+          ec.ownerTool = expectedOwner ∧
+          ec.scope = expectedScope ∧
+          CheckStatusAllowed allowWarn ec.status
 
 instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatisfied p req) := by
   cases req with
@@ -414,6 +468,9 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       cases lookupArtifact p.artifacts artId with
       | none => dsimp only; infer_instance
       | some a => dsimp only; cases lookupMetric a.metrics metric <;> (dsimp only; infer_instance)
+  | externalCheckPassed _ _ checkId _ _ _ =>
+      dsimp only [RequirementSatisfied]
+      cases lookupExternalCheck p.externalChecks checkId <;> (dsimp only; infer_instance)
 
 /-- Every required mode must be covered by a requirement matching its `ModeKind`. -/
 def ModeHasRequirement (reqs : List Requirement) (ms : ModeSpec) : Prop :=
@@ -422,7 +479,7 @@ def ModeHasRequirement (reqs : List Requirement) (ms : ModeSpec) : Prop :=
 instance (reqs : List Requirement) (ms : ModeSpec) : Decidable (ModeHasRequirement reqs ms) := by
   unfold ModeHasRequirement; infer_instance
 
-/-- MASTER QUALIFICATION PROPOSITION (v4.1). -/
+/-- MASTER QUALIFICATION PROPOSITION (v4.2). -/
 def QualifiedPackage (c : Charter) (p : EvidencePackage) : Prop :=
   c.requirements ≠ [] ∧
   allDistinctList (c.requirements.map Requirement.id) ∧
@@ -435,6 +492,8 @@ def QualifiedPackage (c : Charter) (p : EvidencePackage) : Prop :=
   allDistinctList (p.rkdPackages.map (·.packageId)) ∧
   allDistinctList (p.artifacts.map (·.artifactId)) ∧
   (∀ a ∈ p.artifacts, ArtifactIntegrity p.cad.cadHash a) ∧
+  allDistinctList (p.externalChecks.map (·.checkId)) ∧
+  (∀ ec ∈ p.externalChecks, ExternalCheckIntegrity p.cad.cadHash ec) ∧
   (∀ req ∈ c.requirements, RequirementSatisfied p req)
 
 instance (c : Charter) (p : EvidencePackage) : Decidable (QualifiedPackage c p) := by
@@ -511,6 +570,11 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
         | none => "artifact_missing"
         | some a => s!"mode={a.mode}, val={lookupMetric a.metrics metric}"
       s!"[REQ/{id}] artifactBound({artId}.{metric} in [{lo},{hi}], mode={mode}): {found}"
+  | .externalCheckPassed id mode checkId expOwner expScope allowWarn =>
+      let found := match lookupExternalCheck p.externalChecks checkId with
+        | none => "external_check_missing"
+        | some ec => s!"owner={ec.ownerTool}/{expOwner}, scope={ec.scope}/{expScope}, ver={ec.toolVersion}, status={repr ec.status}"
+      s!"[REQ/{id}] externalCheckPassed({checkId}, allowWarn={allowWarn}, mode={mode}): {found}"
 
 def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
   let charterErrs :=
@@ -548,9 +612,13 @@ def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
     (checkObligation (allDistinctList (p.artifacts.map (·.artifactId))) "[ARTIFACT] Duplicate artifactId") ++
     (checkAll p.artifacts (ArtifactIntegrity p.cad.cadHash) fun a =>
       s!"[ARTIFACT/INTEGRITY] {a.artifactId} ({a.kind}): cadHashMatch={a.cadHash == p.cad.cadHash}, shaValid={isValidSha256Hex a.artifactSha256}")
+  let extErrs :=
+    (checkObligation (allDistinctList (p.externalChecks.map (·.checkId))) "[EXTCHECK] Duplicate checkId") ++
+    (checkAll p.externalChecks (ExternalCheckIntegrity p.cad.cadHash) fun ec =>
+      s!"[EXTCHECK/INTEGRITY] {ec.checkId} ({ec.ownerTool} {ec.toolVersion}): cadHashMatch={ec.cadHash == p.cad.cadHash}, inShaValid={isValidSha256Hex ec.inputSha256}, repShaValid={isValidSha256Hex ec.reportSha256}")
   let reqErrs :=
     checkAll c.requirements (RequirementSatisfied p) (describeReqFailure p)
-  charterErrs ++ cadErrs ++ runErrs ++ gciErrs ++ rkdErrs ++ artErrs ++ reqErrs
+  charterErrs ++ cadErrs ++ runErrs ++ gciErrs ++ rkdErrs ++ artErrs ++ extErrs ++ reqErrs
 
 /-! ### Universal anti-gaming meta-theorems -/
 
@@ -559,7 +627,7 @@ theorem qualified_physics_modes_backed_by_solver_physics (c : Charter) (p : Evid
     (h : QualifiedPackage c p) (m : String) (hm : ModeSpec.mk m .physics ∈ c.requiredModes) :
     ∃ req ∈ c.requirements, req.coversMode ⟨m, .physics⟩ ∧ RequirementSatisfied p req := by
   have ⟨req, hreq, hcov⟩ := h.2.2.1 ⟨m, .physics⟩ hm
-  exact ⟨req, hreq, hcov, h.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
+  exact ⟨req, hreq, hcov, h.2.2.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
 
 /-- Every solver run and external artifact shares the exact live STEP SHA-256 and valid 64-hex digests. -/
 theorem qualified_unifies_all_revisions (c : Charter) (p : EvidencePackage)
@@ -571,7 +639,7 @@ theorem qualified_unifies_all_revisions (c : Charter) (p : EvidencePackage)
   have haI := h.2.2.2.2.2.2.2.2.2.2.1 a ha
   exact ⟨hrI.1.trans haI.1.symm, hrI.2.1, haI.2.1⟩
 
-/-- Every GCI requirement binds fine mesh & unitSystem to targetRun and proves raw monotonic convergence. -/
+/-- Every GCI requirement binds fine mesh & unitSystem to targetRun and proves non-zero fine QoI & non-tied grids. -/
 theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p)
     (id mode studyId targetRunId qoi : String) (fo mg : Nat) (am : Bool)
@@ -581,9 +649,9 @@ theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePacka
       lookupRun p.runs targetRunId = some tr ∧
       g.unitSystem = tr.unitSystem ∧
       g.fineBundleSha256 = tr.bundleSha256 ∧
-      g.f2Scaled ≠ g.f1Scaled ∧
-      Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled) := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+      g.f1Scaled ≠ 0 ∧
+      g.f2Scaled ≠ g.f1Scaled := by
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hg : lookupGci p.gci studyId with
   | none => rw [hg] at hsat; exact False.elim hsat
@@ -592,8 +660,8 @@ theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePacka
     | none => rw [hg, hr] at hsat; exact False.elim hsat
     | some tr =>
       rw [hg, hr] at hsat
-      have ⟨hne, hlt⟩ := gci_sound_forbids_tied_or_divergent g qoi fo mg am hsat.2.2.2.2
-      exact ⟨g, tr, rfl, rfl, hsat.2.2.1, hsat.2.2.2.1, hne, hlt⟩
+      have ⟨hf1, hne, _⟩ := gci_sound_forbids_tied_or_divergent g qoi fo mg am hsat.2.2.2.2
+      exact ⟨g, tr, rfl, rfl, hsat.2.2.1, hsat.2.2.2.1, hf1, hne⟩
 
 /-- A cross-solver requirement can never be satisfied by comparing the same solver or same bundle against itself. -/
 theorem qualified_cross_solver_truly_independent (c : Charter) (p : EvidencePackage)
@@ -603,7 +671,7 @@ theorem qualified_cross_solver_truly_independent (c : Charter) (p : EvidencePack
     runA ≠ runB ∧
     ∃ rA rB, lookupRun p.runs runA = some rA ∧ lookupRun p.runs runB = some rB ∧
       rA.solver ≠ rB.solver ∧ rA.bundleSha256 ≠ rB.bundleSha256 := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   rcases hsat with ⟨hne, hrest⟩
   cases hA : lookupRun p.runs runA with
@@ -720,6 +788,11 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
       (checkObligation_nil_iff (allDistinctList (p.artifacts.map (·.artifactId))) "[ARTIFACT] Duplicate artifactId")
       (checkAll_nil_iff p.artifacts (ArtifactIntegrity p.cad.cadHash) fun a =>
         s!"[ARTIFACT/INTEGRITY] {a.artifactId} ({a.kind}): cadHashMatch={a.cadHash == p.cad.cadHash}, shaValid={isValidSha256Hex a.artifactSha256}")
+  have hext :=
+    append_iff
+      (checkObligation_nil_iff (allDistinctList (p.externalChecks.map (·.checkId))) "[EXTCHECK] Duplicate checkId")
+      (checkAll_nil_iff p.externalChecks (ExternalCheckIntegrity p.cad.cadHash) fun ec =>
+        s!"[EXTCHECK/INTEGRITY] {ec.checkId} ({ec.ownerTool} {ec.toolVersion}): cadHashMatch={ec.cadHash == p.cad.cadHash}, inShaValid={isValidSha256Hex ec.inputSha256}, repShaValid={isValidSha256Hex ec.reportSha256}")
   have hreq :=
     checkAll_nil_iff c.requirements (RequirementSatisfied p) (describeReqFailure p)
   have hall :=
@@ -728,21 +801,23 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
         (append_iff
           (append_iff
             (append_iff
-              (append_iff hcharter hcad)
-              hrun)
-            hgci)
-          hrkd)
-        hart)
+              (append_iff
+                (append_iff hcharter hcad)
+                hrun)
+              hgci)
+            hrkd)
+          hart)
+        hext)
       hreq
   refine Iff.intro (fun h => ?_) (fun h => ?_)
   · rcases hall.mp h with
-      ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
-          ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, h12⟩
-    exact ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, h12⟩
+      ⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+          ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, ⟨he1, he2⟩⟩, h12⟩
+    exact ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, h12⟩
   · rcases h with
-      ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, h12⟩
+      ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, h12⟩
     exact hall.mpr
-      ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
-          ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, h12⟩
+      ⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+          ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, ⟨he1, he2⟩⟩, h12⟩
 
 end EngCert

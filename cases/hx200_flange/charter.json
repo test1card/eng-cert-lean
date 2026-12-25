@@ -31,6 +31,22 @@
       "expectedUnits": "MM_N_tonne_s"
     },
     {
+      "reqId": "R1a_pressure_dload_min",
+      "type": "runLowerBound",
+      "mode": "pressure_2p5MPa",
+      "runId": "cover_static_fine",
+      "metric": "applied_pressure_kPa_min",
+      "minVal": 2500
+    },
+    {
+      "reqId": "R1b_pressure_dload_max",
+      "type": "runUpperBound",
+      "mode": "pressure_2p5MPa",
+      "runId": "cover_static_fine",
+      "metric": "applied_pressure_kPa_max",
+      "maxVal": 2500
+    },
+    {
       "reqId": "R1_pressure_reaction_balance",
       "type": "runParity",
       "mode": "pressure_2p5MPa",
@@ -105,6 +121,7 @@
         "massRollupTolPermille": 5,
         "requireMaterialOnDraws": true,
         "requireE4Schematic": true,
+        "requireStandardsChecked": true,
         "allowedStandards": [
           "GOST 33259-2015",
           "GOST 7798-70",

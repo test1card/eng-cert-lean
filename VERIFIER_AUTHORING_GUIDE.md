@@ -94,7 +94,7 @@ Never pass a pre-digested `"ssot_status": "PASS"` report to Lean. Export the **r
 A naive Lean checker doing nested `∀ b ∈ bom, ∃ c ∈ cad, ...` is `O(n²)` in kernel reduction — on 125–500 BOM rows it will time out or blow recursion depth.
 
 Use the **untrusted sort + certified linear scan** pattern implemented in [`EngCert/Core/RkdSsot.lean`](EngCert/Core/RkdSsot.lean):
-1. **Python (`engcert/rkd_extractor.py`)** sorts `cad_parts` and `bom_items` by `part_number`, aligns `drawing_callouts` to `bom_items` by `balloon` (appending any unmatched/ghost callouts at the tail so Lean catches them!), and sorts `schematic_designators` & `bom_designators` by `designator`. Python also **live-rehashes every file** in `source_artifacts` on disk (`FILE_MISSING` if absent).
+1. **Python (`engcert/rkd_extractor.py`)** sorts `cad_parts` and `bom_items` by `part_number`, aligns `drawing_callouts` to `bom_items` by `balloon` (appending any unmatched/ghost callouts at the tail so Lean catches them!), and sorts `schematic_designators` & `bom_designators` by `designator`. Python also **live-rehashes every file** in `source_artifacts` on disk (`""` if absent — never `"FILE_MISSING"`).
 2. **Lean 4 (`rkdCheckBool`)** verifies in **certified `O(n · L)` structural recursion** via a character-prefix trie (`StrTrie`, zero `List.mergeSort`, zero `ofReduceBool`):
    - `isStrictlySorted` on `bomItems.map partNumber` (proves both sortedness AND uniqueness in `O(n)`),
    - `StrTrie.allUnique` on `bomItems.map balloon` (`O(n · L)` regardless of order — scales cleanly to 500+ BOM rows without quadratic `whnf` timeouts),
@@ -103,7 +103,7 @@ Use the **untrusted sort + certified linear scan** pattern implemented in [`EngC
    - `desigsMatch` + `allDesigsInBom` (`StrTrie.ofList bomPns`): exact 1:1 bijection of `schematicDesigs ↔ bomDesigs` AND every referenced `partNumber` exists in `bomItems`,
    - Exact integer mg mass rollup (`∑ qty * massEachMg` vs `declaredTotalMassMg` and `modeledBomMassMg` vs `cadTotalMassMg` within `massRollupTolPermille`),
    - Every `sourceDigests` row satisfies `isValidSha256Hex expectedSha256 && expectedSha256 == actualSha256`,
-   - Every `citedStandards` entry (union of top-level `cited_standards` and `bom_items[].standard_ref`) belongs to `RkdCharter.allowedStandards` (when non-empty).
+   - Every `citedStandards` entry (union of top-level `cited_standards` and `bom_items[].standard_ref`) belongs to `RkdCharter.allowedStandards` (when `requireStandardsChecked = true` or `allowedStandards` is non-empty; if `requireStandardsChecked = true`, `allowedStandards` itself must be non-empty).
 3. **Lean 4 Performance & Axiom Discipline:**
    - Use `set_option maxRecDepth 8192` and `set_option maxHeartbeats 400000` (pure resource bounds, **not** axioms) with an external subprocess timeout (`--lean-timeout`, returning `INDETERMINATE` exit `3` on expiry). On KTI2 Rev 3.4 (125 rows, 17 live digests), `decide` proves `QualifiedPackage` in **~4.2s** using only standard `[propext, Classical.choice, Quot.sound]`.
    - **Never** use `native_decide` (introduces `Lean.ofReduceBool` / `Lean.trustCompiler`, expanding the TCB to the compiler).

@@ -105,7 +105,10 @@ def GciStatusAllowed (allowMarginal : Bool) (st : GciStatus) : Prop :=
 instance (am : Bool) (st : GciStatus) : Decidable (GciStatusAllowed am st) := by
   cases st <;> (unfold GciStatusAllowed; infer_instance)
 
-/-- Mathematical GCI convergence checked directly on raw `(h_i, f_i)` inside the Lean 4 kernel. -/
+/-- Mathematical GCI convergence checked directly on raw `(h_i, f_i)` inside the Lean 4 kernel.
+    P1-3 fix: forbids `f1Scaled = 0` (invalid relative %) and only enforces `|e21| < |e32|`
+    when `r21 <= r32` (`h2^2 <= h1 * h3`), avoiding false rejection on asymmetric `r21 > r32` grids
+    while still enforcing exact monotonicity `e21 * e32 > 0` and FEMis `gci.py` status. -/
 def GciMathSound (g : GciRawStudy) (reqQoi : String) (reqFormalOrderMilli : Nat)
     (maxGciPermille : Nat) (allowMarginal : Bool) : Prop :=
   g.qoiKey = reqQoi ∧
@@ -113,10 +116,11 @@ def GciMathSound (g : GciRawStudy) (reqQoi : String) (reqFormalOrderMilli : Nat)
   g.h1Um > 0 ∧
   g.h2Um * 1000 ≥ 1300 * g.h1Um ∧
   g.h3Um * 1000 ≥ 1300 * g.h2Um ∧
+  g.f1Scaled ≠ 0 ∧
   let e21 : Int := g.f2Scaled - g.f1Scaled
   let e32 : Int := g.f3Scaled - g.f2Scaled
   (e21 * e32 > 0) ∧
-  (Int.natAbs e21 < Int.natAbs e32) ∧
+  (g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um → Int.natAbs e21 < Int.natAbs e32) ∧
   g.gciFinePermille ≤ maxGciPermille ∧
   GciStatusAllowed allowMarginal g.status
 
@@ -124,13 +128,17 @@ instance (g : GciRawStudy) (q : String) (fo mg : Nat) (am : Bool) :
     Decidable (GciMathSound g q fo mg am) := by
   unfold GciMathSound; infer_instance
 
-/-- Meta-theorem: no GCI study with tied fine pair (f1 = f2) or diverging grids can satisfy `GciMathSound`. -/
+/-- Meta-theorem: no GCI study with zero fine QoI, tied fine pair (f1 = f2), or diverging equal-r grids
+    can satisfy `GciMathSound`. -/
 theorem gci_sound_forbids_tied_or_divergent (g : GciRawStudy) (q : String) (fo mg : Nat) (am : Bool)
     (h : GciMathSound g q fo mg am) :
-    g.f2Scaled ≠ g.f1Scaled ∧ Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled) := by
-  have hprod : (g.f2Scaled - g.f1Scaled) * (g.f3Scaled - g.f2Scaled) > 0 := h.2.2.2.2.2.1
-  have hlt : Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled) := h.2.2.2.2.2.2.1
-  refine ⟨?_, hlt⟩
+    g.f1Scaled ≠ 0 ∧ g.f2Scaled ≠ g.f1Scaled ∧
+    (g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um → Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled)) := by
+  have hf1 : g.f1Scaled ≠ 0 := h.2.2.2.2.2.1
+  have hprod : (g.f2Scaled - g.f1Scaled) * (g.f3Scaled - g.f2Scaled) > 0 := h.2.2.2.2.2.2.1
+  have hlt : g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um →
+      Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled) := h.2.2.2.2.2.2.2.1
+  refine ⟨hf1, ?_, hlt⟩
   intro heq
   rw [heq, Int.sub_self, Int.zero_mul] at hprod
   exact absurd hprod (by decide)

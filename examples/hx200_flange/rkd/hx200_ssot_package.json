@@ -4,11 +4,14 @@
     "title": "Bolted Pressure Flange Assembly PN25",
     "revision": "Rev B"
   },
+  "assembly_drawings": [
+    "HX200-SB"
+  ],
   "declared_total_mass_kg": 16.832169,
   "source_artifacts": {
     "cad_step": {
       "path": "../hx200_rev_b.step",
-      "sha256": "0e5e5d48de0a516aabdfe1abf6e9de11c6c6d99bf0102e8598c79bc2d51df95e"
+      "sha256": "cb6e9f375f4f68f82eddbe565762ab255751467fa4701306099869dea6e90f37"
     },
     "bom_csv": {
       "path": "hx200_bom_rev_b.csv",
@@ -67,6 +70,7 @@
     {
       "part_number": "HX200.001",
       "balloon": "1",
+      "drawing_id": "HX200-SB",
       "qty": 1,
       "mass_each_kg": 3.077755,
       "material": "SS304L",
@@ -76,6 +80,7 @@
     {
       "part_number": "HX200.002",
       "balloon": "2",
+      "drawing_id": "HX200-SB",
       "qty": 1,
       "mass_each_kg": 5.662478,
       "material": "SS304L",
@@ -85,6 +90,7 @@
     {
       "part_number": "HX200.003",
       "balloon": "3",
+      "drawing_id": "HX200-SB",
       "qty": 1,
       "mass_each_kg": 0.227244,
       "material": "Cu-OFHC",
@@ -94,6 +100,7 @@
     {
       "part_number": "HX200.004",
       "balloon": "4",
+      "drawing_id": "HX200-SB",
       "qty": 1,
       "mass_each_kg": 6.969932,
       "material": "SS304L",
@@ -103,6 +110,7 @@
     {
       "part_number": "GOST 11371-78 M16",
       "balloon": "5",
+      "drawing_id": "HX200-SB",
       "qty": 4,
       "mass_each_kg": 0.021518,
       "material": "A2-70",
@@ -112,6 +120,7 @@
     {
       "part_number": "GOST 7798-70 M16x65",
       "balloon": "6",
+      "drawing_id": "HX200-SB",
       "qty": 4,
       "mass_each_kg": 0.150401,
       "material": "A2-70",
@@ -121,6 +130,7 @@
     {
       "part_number": "GOST 5915-70 M16",
       "balloon": "7",
+      "drawing_id": "HX200-SB",
       "qty": 4,
       "mass_each_kg": 0.031271,
       "material": "A2-70",
@@ -130,6 +140,7 @@
     {
       "part_number": "HX200-PE1-PT100",
       "balloon": "8",
+      "drawing_id": "HX200-SB",
       "qty": 1,
       "mass_each_kg": 0.045,
       "material": "SS316L",
@@ -139,6 +150,7 @@
     {
       "part_number": "HX200-TE1-PT100",
       "balloon": "9",
+      "drawing_id": "HX200-SB",
       "qty": 1,
       "mass_each_kg": 0.032,
       "material": "SS316L",
@@ -148,6 +160,7 @@
     {
       "part_number": "LOCTITE-243",
       "balloon": "10",
+      "drawing_id": "HX200-SB",
       "qty": 1,
       "mass_each_kg": 0.005,
       "material": "Methacrylate",
@@ -157,60 +170,70 @@
   ],
   "drawing_callouts": [
     {
+      "drawing_id": "HX200-SB",
       "balloon": "1",
       "part_number": "HX200.001",
       "qty": 1,
       "material": "SS304L"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "2",
       "part_number": "HX200.002",
       "qty": 1,
       "material": "SS304L"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "3",
       "part_number": "HX200.003",
       "qty": 1,
       "material": "Cu-OFHC"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "4",
       "part_number": "HX200.004",
       "qty": 1,
       "material": "SS304L"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "5",
       "part_number": "GOST 11371-78 M16",
       "qty": 4,
       "material": "A2-70"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "6",
       "part_number": "GOST 7798-70 M16x65",
       "qty": 4,
       "material": "A2-70"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "7",
       "part_number": "GOST 5915-70 M16",
       "qty": 4,
       "material": "A2-70"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "8",
       "part_number": "HX200-PE1-PT100",
       "qty": 1,
       "material": "SS316L"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "9",
       "part_number": "HX200-TE1-PT100",
       "qty": 1,
       "material": "SS316L"
     },
     {
+      "drawing_id": "HX200-SB",
       "balloon": "10",
       "part_number": "LOCTITE-243",
       "qty": 1,

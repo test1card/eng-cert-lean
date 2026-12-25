@@ -30,6 +30,7 @@ from engcert.step_extractor import extract_step_evidence, sha256_file
 
 ROOT = Path(__file__).resolve().parent.parent
 VALID_GCI_STATUSES = {"pass", "marginal", "warn", "inconclusive", "reject"}
+VALID_CHECK_STATUSES = {"pass", "warn", "fail", "inconclusive", "usageError"}
 VALID_CAD_STATUSES = {"modeled", "consumable", "reference"}
 VALID_MODE_KINDS = {"physics", "rkd", "artifact"}
 _ALLOWED_STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -50,6 +51,7 @@ _MANIFEST_ALLOWED_KEYS = {
     "gciStudies",
     "rkdPackages",
     "artifacts",
+    "externalChecks",
 }
 
 
@@ -142,11 +144,13 @@ def _lean_rkd_charter(rc: dict[str, Any]) -> str:
     stds = ", ".join(_lean_str(str(s)) for s in rc.get("allowedStandards", []))
     req_mat = _strict_bool(rc.get("requireMaterialOnDraws", True), "rkdCharter.requireMaterialOnDraws")
     req_e4 = _strict_bool(rc.get("requireE4Schematic", False), "rkdCharter.requireE4Schematic")
+    req_std = _strict_bool(rc.get("requireStandardsChecked", False), "rkdCharter.requireStandardsChecked")
     return (
         "{ "
         f"massRollupTolPermille := {_lean_nat(rc.get('massRollupTolPermille', 5))}, "
         f"requireMaterialOnDraws := {_lean_bool(req_mat)}, "
         f"requireE4Schematic := {_lean_bool(req_e4)}, "
+        f"requireStandardsChecked := {_lean_bool(req_std)}, "
         f"allowedStandards := [{stds}] "
         "}"
     )
@@ -203,6 +207,12 @@ def _lean_requirement(req: dict[str, Any]) -> str:
         return (
             f".artifactBound {rid} {_lean_str(req['mode'])} {_lean_str(req['artifactId'])} {_lean_str(req['metric'])} "
             f"{_lean_int(req['minVal'])} {_lean_int(req['maxVal'])}"
+        )
+    if t == "externalCheckPassed":
+        aw = _strict_bool(req.get("allowWarn", False), f"requirements[{req['reqId']}].allowWarn")
+        return (
+            f".externalCheckPassed {rid} {_lean_str(req['mode'])} {_lean_str(req['checkId'])} "
+            f"{_lean_str(req['expectedOwner'])} {_lean_str(req['expectedScope'])} {_lean_bool(aw)}"
         )
     raise ValueError(f"Unsupported requirement type: {t!r}")
 
@@ -340,6 +350,30 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         for a in pkg.get("artifacts", [])
     ]
 
+    ext_lines = []
+    for ec in pkg.get("externalChecks", []):
+        st = str(ec["status"])
+        if st not in VALID_CHECK_STATUSES:
+            raise ValueError(f"Invalid external check status {st!r}")
+        ext_lines.append(
+            "    {\n"
+            f"      checkId := {_lean_str(ec['checkId'])},\n"
+            f"      ownerTool := {_lean_str(ec['ownerTool'])},\n"
+            f"      toolVersion := {_lean_str(ec['toolVersion'])},\n"
+            f"      scope := {_lean_str(ec['scope'])},\n"
+            f"      inputSha256 := {_lean_str(ec['inputSha256'])},\n"
+            f"      reportSha256 := {_lean_str(ec['reportSha256'])},\n"
+            f"      cadHash := {_lean_str(ec['cadHash'])},\n"
+            f"      status := .{st}\n"
+            "    }"
+        )
+
+    # P1-7 Python 3.11 compatibility: pre-join newline lists outside f-string expressions!
+    runs_body = ",\n".join(run_lines)
+    gci_body = ",\n".join(gci_lines)
+    rkd_body = ",\n".join(rkd_lines)
+    arts_body = ",\n".join(art_lines)
+    exts_body = ",\n".join(ext_lines)
     header_comment = f"/- Frozen Charter SHA-256: {charter_sha256} -/\n" if charter_sha256 else ""
     return f"""{header_comment}import EngCert
 
@@ -375,16 +409,19 @@ def evidence : EvidencePackage := {{
     measurements := {_lean_metrics(cad.get('measurements', []))}
   }},
   runs := [
-{",\n".join(run_lines)}
+{runs_body}
   ],
   gci := [
-{",\n".join(gci_lines)}
+{gci_body}
   ],
   rkdPackages := [
-{",\n".join(rkd_lines)}
+{rkd_body}
   ],
   artifacts := [
-{",\n".join(art_lines)}
+{arts_body}
+  ],
+  externalChecks := [
+{exts_body}
   ]
 }}
 """
@@ -489,8 +526,14 @@ def verify_package(
 
     if res.returncode == 0 and ax_ok and no_sorry:
         if out_cert is not None:
+            # P1-7 atomic certificate publication via temp file + os.replace
             out_cert.parent.mkdir(parents=True, exist_ok=True)
-            out_cert.write_text(cert_src, encoding="utf-8")
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".lean.tmp", dir=out_cert.parent, encoding="utf-8", delete=False
+            ) as tf:
+                tf.write(cert_src)
+                tmp_cert = Path(tf.name)
+            os.replace(tmp_cert, out_cert)
         return {
             "status": "QUALIFIED",
             "outcome": "PROVED",
@@ -666,6 +709,60 @@ def _extract_artifact_record(
     return rec, prov
 
 
+def _map_external_status(raw: Any) -> str:
+    s = str(raw or "").strip().upper()
+    if s == "PASS":
+        return "pass"
+    if s == "WARN":
+        return "warn"
+    if s == "FAIL":
+        return "fail"
+    if s == "INCONCLUSIVE":
+        return "inconclusive"
+    return "usageError"
+
+
+def _extract_external_check_record(
+    spec: dict[str, Any],
+    *,
+    base_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """P0-A: Extract a mandatory external MechDfX / FEMis check report with live SHA-256 verification."""
+    rpath = _resolve_path(spec["reportJsonPath"], base_dir)
+    if not rpath.is_file():
+        raise FileNotFoundError(f"External check report JSON not found: {rpath}")
+    rep_sha = sha256_file(rpath)
+    payload = load_strict_json(rpath)
+
+    ipath = _resolve_path(spec["inputPath"], base_dir)
+    if not ipath.is_file():
+        raise FileNotFoundError(f"External check input file not found: {ipath}")
+    in_sha = sha256_file(ipath)
+
+    cad_hash = ""
+    if spec.get("provenanceManifestPath"):
+        ppath = _resolve_path(spec["provenanceManifestPath"], base_dir)
+        if ppath.is_file():
+            pm = load_strict_json(ppath)
+            if str(pm.get("report_sha256", "")) == rep_sha and str(pm.get("input_sha256", "")) == in_sha:
+                cad_hash = str(pm.get("step_sha256", ""))
+
+    raw_status = payload.get("status") or payload.get("overall") or payload.get("verdict")
+    status = _map_external_status(raw_status)
+    rec = {
+        "checkId": str(spec["checkId"]),
+        "ownerTool": str(spec["ownerTool"]),
+        "toolVersion": str(spec["toolVersion"]),
+        "scope": str(spec["scope"]),
+        "inputSha256": in_sha,
+        "reportSha256": rep_sha,
+        "cadHash": cad_hash,
+        "status": status,
+    }
+    prov = {**rec, "reportPath": str(rpath), "inputPath": str(ipath)}
+    return rec, prov
+
+
 def audit_project(
     charter_path: str | Path,
     manifest_path: str | Path,
@@ -807,6 +904,12 @@ def audit_project(
         artifacts.append(rec)
         art_prov.append(prov)
 
+    ext_checks, ext_prov = [], []
+    for ec_spec in raw_manifest.get("externalChecks", []):
+        rec, prov = _extract_external_check_record(ec_spec, base_dir=base_dir)
+        ext_checks.append(rec)
+        ext_prov.append(prov)
+
     evidence_pkg: dict[str, Any] = {
         "revision": str(raw_manifest.get("revision", mpath.stem)),
         "cad": cad_evidence,
@@ -814,6 +917,7 @@ def audit_project(
         "gci": gcis,
         "rkdPackages": rkd_pkgs,
         "artifacts": artifacts,
+        "externalChecks": ext_checks,
     }
 
     if out_evidence is not None:
@@ -839,5 +943,6 @@ def audit_project(
         "gci": gci_prov,
         "rkdPackages": rkd_prov,
         "artifacts": art_prov,
+        "externalChecks": ext_prov,
     }
     return report

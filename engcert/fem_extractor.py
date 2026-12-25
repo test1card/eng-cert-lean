@@ -138,9 +138,9 @@ def _parse_ccx_inp_coverage(
     target_rf_set: str | None = None,
     actual_stress_elems: set[int] | None = None,
     actual_disp_nodes: set[int] | None = None,
+    stress_to_kpa: float = 1000.0,
 ) -> tuple[dict[str, int], list[Path]]:
-    """Per-STEP CalculiX .inp coverage audit with *INCLUDE recursion, element-line continuation,
-    step *BOUNDARY inheritance, FREQUENCY=0 filtering, and intersection against ACTUAL .dat IDs."""
+    """Per-STEP CalculiX .inp coverage + *DLOAD pressure audit with *INCLUDE recursion."""
     all_nodes: set[int] = set()
     all_elems: set[int] = set()
     nsets: dict[str, set[int]] = {}
@@ -153,6 +153,7 @@ def _parse_ccx_inp_coverage(
     step_stress_sets: dict[int, list[str | None]] = {}
     step_disp_sets: dict[int, list[str | None]] = {}
     step_rf_sets: dict[int, list[str | None]] = {}
+    step_dload_pressures: dict[int, list[float]] = {}
 
     section: str | None = None
     cur_set: str | None = None
@@ -199,6 +200,7 @@ def _parse_ccx_inp_coverage(
                 step_stress_sets[cur_step] = []
                 step_disp_sets[cur_step] = []
                 step_rf_sets[cur_step] = []
+                step_dload_pressures[cur_step] = []
                 section = None
             elif kw == "*END STEP":
                 section = None
@@ -234,6 +236,10 @@ def _parse_ccx_inp_coverage(
                         base_boundary_nodes.clear()
                     else:
                         step_boundary[cur_step].clear()
+            elif kw == "*DLOAD":
+                section = "dload"
+                if params.get("OP") == "NEW" and cur_step > 0:
+                    step_dload_pressures[cur_step].clear()
             elif kw == "*EL PRINT":
                 if params.get("FREQUENCY") == "0":
                     section = None
@@ -320,6 +326,15 @@ def _parse_ccx_inp_coverage(
                     base_boundary_nodes.update(bset)
                 else:
                     step_boundary[cur_step].update(bset)
+        elif section == "dload" and cur_step > 0:
+            toks = [t.strip() for t in s.split(",") if t.strip()]
+            if len(toks) >= 3 and re.match(r"^P[1-6]$", toks[1].upper()):
+                try:
+                    pval = float(toks[2].replace("D", "E").replace("d", "e"))
+                except ValueError:
+                    continue
+                if math.isfinite(pval):
+                    step_dload_pressures[cur_step].append(pval)
 
     out: dict[str, int] = {}
     if cur_step == 0:
@@ -350,6 +365,11 @@ def _parse_ccx_inp_coverage(
             last_set = rf_sets[-1]
             rf_n = all_nodes if last_set is None else nsets.get(last_set, set())
         out["rf_boundary_coverage_permille"] = (len(rf_n & b_nodes) * 1000) // len(b_nodes)
+    dloads = step_dload_pressures.get(active_step, [])
+    if dloads:
+        out["dload_face_count"] = len(dloads)
+        out["applied_pressure_kPa_min"] = int(math.floor(min(dloads) * stress_to_kpa))
+        out["applied_pressure_kPa_max"] = int(math.ceil(max(dloads) * stress_to_kpa))
     return out, include_files
 
 
@@ -628,8 +648,9 @@ def _inspect_single_solver_bundle(
             bundle_files.append((f"include_{idx}_{inc_p.name}", inc_p))
 
     ccx_all_siblings = (len(missing_ccx_roles) == 0) if solver == "CalculiX" else True
-    run_completed = bool(ev["diagnostics"]["run_completed"]) and ccx_all_siblings
-    solver_errors = int(ev["diagnostics"]["errors"])
+    journal_conflict = bool(ev["diagnostics"].get("journal_conflict", False))
+    run_completed = bool(ev["diagnostics"]["run_completed"]) and ccx_all_siblings and (not journal_conflict)
+    solver_errors = int(ev["diagnostics"]["errors"]) + (1 if journal_conflict else 0)
     return {
         "ev": ev,
         "solver": solver,
@@ -637,6 +658,7 @@ def _inspect_single_solver_bundle(
         "include_files": include_files,
         "bundle_files": bundle_files,
         "missing_ccx_roles": missing_ccx_roles,
+        "journal_conflict": journal_conflict,
         "run_completed": run_completed,
         "solver_errors": solver_errors,
     }
@@ -683,17 +705,26 @@ def extract_solver_run(
     rx = ev.get("results", {}).get("reactions", [])
     target_rf_set: str | None = None
     if rx:
-        target_rf_set = str(rx[-1].get("set", "")) or None
-        mag = float(rx[-1]["magnitude"])
-        if not math.isfinite(mag):
+        last_rx = rx[-1]
+        target_rf_set = str(last_rx.get("set", "")) or None
+        mag = float(last_rx["magnitude"])
+        fx = float(last_rx.get("fx", 0.0))
+        fy = float(last_rx.get("fy", 0.0))
+        fz = float(last_rx.get("fz", 0.0))
+        if not all(math.isfinite(x) for x in (mag, fx, fy, fz)):
             solver_errors += 1
             run_completed = False
         else:
             metrics["reaction_mag_mN"] = int(round(mag * scales["force_to_mN"]))
-            lines["reaction_mag_mN"] = rx[-1].get("line")
+            metrics["reaction_fx_mN"] = int(round(fx * scales["force_to_mN"]))
+            metrics["reaction_fy_mN"] = int(round(fy * scales["force_to_mN"]))
+            metrics["reaction_fz_mN"] = int(round(fz * scales["force_to_mN"]))
+            lines["reaction_mag_mN"] = last_rx.get("line")
 
+    # P0-E sync with FEMis extract_solver.py: never accept anisotropic modal mass as total structural mass!
     raw_mass = ev.get("model", {}).get("total_mass")
-    if raw_mass is not None:
+    mass_kind = ev.get("model", {}).get("mass_kind")
+    if raw_mass is not None and mass_kind != "anisotropic_effective_modal_mass":
         mval = float(raw_mass)
         if not math.isfinite(mval) or mval < 0.0:
             solver_errors += 1
@@ -765,6 +796,7 @@ def extract_solver_run(
                 target_rf_set=target_rf_set,
                 actual_stress_elems=peaks["actual_stress_elems"],
                 actual_disp_nodes=peaks["actual_disp_nodes"],
+                stress_to_kpa=scales["stress_to_kPa"],
             )
             metrics.update(inp_cov)
 
@@ -818,6 +850,7 @@ def extract_solver_run(
         "bundleSha256": bundle_sha,
         "cadHashSource": prov_source,
         "missingCcxRoles": info["missing_ccx_roles"],
+        "journalConflict": bool(ev.get("diagnostics", {}).get("journal_conflict")),
         "metrics": metrics,
         "lines": lines,
     }
