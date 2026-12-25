@@ -90,8 +90,18 @@ def extract_rkd_package(
     sch_sorted = sorted(data.get("schematic_designators", []), key=lambda r: str(r["designator"]))
     bdes_sorted = sorted(data.get("bom_designators", []), key=lambda r: str(r["designator"]))
 
-    # 3. Extract cited standard codes if explicitly listed or requested
+    # 3. Extract cited standard codes: prefer top-level `cited_standards`, else harvest `bom_items[].standard_ref`
+    #    (100% compatible with strict `mechdfx/scripts/ssot_bom_check.py` schema which has additionalProperties: false!)
     cited_standards: list[str] = list(data.get("cited_standards", []))
+    if not cited_standards:
+        from_bom = sorted(
+            {
+                str(r["standard_ref"]).strip()
+                for r in bom_sorted
+                if r.get("standard_ref") is not None and str(r.get("standard_ref")).strip()
+            }
+        )
+        cited_standards = from_bom
     if not cited_standards and spec.get("scanStandardsInHeader"):
         hdr_text = json.dumps(data.get("document_header", {}), ensure_ascii=False)
         cited_standards = sorted(set(_STD_RE.findall(hdr_text)))

@@ -775,11 +775,16 @@ def extract_gci_study(
         "cadHashSource": prov_source,
         "h_source": h_source,
         "h_um": [h1_um, h2_um, h3_um],
+        "r21": gci_res.get("r21"),
+        "r32": gci_res.get("r32"),
         "f": [f1, f2, f3],
         "lines": [ln1, ln2, ln3],
+        "regime": gci_res.get("regime"),
         "observed_order_p": gci_res.get("observed_order_p"),
+        "order_relative_error": gci_res.get("order_relative_error"),
         "gci_fine_pct": gci_pct,
         "gci_status": status_str,
+        "warnings": list(gci_res.get("warnings") or []),
         "files": [str(p_fine), str(p_med), str(p_coarse)],
     }
     return record, provenance

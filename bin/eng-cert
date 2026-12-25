@@ -92,10 +92,16 @@ def _print_human_report(report: dict[str, Any]) -> None:
         if ext.get("runs"):
             print(f"  FEM runs extracted: {len(ext['runs'])}")
         for g in ext.get("gci", []):
+            r21 = g.get("r21")
+            r32 = g.get("r32")
+            r_str = f", r=[{r21:.3f},{r32:.3f}]" if (isinstance(r21, (int, float)) and isinstance(r32, (int, float))) else ""
             print(
-                f"  GCI [{g['studyId']}]: qoi={g['qoiKey']}, f={g['f']}, "
+                f"  GCI [{g['studyId']}]: qoi={g['qoiKey']}{r_str}, f={g['f']}, "
                 f"gci_fine={g.get('gci_fine_pct')}%, p={g.get('observed_order_p')}, status={g.get('gci_status')}"
             )
+            if g.get("gci_status") != "pass":
+                for w in g.get("warnings", []):
+                    print(f"    * GCI reason: {w}")
         for rkd in ext.get("rkdPackages", []):
             print(
                 f"  RKD [{rkd['packageId']}]: cad={rkd['n_cad_parts']}, bom={rkd['n_bom_items']}, "

@@ -13,7 +13,7 @@ description: >-
   (use `mechdfx`) or to set up/solve FEA/CFD models (use `femis`).
 license: Apache-2.0
 metadata:
-  version: "4.0.0"
+  version: "4.0.1"
 ---
 
 # `eng-cert` — Formal Lean 4 Engineering & RKD/ESKD Verifier
@@ -81,8 +81,25 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
     "inp_sha256": "<sha256 of run.inp>"
   }
   ```
-  For CalculiX static runs, keep `.inp`, `.sta`, `.dat`, `.log` together; print `*NODE PRINT, NSET=<full_bc_set>, TOTALS=ONLY` (`RF`) on the **last `*STEP`** (never `FREQUENCY=0`).
-- **RKD/ESKD (`mechdfx`):** emit raw-table `ssot_package.json` listing `cad_parts`, `bom_items` (`cad_status`: `modeled|consumable|reference`), `drawing_callouts`, `schematic_designators`, `bom_designators`, `declared_total_mass_kg`, `cited_standards`, and `source_artifacts` with real paths + SHA-256 digests on disk.
+  - **Minimal CalculiX `.inp` output cards (on the LAST `*STEP`, never `FREQUENCY=0`):**
+    - Static run (`reaction_mag_mN`, `rf_boundary_coverage_permille`, `max_disp_um`, `max_mises_kPa`, `stress_elset_coverage_permille`):
+      ```text
+      *NODE PRINT, NSET=<FULL_BC_NSET>, TOTALS=ONLY
+      RF
+      *NODE PRINT, NSET=NALL
+      U
+      *EL PRINT, ELSET=E_GAUGE
+      S
+      ```
+    - Modal run (`mode_1_mHz` AND `mesh_mass_g` from CalculiX `TOTAL EFFECTIVE MASS` — plain `*STATIC` does NOT emit mesh mass):
+      ```text
+      *STEP
+      *FREQUENCY
+      4
+      *END STEP
+      ```
+  - **3-Mesh GCI grid sizing note:** When `hValuesMm` is omitted in `manifest.json`, `eng-cert` computes effective 3D spacing strictly as `h_i = N_elems^(-1/3)` from each `.inp` (`inferred_3D_N_elems`). On unstructured 3D meshes, target **≥ 2.3× element-count growth per refinement level** so `r21 = (N1/N2)^(1/3) >= 1.30` and `r32 = (N2/N3)^(1/3) >= 1.30`. Also ensure `manifest.json` float `formalOrder` matches `charter.json` integer `formalOrderMilli = round(formalOrder * 1000)` (`gci.py` flags `marginal` if `|p_obs - formalOrder| / formalOrder > 25%` or `r < 1.30`; exact reasons appear in `extraction.gci[].warnings`).
+- **RKD/ESKD (`mechdfx`-compatible `ssot_package.json`):** A single `ssot_package.json` validates cleanly under BOTH `mechdfx/scripts/ssot_bom_check.py` (strict `additionalProperties: false`) AND `eng-cert audit`. Put standard codes in `bom_items[].standard_ref` (automatically harvested into Lean `citedStandards` when top-level `cited_standards` is absent) and use `cad_status` values `modeled | bulk_consumable | unmodeled_discrete` (non-`modeled` items map to Lean `.consumable`, `reference` maps to `.reference`).
 
 ### Step 3 — Run the Formal Lean 4 Gate
 ```bash
@@ -95,19 +112,32 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
   --json
 ```
 - Exit `0` → **`GO (QUALIFIED)`**: Lean 4 kernel proved `QualifiedPackage charter evidence` (`0` `sorryAx`, `0` `ofReduceBool`, standard axioms only).
-- Exit `2` → **`NO-GO (WITHHELD)`**: read `open_obligations` (formally complete via `diagnose_iff_qualified`), fix the underlying CAD / FEA / RKD defect, re-run, and never relax `charter.json` without explicit engineer approval.
+- Exit `2` → **`NO-GO (WITHHELD)`**: read `open_obligations` (formally complete via `diagnose_iff_qualified`) and `extraction.gci[].warnings`, fix the underlying CAD / FEA / RKD defect, and never relax `charter.json` without explicit engineer approval.
 
 ---
 
-## Compact Schema Reference (`charter.json` & `manifest.json`)
+## Complete Schema Reference
 
-### Supported `charter.json` `Requirement` types
+### `charter.json` top-level skeleton
+```json
+{
+  "projectName": "My_Assembly",
+  "requiredModes": ["static", "modal", "rkd"],
+  "allowedDetachedParts": [],
+  "allowedCollisions": [
+    {"partA": "Nut_M4", "partB": "Bolt_M4", "maxVolumeMilliMm3": 5000}
+  ],
+  "requirements": [ ... ]
+}
+```
+
+### Supported `Requirement` types inside `charter.json.requirements`
 - `runUnitSystem`: `{"reqId", "type": "runUnitSystem", "mode", "runId", "expectedUnits": "SI_m_kg_s"|"MM_N_tonne_s"|"MM_N_kg_ms"}`
 - `runParity`: `{"reqId", "type": "runParity", "mode", "runId", "metric", "target", "absTol", "relTolPermille"}`
-- `runLowerBound` / `runUpperBound`: `{"reqId", "type", "mode", "runId", "metric", "minVal"|"maxVal"}`
+- `runLowerBound` / `runUpperBound`: `{"reqId", "type": "runLowerBound"|"runUpperBound", "mode", "runId", "metric", "minVal"|"maxVal"}`
   - Auto-extracted run metrics: `reaction_mag_mN`, `mesh_mass_g`, `max_disp_um`, `max_mises_kPa`, `mode_1_mHz`, `buckling_sf_milli`, `has_negative_buckling`, `min_signed_buckling_sf_milli`, `heat_abs_mW`, `heat_net_mW`, `max_temp_mK`, `min_temp_mK`, `stress_elset_coverage_permille`, `disp_nset_coverage_permille`, `rf_boundary_coverage_permille`, `single_layer_pct`.
-- `submodelMassParity`: `{"reqId", "type": "submodelMassParity", "mode", "runId", "parts": [{"partName": "*"|"<STEP Label>", "densityKgM3": 7850}], "tolPermille": 15}` (uses live OCCT volumes!)
-- `crossSolver`: `{"reqId", "type": "crossSolver", "mode", "runA", "runB", "metric", "absTol", "relTolPermille"}` (requires two distinct solvers + distinct `bundleSha256`)
+- `submodelMassParity`: `{"reqId", "type": "submodelMassParity", "mode", "runId", "parts": [{"partName": "*"|"<STEP Label>", "densityKgM3": 7850}], "tolPermille": 15}` (resolves live OCCT part volumes!)
+- `crossSolver`: `{"reqId", "type": "crossSolver", "mode", "runA", "runB", "metric", "absTol", "relTolPermille"}` (requires 2 distinct solvers + distinct `bundleSha256`)
 - `gciConverged`: `{"reqId", "type": "gciConverged", "mode", "studyId", "targetRunId", "qoiKey", "formalOrderMilli", "maxGciPermille", "allowMarginal": false}`
   - Supported `qoiKey`: `max_disp_um`, `max_mises_kPa`, `reaction_mag_mN`, `mode_1_mHz`, `heat_net_mW`, `heat_set_abs:<SET>`.
 - `cadLowerBound` / `cadUpperBound` (cannot cover `requiredModes`): `{"reqId", "type", "metric", "minVal"|"maxVal"}`
@@ -126,12 +156,39 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
   ],
   "gciStudies": [
     {"studyId": "disp_gci", "mode": "static", "unitSystem": "MM_N_tonne_s",
-     "qoiKey": "max_disp_um", "formalOrder": 3.0,
+     "qoiKey": "max_disp_um", "formalOrder": 2.0,
      "finePath": "fem/fine.dat", "medPath": "fem/med.dat", "coarsePath": "fem/coarse.dat",
      "meshManifestPath": "fem/fine_mesh_manifest.json"}
   ],
   "rkdPackages": [{"packageId": "rkd", "ssotPackagePath": "rkd/ssot_package.json"}],
   "artifacts": []
+}
+```
+
+### `ssot_package.json` item-level skeleton (shared 1:1 with `mechdfx`)
+```json
+{
+  "document_header": {"document_id": "ASM-001", "revision": "Rev 1"},
+  "declared_total_mass_kg": 0.128363,
+  "source_artifacts": {
+    "cad_step": {"path": "../cad/asm.step", "sha256": "<64-hex>"},
+    "bom_csv":  {"path": "bom.csv",         "sha256": "<64-hex>"}
+  },
+  "cad_parts": [
+    {"part_number": "ASM-001-01", "qty": 1, "mass_each_kg": 0.120931, "material": "PETG"}
+  ],
+  "bom_items": [
+    {"balloon": "1", "part_number": "ASM-001-01", "qty": 1, "mass_each_kg": 0.120931,
+     "material": "PETG", "standard_ref": null, "cad_status": "modeled"},
+    {"balloon": "2", "part_number": "ISO-4762-M4", "qty": 2, "mass_each_kg": 0.002664,
+     "material": "Steel 8.8", "standard_ref": "ISO 4762", "cad_status": "modeled"}
+  ],
+  "drawing_callouts": [
+    {"balloon": "1", "part_number": "ASM-001-01", "qty": 1, "material": "PETG"},
+    {"balloon": "2", "part_number": "ISO-4762-M4", "qty": 2, "material": "Steel 8.8"}
+  ],
+  "schematic_designators": [],
+  "bom_designators": []
 }
 ```
 

@@ -281,3 +281,41 @@ def test_rt11_thin_step_caught_by_live_submodel_mass_parity_even_if_manifest_for
     rep = audit_project(c_p, m_p)
     assert rep["verdict"] == "NO-GO"
     assert any("R5_step_mass_parity" in ob for ob in rep["open_obligations"]), rep["open_obligations"]
+
+
+def test_rt12_mechdfx_strict_ssot_harvests_bom_standard_ref(tmp_path):
+    """A mechdfx-strict ssot_package.json (no top-level `cited_standards`, standards inside `bom_items[].standard_ref`)
+    MUST be harvested cleanly so fabricated standards in `standard_ref` are caught by Lean RkdPackageSound."""
+    from engcert.rkd_extractor import extract_rkd_package
+
+    dummy_step = tmp_path / "part.step"
+    dummy_step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    ssot_p = tmp_path / "ssot_mechdfx.json"
+    ssot_p.write_text(
+        json.dumps(
+            {
+                "document_header": {"document_id": "X-1", "revision": "Rev 1"},
+                "declared_total_mass_kg": 0.1,
+                "source_artifacts": {"cad_step": {"path": "part.step", "sha256": _sha256(dummy_step)}},
+                "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "PETG"}],
+                "bom_items": [
+                    {
+                        "balloon": "1",
+                        "part_number": "P1",
+                        "qty": 1,
+                        "mass_each_kg": 0.1,
+                        "material": "PETG",
+                        "standard_ref": "ISO 4762",
+                        "cad_status": "modeled",
+                    }
+                ],
+                "drawing_callouts": [{"balloon": "1", "part_number": "P1", "qty": 1, "material": "PETG"}],
+                "schematic_designators": [],
+                "bom_designators": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec, _ = extract_rkd_package({"packageId": "p", "ssotPackagePath": str(ssot_p)}, base_dir=tmp_path)
+    assert rec["citedStandards"] == ["ISO 4762"]
+
