@@ -1,0 +1,249 @@
+{
+  "projectName": "KTI2.000.000 Cryogenic Thermal Conductivity Meter",
+  "requiredModes": [
+    "vacuum_1bar",
+    "modal_structural",
+    "cryo_4K_70K",
+    "assembly_eskd"
+  ],
+  "allowedDetachedParts": [
+    "Koltso_tsentriruyushchee_ISOK200_verkh_01",
+    "Koltso_tsentriruyushchee_ISOK200_razem_01",
+    "Zazhimy_ISOK200_M10_verkh_8sht_01",
+    "Zazhimy_ISOK200_M10_verkh_8sht_02",
+    "Zazhimy_ISOK200_M10_verkh_8sht_03",
+    "Zazhimy_ISOK200_M10_verkh_8sht_04",
+    "Zazhimy_ISOK200_M10_verkh_8sht_05",
+    "Zazhimy_ISOK200_M10_verkh_8sht_06",
+    "Zazhimy_ISOK200_M10_verkh_8sht_07",
+    "Zazhimy_ISOK200_M10_verkh_8sht_08",
+    "Zazhimy_ISOK200_M10_razem_8sht_01",
+    "Zazhimy_ISOK200_M10_razem_8sht_02",
+    "Zazhimy_ISOK200_M10_razem_8sht_03",
+    "Zazhimy_ISOK200_M10_razem_8sht_04",
+    "Zazhimy_ISOK200_M10_razem_8sht_05",
+    "Zazhimy_ISOK200_M10_razem_8sht_06",
+    "Zazhimy_ISOK200_M10_razem_8sht_07",
+    "Zazhimy_ISOK200_M10_razem_8sht_08",
+    "Port_P1_KF40_khomut_nakidnoy",
+    "Port_P2_KF40_khomut_nakidnoy",
+    "Port_P3_KF25_khomut_nakidnoy",
+    "Port_P4_KF25_khomut_nakidnoy",
+    "Port_P4_KF25_khomut_ZJ52T",
+    "Port_P4_KF25_khomut_ZJ27",
+    "Port_P4_KF25_khomut_klapana"
+  ],
+  "allowedCollisions": [],
+  "requirements": [
+    {
+      "reqId": "R0_vessel_ccx_units",
+      "type": "runUnitSystem",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_ccx",
+      "expectedUnits": "SI_m_kg_s"
+    },
+    {
+      "reqId": "R0b_vessel_mapdl_units",
+      "type": "runUnitSystem",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_mapdl",
+      "expectedUnits": "SI_m_kg_s"
+    },
+    {
+      "reqId": "R1_vessel_load_ccx",
+      "type": "runParity",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_ccx",
+      "metric": "reaction_mag_mN",
+      "target": 1286300,
+      "absTol": 0,
+      "relTolPermille": 10
+    },
+    {
+      "reqId": "R2_vessel_load_mapdl",
+      "type": "runParity",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_mapdl",
+      "metric": "reaction_mag_mN",
+      "target": 1286300,
+      "absTol": 0,
+      "relTolPermille": 10
+    },
+    {
+      "reqId": "R3_vessel_cross_solver_load",
+      "type": "crossSolver",
+      "mode": "vacuum_1bar",
+      "runA": "vessel_ccx",
+      "runB": "vessel_mapdl",
+      "metric": "reaction_mag_mN",
+      "absTol": 0,
+      "relTolPermille": 10
+    },
+    {
+      "reqId": "R4_vessel_mass_mapdl",
+      "type": "runParity",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_mapdl",
+      "metric": "mesh_mass_g",
+      "target": 21250,
+      "absTol": 0,
+      "relTolPermille": 20
+    },
+    {
+      "reqId": "R5_vessel_buckling_sf",
+      "type": "runLowerBound",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_mapdl",
+      "metric": "buckling_sf_milli",
+      "minVal": 5000
+    },
+    {
+      "reqId": "R5b_vessel_no_neg_buckling",
+      "type": "runUpperBound",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_mapdl",
+      "metric": "has_negative_buckling",
+      "maxVal": 0
+    },
+    {
+      "reqId": "R6_vessel_no_single_layer",
+      "type": "runUpperBound",
+      "mode": "vacuum_1bar",
+      "runId": "vessel_ccx",
+      "metric": "single_layer_pct",
+      "maxVal": 0
+    },
+    {
+      "reqId": "R7_s1_mass_ccx",
+      "type": "runParity",
+      "mode": "modal_structural",
+      "runId": "s1_modal_ccx",
+      "metric": "mesh_mass_g",
+      "target": 2770,
+      "absTol": 0,
+      "relTolPermille": 20
+    },
+    {
+      "reqId": "R8_s1_mass_mapdl",
+      "type": "runParity",
+      "mode": "modal_structural",
+      "runId": "s1_modal_mapdl",
+      "metric": "mesh_mass_g",
+      "target": 2770,
+      "absTol": 0,
+      "relTolPermille": 20
+    },
+    {
+      "reqId": "R9_s1_cross_solver_f1",
+      "type": "crossSolver",
+      "mode": "modal_structural",
+      "runA": "s1_modal_ccx",
+      "runB": "s1_modal_mapdl",
+      "metric": "mode_1_mHz",
+      "absTol": 0,
+      "relTolPermille": 20
+    },
+    {
+      "reqId": "R10_s1_f1_min",
+      "type": "runLowerBound",
+      "mode": "modal_structural",
+      "runId": "s1_modal_ccx",
+      "metric": "mode_1_mHz",
+      "minVal": 100000
+    },
+    {
+      "reqId": "R11_s2_mass_ccx",
+      "type": "runParity",
+      "mode": "modal_structural",
+      "runId": "s2_modal_ccx",
+      "metric": "mesh_mass_g",
+      "target": 6395,
+      "absTol": 0,
+      "relTolPermille": 20
+    },
+    {
+      "reqId": "R12_s2_f1_min",
+      "type": "runLowerBound",
+      "mode": "modal_structural",
+      "runId": "s2_modal_ccx",
+      "metric": "mode_1_mHz",
+      "minVal": 100000
+    },
+    {
+      "reqId": "R13_s1_flange_heat_17W",
+      "type": "runParity",
+      "mode": "cryo_4K_70K",
+      "runId": "s1_flange_thermal",
+      "metric": "heat_abs_mW",
+      "target": 17000,
+      "absTol": 0,
+      "relTolPermille": 10
+    },
+    {
+      "reqId": "R14_tol_m3_bearing_land",
+      "type": "artifactBound",
+      "mode": "assembly_eskd",
+      "artifactId": "kti2_tol_dfm",
+      "metric": "m3_bearing_land_um",
+      "minVal": 500,
+      "maxVal": 50000
+    },
+    {
+      "reqId": "R15_tol_m4_bearing_land",
+      "type": "artifactBound",
+      "mode": "assembly_eskd",
+      "artifactId": "kti2_tol_dfm",
+      "metric": "m4_bearing_land_um",
+      "minVal": 500,
+      "maxVal": 50000
+    },
+    {
+      "reqId": "R16_tol_a10_outer_rim_land",
+      "type": "artifactBound",
+      "mode": "assembly_eskd",
+      "artifactId": "kti2_tol_dfm",
+      "metric": "a10_outer_rim_land_um",
+      "minVal": 500,
+      "maxVal": 50000
+    },
+    {
+      "reqId": "R17_tol_top_lid_rem_wall",
+      "type": "artifactBound",
+      "mode": "assembly_eskd",
+      "artifactId": "kti2_tol_dfm",
+      "metric": "top_lid_rem_wall_um",
+      "minVal": 5000,
+      "maxVal": 50000
+    },
+    {
+      "reqId": "R18_tol_s2_lab_rem_wall",
+      "type": "artifactBound",
+      "mode": "assembly_eskd",
+      "artifactId": "kti2_tol_dfm",
+      "metric": "s2_lab_rem_wall_um",
+      "minVal": 1500,
+      "maxVal": 50000
+    },
+    {
+      "reqId": "R19_tol_dfm_all_pass",
+      "type": "artifactBound",
+      "mode": "assembly_eskd",
+      "artifactId": "kti2_tol_dfm",
+      "metric": "all_pass",
+      "minVal": 1,
+      "maxVal": 1
+    },
+    {
+      "reqId": "R20_kti2_rkd_ssot_125row",
+      "type": "rkdPackage",
+      "mode": "assembly_eskd",
+      "packageId": "kti2_rev3_rkd",
+      "rkdCharter": {
+        "massRollupTolPermille": 5,
+        "requireMaterialOnDraws": true,
+        "requireE4Schematic": true,
+        "allowedStandards": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "schema": "engcert.artifact_provenance.v1",
+  "artifactId": "kti2_tol_dfm",
+  "step_file": "kti2_full_assembly.step",
+  "step_sha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
+  "artifact_file": "mechdfx_tol_dfm_report.json",
+  "artifact_sha256": "ee6ee3a9aa0b4d209b26e0b37f72f58b53b23c9b8f4a6455aca142444148d830"
+}

@@ -1,0 +1,8 @@
+{
+  "schema": "engcert.provenance_manifest.v1",
+  "runId": "s1_modal_mapdl",
+  "step_file": "kti2_full_assembly.step",
+  "step_sha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
+  "solver_file": "mapdl_stage1_shield_rev3_fine.out",
+  "solver_sha256": "80b23d81a1afb77bbef92707d5d35280c69664a62468a45c7d0a5e315da956e9"
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""eng-cert — Domain-independent engineering qualification verifier (STEP + FEM/GCI + Lean 4 v3)."""
+"""eng-cert (v4) — Hardened engineering & RKD qualification verifier backed by OpenCASCADE, FEMis, and Lean 4."""
 from __future__ import annotations
 
 import argparse
@@ -15,24 +15,28 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from engcert.init_scanner import scan_project_dir
-from engcert.pipeline import _env_with_elan, _run_lean_file, audit_case, verify_package
-
-_ALLOWED_STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+from engcert.pipeline import _ALLOWED_STANDARD_AXIOMS, _env_with_elan, _run_lean_file, audit_project, verify_package
 
 
 def cmd_check_spec() -> int:
     env = _env_with_elan()
     t0 = time.perf_counter()
-    subprocess.run(["lake", "build", "EngCert.Spec"], cwd=ROOT, env=env, check=True)
+    subprocess.run(["lake", "build"], cwd=ROOT, env=env, check=True)
     theorems = [
-        "EngCert.qualified_modes_backed_by_satisfied_requirements",
+        "EngCert.Core.unit_system_scales_positive",
+        "EngCert.Core.gci_sound_forbids_tied_or_divergent",
+        "EngCert.Core.rkd_cad_bom_qty_parity",
+        "EngCert.Core.rkd_no_ghost_callout",
+        "EngCert.Core.rkd_schematic_designators_closed",
+        "EngCert.Core.rkd_all_source_digests_verified",
+        "EngCert.qualified_modes_backed_by_non_cad_requirements",
         "EngCert.qualified_unifies_all_revisions",
-        "EngCert.qualified_requires_distinct_gci_meshes",
+        "EngCert.qualified_gci_bound_to_run_and_monotone",
         "EngCert.qualified_cross_solver_truly_independent",
-        "EngCert.qualified_forbids_unauthorized_detached",
+        "EngCert.qualified_forbids_unauthorized_cad_defects",
         "EngCert.diagnose_iff_qualified",
     ]
-    check_src = "import EngCert.Spec\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
+    check_src = "import EngCert\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
     res = _run_lean_file(check_src, env)
     dt = time.perf_counter() - t0
     if res.returncode != 0 or "sorryAx" in res.stdout or "ofReduceBool" in res.stdout:
@@ -46,7 +50,7 @@ def cmd_check_spec() -> int:
             if bad:
                 print(f"ERROR: non-standard axioms detected: {bad}\n{res.stdout}", file=sys.stderr)
                 return 2
-    print(f"OK: EngCert.Spec v3 compiled and all {len(theorems)} universal theorems verified ({dt:.2f}s).")
+    print(f"OK: EngCert v4 compiled and all {len(theorems)} universal theorems verified ({dt:.2f}s).")
     print(res.stdout.strip())
     return 0
 
@@ -57,9 +61,11 @@ def _print_human_report(report: dict[str, Any]) -> None:
     lean_s = report.get("lean_elapsed_s", 0.0)
     total_s = report.get("total_elapsed_s", lean_s)
     ax_label = "std-only" if report.get("axioms") else "0"
+    ch_sha = (report.get("charter_sha256") or "")[:12]
     print(
         f"{verdict} ({status}): {report['project']} [{report['revision']}] "
-        f"(Lean4 kernel={report['kernel_verified']}, axioms={ax_label}, lean={lean_s:.2f}s, total={total_s:.2f}s)"
+        f"(Lean4 kernel={report['kernel_verified']}, axioms={ax_label}, charter={ch_sha or 'inline'}, "
+        f"lean={lean_s:.2f}s, total={total_s:.2f}s)"
     )
 
     ext = report.get("extraction")
@@ -69,31 +75,32 @@ def _print_human_report(report: dict[str, Any]) -> None:
             cache_tag = " [cached]" if step.get("cached") else ""
             print(
                 f"  STEP{cache_tag}: {Path(step['path']).name} (sha256={step['sha256'][:12]}..., "
-                f"solids={step['total_solids']}, invalid={step['invalid_solids']}, "
-                f"collisions={step['static_collisions']}, detached={step['detached_fragments']}, "
-                f"vol={step['total_volume_mm3']} mm^3)"
+                f"unit={step.get('step_length_unit')}, solids={step['total_solids']}, "
+                f"invalid={step['invalid_solids']}, collisions={step['static_collisions']}, "
+                f"detached={step['detached_fragments']}, vol={step['total_volume_mm3']} mm^3)"
             )
             for col in step.get("collisions", [])[:5]:
-                p_i = col.get("part_i", f"#{col['solid_i']}")
-                p_j = col.get("part_j", f"#{col['solid_j']}")
                 print(
-                    f"    * COLLISION ({p_i}, {p_j}): "
+                    f"    * COLLISION ({col['part_i']}, {col['part_j']}): "
                     f"vol={col.get('volume_mm3')} mm^3 @ {col.get('center_mm')}"
                 )
             for det in step.get("detached_details", [])[:5]:
-                pname = det.get("part_name", f"#{det['solid_index']}")
-                near = det.get("nearest_main_part", f"#{det.get('nearest_main_solid')}")
                 print(
-                    f"    * DETACHED '{pname}': gap={det.get('min_gap_mm')} mm "
-                    f"to '{near}' @ {det.get('center_mm')}"
+                    f"    * DETACHED '{det['part_name']}': gap={det.get('min_gap_mm')} mm "
+                    f"to '{det.get('nearest_main_part')}' @ {det.get('center_mm')}"
                 )
-        runs = ext.get("runs", [])
-        if runs:
-            print(f"  FEM runs extracted: {len(runs)}")
+        if ext.get("runs"):
+            print(f"  FEM runs extracted: {len(ext['runs'])}")
         for g in ext.get("gci", []):
             print(
-                f"  GCI [{g['studyId']}]: qoi={g['qoi']}, f={g['f']}, "
+                f"  GCI [{g['studyId']}]: qoi={g['qoiKey']}, f={g['f']}, "
                 f"gci_fine={g.get('gci_fine_pct')}%, p={g.get('observed_order_p')}, status={g.get('gci_status')}"
+            )
+        for rkd in ext.get("rkdPackages", []):
+            print(
+                f"  RKD [{rkd['packageId']}]: cad={rkd['n_cad_parts']}, bom={rkd['n_bom_items']}, "
+                f"callouts={rkd['n_drawing_callouts']}, E4={rkd['n_schematic_desigs']}, "
+                f"digests={rkd['n_source_digests']}"
             )
 
     if report["open_obligations"]:
@@ -105,29 +112,31 @@ def _print_human_report(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="eng-cert", description="Domain-independent Lean 4 engineering verifier.")
+    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check-spec", help="Build EngCert.Spec v3 and audit all 6 universal theorems.")
+    sub.add_parser("check-spec", help="Build EngCert v4 and audit all 12 universal theorems.")
 
-    p_init = sub.add_parser("init", help="Scan a project folder (STEP + CCX/MAPDL + GCI + JSON) and emit a fail-closed draft case.json.")
+    p_init = sub.add_parser("init", help="Scan a project directory into separate charter.draft.json, manifest.draft.json, and scan_report.json.")
     p_init.add_argument("project_dir", help="Path to engineering project directory.")
-    p_init.add_argument("--out", default=None, help="Output draft case JSON path (prints summary if set, or JSON to stdout).")
-    p_init.add_argument("--step", default=None, help="Explicit STEP file path (defaults to largest .step/.stp found).")
+    p_init.add_argument("--out-dir", required=True, help="Directory to write separated draft files.")
+    p_init.add_argument("--step", default=None, help="Explicit STEP file path.")
+    p_init.add_argument("--units", default="MM_N_tonne_s", help="Solver unitSystem enum (SI_m_kg_s | MM_N_tonne_s | MM_N_kg_ms).")
     p_init.add_argument("--skip-step-audit", action="store_true", help="Skip live OCCT STEP audit during scan.")
     p_init.add_argument("--cache-dir", default=None, help="Optional STEP cache directory.")
-    p_init.add_argument("--json", action="store_true", help="Print full draft JSON to stdout.")
+    p_init.add_argument("--json", action="store_true", help="Print JSON summary.")
 
-    p_aud = sub.add_parser("audit", help="Run end-to-end audit on a case JSON (Charter + STEP + FEM + GCI + Artifacts).")
-    p_aud.add_argument("case", help="Path to case JSON file.")
+    p_aud = sub.add_parser("audit", help="Run hardened end-to-end audit over separated --charter and --manifest.")
+    p_aud.add_argument("--charter", required=True, help="Path to frozen Charter JSON.")
+    p_aud.add_argument("--manifest", required=True, help="Path to artifact Manifest JSON.")
     p_aud.add_argument("--out-cert", default=None, help="Optional path to save proven .lean certificate on GO.")
     p_aud.add_argument("--out-evidence", default=None, help="Optional path to save extracted evidence JSON.")
-    p_aud.add_argument("--cache-dir", default=None, help="Optional STEP audit cache directory (keyed by SHA-256).")
+    p_aud.add_argument("--cache-dir", default=None, help="Optional STEP audit cache directory.")
     p_aud.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
 
-    p_ver = sub.add_parser("verify", help="Verify an evidence package JSON against a charter JSON in Lean 4.")
-    p_ver.add_argument("--charter", required=True, help="Path to frozen charter JSON.")
-    p_ver.add_argument("--evidence", required=True, help="Path to extracted evidence JSON.")
+    p_ver = sub.add_parser("verify", help="Verify pre-extracted Charter JSON + EvidencePackage JSON in Lean 4.")
+    p_ver.add_argument("--charter", required=True, help="Path to frozen Charter JSON.")
+    p_ver.add_argument("--evidence", required=True, help="Path to extracted EvidencePackage JSON.")
     p_ver.add_argument("--out-cert", default=None, help="Optional path to save proven .lean certificate on GO.")
     p_ver.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
 
@@ -136,39 +145,27 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_spec()
 
     if args.cmd == "init":
-        draft = scan_project_dir(
+        summary = scan_project_dir(
             args.project_dir,
-            out_path=args.out,
+            out_dir=args.out_dir,
             step_override=args.step,
+            unit_system=args.units,
             skip_step_audit=bool(args.skip_step_audit),
             cache_dir=args.cache_dir,
         )
-        if args.json or not args.out:
-            print(json.dumps(draft, indent=2, ensure_ascii=False))
+        if args.json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
         else:
-            sm = draft["_scan_summary"]
-            sa = sm.get("step_audit")
-            print(f"Draft case written: {args.out}")
-            print(f"  STEP: {draft['geometry']['stepPath']} (candidates={len(sm['step_candidates'])})")
-            if sa:
-                print(
-                    f"    solids={sa['total_solids']}, collisions={sa['static_collisions']}, "
-                    f"detached={len(sa['detached_part_names'])}, vol={sa['total_volume_mm3']} mm^3"
-                )
-            print(
-                f"  Discovered: {len(draft['runs'])} solver runs, "
-                f"{len(draft['gciStudies'])} GCI triplets, "
-                f"{len(draft['artifacts'])} audit JSONs"
-            )
-            print(
-                f"  Draft requirements: {len(draft['charter']['requirements'])} "
-                f"({sm['unconfirmed_targets_count']} awaiting __CONFIRM_FROM_TZ__)"
-            )
+            print(f"Separated draft emitted in {args.out_dir}:")
+            print(f"  Charter (clean, 0 observed numbers): {summary['charter_path']} ({summary['unconfirmed_charter_fields']} fields awaiting __CONFIRM_FROM_TZ__)")
+            print(f"  Manifest (discovered artifacts):     {summary['manifest_path']} (runs={summary['runs_found']}, gci={summary['gci_triplets_found']}, rkd={summary['rkd_packages_found']})")
+            print(f"  Scan report (observed diagnostics):  {summary['scan_report_path']}")
         return 0
 
     if args.cmd == "audit":
-        report = audit_case(
-            args.case,
+        report = audit_project(
+            args.charter,
+            args.manifest,
             out_cert=Path(args.out_cert) if args.out_cert else None,
             out_evidence=Path(args.out_evidence) if args.out_evidence else None,
             cache_dir=Path(args.cache_dir) if args.cache_dir else None,

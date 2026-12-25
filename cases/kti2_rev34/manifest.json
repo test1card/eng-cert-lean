@@ -1,0 +1,129 @@
+{
+  "revision": "Rev 3.4 (7/7 GO + 125-row raw RKD SSOT)",
+  "geometry": {
+    "stepPath": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/cad/kti2_full_assembly.step",
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
+  "runs": [
+    {
+      "runId": "vessel_ccx",
+      "mode": "vacuum_1bar",
+      "unitSystem": "SI_m_kg_s",
+      "path": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/vessel/ccx_fine/vessel_rev3_fine_static.dat",
+      "provenanceManifestPath": "provenance/vessel_ccx_provenance.json",
+      "singleLayerAuditJson": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/vessel/o1_vessel_summary.json",
+      "singleLayerAuditKey": [
+        "ccx_fine",
+        "wall_layers_audit",
+        "single_elem_pct"
+      ]
+    },
+    {
+      "runId": "vessel_mapdl",
+      "mode": "vacuum_1bar",
+      "unitSystem": "SI_m_kg_s",
+      "path": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/vessel/mapdl_vessel_rev3_fine/vessel_rev3_mapdl_fine.out",
+      "provenanceManifestPath": "provenance/vessel_mapdl_provenance.json"
+    },
+    {
+      "runId": "s1_modal_ccx",
+      "mode": "modal_structural",
+      "unitSystem": "SI_m_kg_s",
+      "path": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/stages/ccx_stage1_shield_rev3_fine/stage1_shield_rev3_fine_modal6.dat",
+      "provenanceManifestPath": "provenance/s1_modal_ccx_provenance.json"
+    },
+    {
+      "runId": "s1_modal_mapdl",
+      "mode": "modal_structural",
+      "unitSystem": "SI_m_kg_s",
+      "path": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/stages/mapdl_stage1_shield_rev3_fine/mapdl_stage1_shield_rev3_fine.out",
+      "provenanceManifestPath": "provenance/s1_modal_mapdl_provenance.json"
+    },
+    {
+      "runId": "s2_modal_ccx",
+      "mode": "modal_structural",
+      "unitSystem": "SI_m_kg_s",
+      "path": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/stages/ccx_stage2_lantern_rev3_fine/stage2_lantern_rev3_fine_modal6.dat",
+      "provenanceManifestPath": "provenance/s2_modal_ccx_provenance.json"
+    },
+    {
+      "runId": "s1_flange_thermal",
+      "mode": "cryo_4K_70K",
+      "unitSystem": "SI_m_kg_s",
+      "path": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/s1_flange_thermal/s1_45k_worst_aged_17p0W/s1_45k_worst_aged_17p0W.dat",
+      "provenanceManifestPath": "provenance/s1_flange_thermal_provenance.json"
+    }
+  ],
+  "gciStudies": [],
+  "rkdPackages": [
+    {
+      "packageId": "kti2_rev3_rkd",
+      "ssotPackagePath": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/kd/rev3_drawings_sp/ssot_package_rev3.json"
+    }
+  ],
+  "artifacts": [
+    {
+      "artifactId": "kti2_tol_dfm",
+      "mode": "assembly_eskd",
+      "kind": "tolerance_dfm",
+      "jsonPath": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/cad/mechdfx_tol_dfm_report.json",
+      "provenanceManifestPath": "provenance/kti2_tol_dfm_provenance.json",
+      "extractMetrics": {
+        "all_pass": [
+          "all_pass"
+        ],
+        "m3_bearing_land_um": {
+          "keys": [
+            "checks",
+            "1_M3_head_on_000_015_OD8p2_ID3p2",
+            "result",
+            "effective_bearing_land_mm"
+          ],
+          "scale": 1000,
+          "round": "floor"
+        },
+        "m4_bearing_land_um": {
+          "keys": [
+            "checks",
+            "2_M4_head_on_000_014_OD10p4_ID4p3",
+            "result",
+            "effective_bearing_land_mm"
+          ],
+          "scale": 1000,
+          "round": "floor"
+        },
+        "a10_outer_rim_land_um": {
+          "keys": [
+            "checks",
+            "3_000_014_OD10p4_on_A10_OD10p0_outer_rim",
+            "result",
+            "effective_bearing_land_mm"
+          ],
+          "scale": 1000,
+          "round": "floor"
+        },
+        "top_lid_rem_wall_um": {
+          "keys": [
+            "checks",
+            "7_top_lid_001_001_18mm_6xM6_blind_tap",
+            "result",
+            "remaining_wall_mm"
+          ],
+          "scale": 1000,
+          "round": "floor"
+        },
+        "s2_lab_rem_wall_um": {
+          "keys": [
+            "checks",
+            "8_s2_lab_002_003_EG_M2p5x8_depth7p0_blind_tap_vented",
+            "result",
+            "remaining_wall_mm"
+          ],
+          "scale": 1000,
+          "round": "floor"
+        }
+      }
+    }
+  ]
+}

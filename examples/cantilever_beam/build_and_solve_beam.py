@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
-"""Independent non-cryostat mechanical domain benchmark: Steel Cantilever Beam (200 x 20 x 10 mm).
+"""Independent mechanical domain benchmark (v4): Steel Cantilever Beam (200 x 20 x 10 mm).
 
-Built and solved 100% LIVE from scratch:
-  1. Generates real 3D STEP (`beam.step`) in OpenCASCADE (`freecadcmd`).
+Built and solved 100% LIVE from scratch with cryptographic STEP -> INP mesh manifests:
+  1. Generates real 3D STEP (`beam_200x20x10.step` and `beam_200x20x8_wrong.step`) in OpenCASCADE (`freecadcmd`).
   2. Generates 3 systematically refined quadratic C3D10 meshes (`coarse`, `medium`, `fine`) in `gmsh`.
-  3. Solves all 3 static meshes + fine modal analysis LIVE in CalculiX (`/usr/bin/ccx`).
-  4. Emits frozen Charter + case manifest (`cases/cantilever_beam_ok.json` and `cases/cantilever_beam_overloaded.json`)
-     where mass parity is checked directly against `STEP volume * rho` and GCI runs directly on the 3 raw `.dat` files.
-
-Analytical Euler-Bernoulli reference (L=200 mm, b=20 mm, h=10 mm, E=210 GPa, rho=7850 kg/m^3, F=500 N):
-  - Volume = 40,000 mm^3 -> Mass = 314.0 g
-  - I = b*h^3/12 = 1666.67 mm^4
-  - Tip deflection delta = F*L^3 / (3*E*I) = 3.8095 mm = 3810 um
-  - 1st bending frequency f1 = (1.875^2 / (2*pi*L^2)) * sqrt(E*I / (rho*A)) = 209.8 Hz
+  3. Writes cryptographic `*_mesh_manifest.json` (`step_sha256` -> `inp_sha256`) for every solved mesh.
+  4. Solves all 3 static meshes + fine modal + overloaded 700 N case LIVE in CalculiX (`/usr/bin/ccx`).
+  5. Emits physically separated v4 files:
+     - `cases/cantilever_beam/charter.json`
+     - `cases/cantilever_beam/manifest_ok.json`
+     - `cases/cantilever_beam/manifest_bad.json`
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import math
 import shutil
 import subprocess
 import tempfile
@@ -30,7 +27,18 @@ RAW_DIR = BEAM_DIR / "raw_ccx"
 L_MM, B_MM, H_MM = 200.0, 20.0, 10.0
 E_MPA = 210000.0
 NU = 0.30
-RHO_TONNE_MM3 = 7.85e-9  # consistent mm-N-tonne-s unit system (1 tonne = 1e6 g)
+RHO_TONNE_MM3 = 7.85e-9  # consistent MM_N_tonne_s unit system
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _build_beam_step(step_path: Path, h_mm: float = H_MM) -> None:
@@ -53,7 +61,6 @@ def _build_beam_step(step_path: Path, h_mm: float = H_MM) -> None:
 
 
 def _mesh_step_to_inp(step_path: Path, lc_mm: float, out_msh_inp: Path) -> tuple[dict[int, tuple[float, float, float]], list[tuple[int, list[int]]]]:
-    """Mesh STEP into quadratic C3D10 tetrahedra using system `gmsh` and parse nodes/elements."""
     gmsh_bin = shutil.which("gmsh")
     if not gmsh_bin:
         raise RuntimeError("`gmsh` not found")
@@ -102,12 +109,14 @@ def _mesh_step_to_inp(step_path: Path, lc_mm: float, out_msh_inp: Path) -> tuple
 
 def _run_ccx_case(
     stem: str,
+    step_path: Path,
+    lc_mm: float,
     nodes: dict[int, tuple[float, float, float]],
     elems: list[tuple[int, list[int]]],
     *,
     tip_load_n: float = 500.0,
     run_modal: bool = False,
-) -> Path:
+) -> tuple[Path, Path]:
     ccx_bin = shutil.which("ccx")
     if not ccx_bin:
         raise RuntimeError("`ccx` not found")
@@ -118,8 +127,6 @@ def _run_ccx_case(
     if not root_nodes or not tip_nodes:
         raise RuntimeError(f"Failed to locate root ({len(root_nodes)}) or tip ({len(tip_nodes)}) nodes.")
 
-    # Pick element set away from sharp clamped corner (x in [20, 180]) for honest engineering stress,
-    # or mid-span / nominal bending gauge region (x in [40, 160]) -> analytical sigma(x=40) = 240 MPa.
     mid_elems = []
     for eid, conn in elems:
         xs = [nodes[nid][0] for nid in conn]
@@ -187,7 +194,28 @@ def _run_ccx_case(
     (RAW_DIR / f"{stem}.log").write_text(res.stdout + "\n" + res.stderr, encoding="utf-8")
     if res.returncode != 0 or "Job finished" not in res.stdout:
         raise RuntimeError(f"CalculiX failed on {stem}:\n{res.stdout[-800:]}\n{res.stderr[-800:]}")
-    return RAW_DIR / f"{stem}.dat"
+
+    # Emit cryptographic mesh provenance manifest binding STEP -> INP
+    mm_path = RAW_DIR / f"{stem}_mesh_manifest.json"
+    mm_path.write_text(
+        json.dumps(
+            {
+                "schema": "engcert.mesh_manifest.v1",
+                "mesher": "gmsh",
+                "lc_mm": lc_mm,
+                "nodes": len(nodes),
+                "elements_c3d10": len(elems),
+                "step_file": step_path.name,
+                "step_sha256": _sha256(step_path),
+                "inp_file": inp_path.name,
+                "inp_sha256": _sha256(inp_path),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return RAW_DIR / f"{stem}.dat", mm_path
 
 
 def main() -> int:
@@ -205,23 +233,36 @@ def main() -> int:
         nodes, elems = _mesh_step_to_inp(step_ok, lc, tmp_inp)
         tmp_inp.unlink(missing_ok=True)
         meshes[label] = (nodes, elems, lc)
-        _run_ccx_case(f"beam_static_{label}", nodes, elems, tip_load_n=500.0, run_modal=False)
+        _run_ccx_case(f"beam_static_{label}", step_ok, lc, nodes, elems, tip_load_n=500.0, run_modal=False)
         print(f"Solved static {label} (lc={lc} mm): nodes={len(nodes)}, c3d10={len(elems)}")
 
-    # Fine modal run (prints total mass in tonne -> scale 1e6 -> grams!)
-    fnodes, felems, _ = meshes["fine"]
-    _run_ccx_case("beam_modal_fine", fnodes, felems, run_modal=True)
+    fnodes, felems, flc = meshes["fine"]
+    _run_ccx_case("beam_modal_fine", step_ok, flc, fnodes, felems, run_modal=True)
     print("Solved modal fine")
 
-    # Overloaded static run (F = 700 N -> deflection ~5.33 mm > 4.0 mm limit, stress > 355 MPa!)
-    _run_ccx_case("beam_static_overloaded", fnodes, felems, tip_load_n=700.0, run_modal=False)
+    _run_ccx_case("beam_static_overloaded", step_ok, flc, fnodes, felems, tip_load_n=700.0, run_modal=False)
     print("Solved static overloaded (700 N)")
 
     charter = {
         "projectName": "Cantilever Beam S355 (200x20x10 mm, F=500 N)",
         "requiredModes": ["static_500N", "modal_free"],
         "allowedDetachedParts": [],
+        "allowedCollisions": [],
         "requirements": [
+            {
+                "reqId": "R0_static_units",
+                "type": "runUnitSystem",
+                "mode": "static_500N",
+                "runId": "beam_static_fine",
+                "expectedUnits": "MM_N_tonne_s",
+            },
+            {
+                "reqId": "R0b_modal_units",
+                "type": "runUnitSystem",
+                "mode": "modal_free",
+                "runId": "beam_modal_fine",
+                "expectedUnits": "MM_N_tonne_s",
+            },
             {
                 "reqId": "R1_reaction_balance",
                 "type": "runParity",
@@ -229,7 +270,8 @@ def main() -> int:
                 "runId": "beam_static_fine",
                 "metric": "reaction_mag_mN",
                 "target": 500000,
-                "tolPermille": 5,
+                "absTol": 0,
+                "relTolPermille": 5,
             },
             {
                 "reqId": "R2_tip_deflection_limit",
@@ -252,15 +294,18 @@ def main() -> int:
                 "type": "gciConverged",
                 "mode": "static_500N",
                 "studyId": "beam_tip_disp_gci",
+                "targetRunId": "beam_static_fine",
+                "qoiKey": "max_disp_um",
+                "formalOrderMilli": 3000,
                 "maxGciPermille": 10,
                 "allowMarginal": False,
             },
             {
                 "reqId": "R5_step_mass_parity",
-                "type": "stepMassParity",
+                "type": "submodelMassParity",
                 "mode": "modal_free",
                 "runId": "beam_modal_fine",
-                "densityKgM3": 7850,
+                "parts": [{"partName": "*", "densityKgM3": 7850}],
                 "tolPermille": 10,
             },
             {
@@ -290,25 +335,22 @@ def main() -> int:
             {
                 "reqId": "R9_step_length_min",
                 "type": "cadLowerBound",
-                "mode": "static_500N",
                 "metric": "bbox_x_um",
                 "minVal": 199500,
             },
             {
                 "reqId": "R10_step_length_max",
                 "type": "cadUpperBound",
-                "mode": "static_500N",
                 "metric": "bbox_x_um",
                 "maxVal": 200500,
             },
         ],
     }
 
-    case_ok = {
+    manifest_ok = {
         "revision": "Rev A (500 N nominal, live gmsh+ccx)",
-        "charter": charter,
         "geometry": {
-            "stepPath": "../examples/cantilever_beam/beam_200x20x10.step",
+            "stepPath": "../../examples/cantilever_beam/beam_200x20x10.step",
             "volTolMm3": 0.001,
             "contactTolMm": 0.20,
         },
@@ -316,34 +358,39 @@ def main() -> int:
             {
                 "runId": "beam_static_fine",
                 "mode": "static_500N",
-                "path": "../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
+                "unitSystem": "MM_N_tonne_s",
+                "path": "../../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
+                "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json",
             },
             {
                 "runId": "beam_modal_fine",
                 "mode": "modal_free",
-                "path": "../examples/cantilever_beam/raw_ccx/beam_modal_fine.dat",
-                "massUnitToG": 1000000.0,
+                "unitSystem": "MM_N_tonne_s",
+                "path": "../../examples/cantilever_beam/raw_ccx/beam_modal_fine.dat",
+                "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_modal_fine_mesh_manifest.json",
             },
         ],
         "gciStudies": [
             {
                 "studyId": "beam_tip_disp_gci",
                 "mode": "static_500N",
-                "finePath": "../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
-                "medPath": "../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
-                "coarsePath": "../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
-                "qoi": "max_disp",
-                "formalOrder": 3.0,  # P2 (C3D10) L2 displacement formal order = k + 1 = 3.0
+                "unitSystem": "MM_N_tonne_s",
+                "qoiKey": "max_disp_um",
+                "formalOrder": 3.0,
+                "finePath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
+                "medPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
+                "coarsePath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
+                "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json",
             }
         ],
+        "rkdPackages": [],
         "artifacts": [],
     }
 
-    case_bad = {
-        "revision": "Rev B (wrong thin STEP + overloaded 700 N)",
-        "charter": charter,
+    manifest_bad = {
+        "revision": "Rev B (overloaded 700 N + stale GCI fine run)",
         "geometry": {
-            "stepPath": "../examples/cantilever_beam/beam_200x20x8_wrong.step",
+            "stepPath": "../../examples/cantilever_beam/beam_200x20x10.step",
             "volTolMm3": 0.001,
             "contactTolMm": 0.20,
         },
@@ -351,34 +398,41 @@ def main() -> int:
             {
                 "runId": "beam_static_fine",
                 "mode": "static_500N",
-                "path": "../examples/cantilever_beam/raw_ccx/beam_static_overloaded.dat",
+                "unitSystem": "MM_N_tonne_s",
+                "path": "../../examples/cantilever_beam/raw_ccx/beam_static_overloaded.dat",
+                "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_overloaded_mesh_manifest.json",
             },
             {
                 "runId": "beam_modal_fine",
                 "mode": "modal_free",
-                "path": "../examples/cantilever_beam/raw_ccx/beam_modal_fine.dat",
-                "massUnitToG": 1000000.0,
+                "unitSystem": "MM_N_tonne_s",
+                "path": "../../examples/cantilever_beam/raw_ccx/beam_modal_fine.dat",
+                "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_modal_fine_mesh_manifest.json",
             },
         ],
         "gciStudies": [
             {
                 "studyId": "beam_tip_disp_gci",
                 "mode": "static_500N",
-                "finePath": "../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
-                "medPath": "../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
-                "coarsePath": "../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
-                "qoi": "max_disp",
-                "formalOrder": 3.0,  # P2 (C3D10) L2 displacement formal order = k + 1 = 3.0
+                "unitSystem": "MM_N_tonne_s",
+                "qoiKey": "max_disp_um",
+                "formalOrder": 3.0,
+                "finePath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
+                "medPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
+                "coarsePath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
+                "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json",
             }
         ],
+        "rkdPackages": [],
         "artifacts": [],
     }
 
-    cases_dir = ROOT / "cases"
-    cases_dir.mkdir(parents=True, exist_ok=True)
-    (cases_dir / "cantilever_beam_ok.json").write_text(json.dumps(case_ok, indent=2) + "\n", encoding="utf-8")
-    (cases_dir / "cantilever_beam_bad.json").write_text(json.dumps(case_bad, indent=2) + "\n", encoding="utf-8")
-    print("Emitted cases/cantilever_beam_ok.json and cases/cantilever_beam_bad.json")
+    cdir = ROOT / "cases" / "cantilever_beam"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "charter.json").write_text(json.dumps(charter, indent=2) + "\n", encoding="utf-8")
+    (cdir / "manifest_ok.json").write_text(json.dumps(manifest_ok, indent=2) + "\n", encoding="utf-8")
+    (cdir / "manifest_bad.json").write_text(json.dumps(manifest_bad, indent=2) + "\n", encoding="utf-8")
+    print("Emitted cases/cantilever_beam/{charter.json, manifest_ok.json, manifest_bad.json}")
     return 0
 
 

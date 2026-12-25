@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""Domain-independent FEM & GCI extractor (v3) backed by FEMis `extract_solver.py` and `gci.py`.
+"""Hardened domain-independent FEM & GCI extractor (v4).
 
-Emits ONLY raw extracted measurements and cryptographic hashes — ZERO targets or `passed` booleans.
-Also streams CalculiX `.dat` displacement (`U`) and Cauchy stress (`S` -> von Mises) blocks so
-structural mechanics cases (beams, brackets, pressure vessels) are extracted directly from disk.
+Red-Team hardened against all known solver TCB holes:
+  - Consistent `UnitSystem` enum ONLY (`SI_m_kg_s | MM_N_tonne_s | MM_N_kg_ms`) — zero free-floating JSON multipliers!
+  - Whole-bundle SHA-256 (`dat + inp + sta + log` for CCX; `out + err` for MAPDL) and mandatory `.log` check
+    (no `includeSiblings=false` bypass!).
+  - ZERO `default_cad_hash` auto-stamping: `cadHash` MUST come from a verified `meshManifestPath`
+    (whose `inp_sha256` matches the live `.inp` on disk!) or an explicit `provenanceJsonPath`
+    (whose embedded solver digest matches the live solver file on disk!). Missing provenance fails closed (`""`).
+  - Hardened `.inp` coverage parser: recursively resolves `*INCLUDE`, tracks `*STEP` number,
+    ignores `FREQUENCY=0`, and checks RF boundary coverage strictly for the exact `NSET` read by `rx[-1]`!
+  - Preserves negative buckling eigenvalues (`has_negative_buckling`, `min_signed_buckling_sf_milli`).
+  - Always reads `mode_1_mHz` from `modes[0]` (no `modeIndex` bypass to skip rigid-body 0 Hz modes!).
+  - Emits raw `(h1Um, h2Um, h3Um, f1Scaled, f2Scaled, f3Scaled)` straight to Lean `GciRawStudy`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -19,18 +29,40 @@ from engcert.step_extractor import sha256_file
 
 DEFAULT_FEMIS_SCRIPTS = Path("/home/vladimir/projects/femis-skill/repo/scripts")
 
+# Exact mirror of EngCert.Core.Units (frozen 1:1 with Lean)
+UNIT_SCALES: dict[str, dict[str, float]] = {
+    "SI_m_kg_s": {
+        "length_to_um": 1_000_000.0,
+        "mass_to_g": 1_000.0,
+        "force_to_mN": 1_000.0,
+        "stress_to_kPa": 0.001,
+        "heat_to_mW": 1_000.0,
+    },
+    "MM_N_tonne_s": {
+        "length_to_um": 1_000.0,
+        "mass_to_g": 1_000_000.0,
+        "force_to_mN": 1_000.0,
+        "stress_to_kPa": 1_000.0,
+        "heat_to_mW": 1_000.0,
+    },
+    "MM_N_kg_ms": {
+        "length_to_um": 1_000.0,
+        "mass_to_g": 1_000.0,
+        "force_to_mN": 1_000_000.0,
+        "stress_to_kPa": 1_000_000.0,
+        "heat_to_mW": 1_000.0,
+    },
+}
+
 _CCX_DISP_HDR_RE = re.compile(r"^\s*displacements\s*\(vx,vy,vz\)\s+for\s+set\s+(\S+)\s+and\s+time", re.IGNORECASE)
 _CCX_STRESS_HDR_RE = re.compile(r"^\s*stresses\s*\(elem,\s*integ\.pnt\.,sxx,syy,szz,sxy,sxz,syz\)\s+for\s+set\s+(\S+)\s+and\s+time", re.IGNORECASE)
-_CCX_MASS_RE = re.compile(r"^\s*total\s+mass\s+of\s+the\s+structure\s*[:=]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)", re.IGNORECASE)
+_CCX_STEP_HDR_RE = re.compile(r"^\s*S\s+T\s+E\s+P\s+(\d+)\s*$")
 
 
 def _load_femis_modules() -> tuple[Any, Any]:
     scripts_dir = Path(os.environ.get("FEMIS_SCRIPTS_DIR", str(DEFAULT_FEMIS_SCRIPTS)))
     if not scripts_dir.is_dir():
-        raise RuntimeError(
-            f"FEMis scripts directory not found: {scripts_dir}. "
-            "Set FEMIS_SCRIPTS_DIR to point to femis-skill/repo/scripts."
-        )
+        raise RuntimeError(f"FEMis scripts directory not found: {scripts_dir}")
     sdir = str(scripts_dir)
     if sdir not in sys.path:
         sys.path.insert(0, sdir)
@@ -52,20 +84,54 @@ def _nested_get(obj: dict[str, Any], keys: list[str]) -> Any:
     return cur
 
 
-def _parse_ccx_inp_coverage(inp_path: Path) -> dict[str, int]:
-    """Audit CalculiX .inp element/node-set coverage for *EL PRINT (S), *NODE PRINT (U, RF), and *BOUNDARY.
+def _bundle_sha256(paths: list[tuple[str, Path]]) -> str:
+    """Deterministic SHA-256 over an ordered solver artifact bundle (role -> file sha256)."""
+    payload = {role: sha256_file(p) for role, p in sorted(paths) if p.is_file()}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
-    Prevents silent gaming where an analyst prints stresses on a tiny low-stress sub-region or
-    reads reaction forces on only a subset of constrained boundary nodes.
+
+def _iter_inp_lines(inp_path: Path, seen: set[Path] | None = None):
+    """Stream CalculiX .inp lines with recursive *INCLUDE expansion (fail-closed if include missing)."""
+    resolved = inp_path.resolve()
+    if seen is None:
+        seen = set()
+    if resolved in seen:
+        raise ValueError(f"Circular *INCLUDE detected in CalculiX deck: {resolved}")
+    seen.add(resolved)
+    with resolved.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            s = raw.strip()
+            if s.upper().startswith("*INCLUDE"):
+                m = re.search(r"INPUT\s*=\s*([^,\s]+)", s, re.IGNORECASE)
+                if not m:
+                    raise ValueError(f"Malformed *INCLUDE line in {resolved}: {s!r}")
+                inc_name = m.group(1).strip().strip('"').strip("'")
+                inc_path = (resolved.parent / inc_name).resolve()
+                if not inc_path.is_file():
+                    raise FileNotFoundError(f"Missing *INCLUDE file referenced by {resolved}: {inc_path}")
+                yield from _iter_inp_lines(inc_path, seen)
+            else:
+                yield raw
+    seen.remove(resolved)
+
+
+def _parse_ccx_inp_coverage(inp_path: Path, *, target_rf_set: str | None = None) -> dict[str, int]:
+    """Per-STEP CalculiX .inp coverage audit with *INCLUDE recursion and FREQUENCY=0 filtering.
+
+    Evaluates coverage strictly on the LAST *STEP (the active step whose peak fields/reactions are verified),
+    preventing multi-step gaming where Step 1 prints EALL at 0 N and Step 2 prints a tiny corner at 500 N.
     """
     all_nodes: set[int] = set()
     all_elems: set[int] = set()
     nsets: dict[str, set[int]] = {}
     elsets: dict[str, set[int]] = {}
-    boundary_nodes: set[int] = set()
-    stress_elset_names: list[str | None] = []
-    disp_nset_names: list[str | None] = []
-    rf_nset_names: list[str | None] = []
+    base_boundary_nodes: set[int] = set()
+
+    cur_step = 0
+    step_boundary: dict[int, set[int]] = {}
+    step_stress_sets: dict[int, list[str | None]] = {}
+    step_disp_sets: dict[int, list[str | None]] = {}
+    step_rf_sets: dict[int, list[str | None]] = {}
 
     section: str | None = None
     cur_set: str | None = None
@@ -92,134 +158,172 @@ def _parse_ccx_inp_coverage(inp_path: Path) -> dict[str, int]:
         except ValueError:
             return set()
 
-    with inp_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            s = raw.strip()
-            if not s or s.startswith("**"):
-                continue
-            if s.startswith("*"):
-                pending_print = None
-                up = s.upper()
-                kw = up.split(",", 1)[0].strip()
-                params = _parse_kw_params(s)
-                if kw == "*NODE":
-                    section = "node"
-                    cur_set = params.get("NSET")
-                    if cur_set:
-                        nsets.setdefault(cur_set, set())
-                elif kw == "*ELEMENT":
-                    section = "elem"
-                    cur_set = params.get("ELSET")
-                    if cur_set:
-                        elsets.setdefault(cur_set, set())
-                elif kw == "*NSET":
-                    section = "nset"
-                    cur_set = params.get("NSET")
-                    cur_generate = "GENERATE" in params
-                    if cur_set:
-                        nsets.setdefault(cur_set, set())
-                elif kw == "*ELSET":
-                    section = "elset"
-                    cur_set = params.get("ELSET")
-                    cur_generate = "GENERATE" in params
-                    if cur_set:
-                        elsets.setdefault(cur_set, set())
-                elif kw == "*BOUNDARY":
-                    section = "boundary"
-                    if params.get("OP") == "NEW":
-                        boundary_nodes.clear()
-                elif kw == "*EL PRINT":
+    for raw in _iter_inp_lines(inp_path):
+        s = raw.strip()
+        if not s or s.startswith("**"):
+            continue
+        if s.startswith("*"):
+            pending_print = None
+            up = s.upper()
+            kw = up.split(",", 1)[0].strip()
+            params = _parse_kw_params(s)
+            if kw == "*STEP":
+                cur_step += 1
+                step_boundary[cur_step] = set(base_boundary_nodes)
+                step_stress_sets[cur_step] = []
+                step_disp_sets[cur_step] = []
+                step_rf_sets[cur_step] = []
+                section = None
+            elif kw == "*END STEP":
+                section = None
+            elif kw == "*NODE":
+                section = "node"
+                cur_set = params.get("NSET")
+                if cur_set:
+                    nsets.setdefault(cur_set, set())
+            elif kw == "*ELEMENT":
+                section = "elem"
+                cur_set = params.get("ELSET")
+                if cur_set:
+                    elsets.setdefault(cur_set, set())
+            elif kw == "*NSET":
+                section = "nset"
+                cur_set = params.get("NSET")
+                cur_generate = "GENERATE" in params
+                if cur_set:
+                    nsets.setdefault(cur_set, set())
+            elif kw == "*ELSET":
+                section = "elset"
+                cur_set = params.get("ELSET")
+                cur_generate = "GENERATE" in params
+                if cur_set:
+                    elsets.setdefault(cur_set, set())
+            elif kw == "*BOUNDARY":
+                section = "boundary"
+                if params.get("OP") == "NEW":
+                    if cur_step == 0:
+                        base_boundary_nodes.clear()
+                    else:
+                        step_boundary[cur_step].clear()
+            elif kw == "*EL PRINT":
+                if params.get("FREQUENCY") == "0":
+                    section = None
+                    pending_print = None
+                else:
                     section = "print_data"
                     pending_print = ("el", params.get("ELSET"))
-                elif kw == "*NODE PRINT":
+            elif kw == "*NODE PRINT":
+                if params.get("FREQUENCY") == "0":
+                    section = None
+                    pending_print = None
+                else:
                     section = "print_data"
                     pending_print = ("node", params.get("NSET"))
-                else:
-                    section = None
-                    cur_set = None
-                continue
+            else:
+                section = None
+                cur_set = None
+            continue
 
-            if section == "print_data" and pending_print is not None:
-                kind, sname = pending_print
-                vars_printed = {t.strip().upper() for t in s.split(",") if t.strip()}
-                if kind == "el" and "S" in vars_printed:
-                    stress_elset_names.append(sname)
-                if kind == "node":
-                    if "U" in vars_printed:
-                        disp_nset_names.append(sname)
-                    if "RF" in vars_printed:
-                        rf_nset_names.append(sname)
-                pending_print = None
-                continue
+        if section == "print_data" and pending_print is not None and cur_step > 0:
+            kind, sname = pending_print
+            vars_printed = {t.strip().upper() for t in s.split(",") if t.strip()}
+            if kind == "el" and "S" in vars_printed:
+                step_stress_sets[cur_step].append(sname)
+            if kind == "node":
+                if "U" in vars_printed:
+                    step_disp_sets[cur_step].append(sname)
+                if "RF" in vars_printed:
+                    step_rf_sets[cur_step].append(sname)
+            pending_print = None
+            continue
 
-            if section == "node":
-                try:
-                    nid = int(s.split(",", 1)[0].strip())
-                except ValueError:
-                    continue
-                all_nodes.add(nid)
-                if cur_set:
-                    nsets[cur_set].add(nid)
-            elif section == "elem":
-                try:
-                    eid = int(s.split(",", 1)[0].strip())
-                except ValueError:
-                    continue
-                all_elems.add(eid)
-                if cur_set:
-                    elsets[cur_set].add(eid)
-            elif section == "nset" and cur_set:
-                toks = [t.strip() for t in s.split(",") if t.strip()]
-                if cur_generate and len(toks) >= 2:
-                    a, b = int(toks[0]), int(toks[1])
-                    step = int(toks[2]) if len(toks) >= 3 else 1
-                    nsets[cur_set].update(range(a, b + 1, step))
+        if section == "node":
+            try:
+                nid = int(s.split(",", 1)[0].strip())
+            except ValueError:
+                continue
+            all_nodes.add(nid)
+            if cur_set:
+                nsets[cur_set].add(nid)
+        elif section == "elem":
+            try:
+                eid = int(s.split(",", 1)[0].strip())
+            except ValueError:
+                continue
+            all_elems.add(eid)
+            if cur_set:
+                elsets[cur_set].add(eid)
+        elif section == "nset" and cur_set:
+            toks = [t.strip() for t in s.split(",") if t.strip()]
+            if cur_generate and len(toks) >= 2:
+                a, b = int(toks[0]), int(toks[1])
+                step = int(toks[2]) if len(toks) >= 3 else 1
+                nsets[cur_set].update(range(a, b + 1, step))
+            else:
+                for t in toks:
+                    nsets[cur_set].update(_resolve_set(nsets, t))
+        elif section == "elset" and cur_set:
+            toks = [t.strip() for t in s.split(",") if t.strip()]
+            if cur_generate and len(toks) >= 2:
+                a, b = int(toks[0]), int(toks[1])
+                step = int(toks[2]) if len(toks) >= 3 else 1
+                elsets[cur_set].update(range(a, b + 1, step))
+            else:
+                for t in toks:
+                    elsets[cur_set].update(_resolve_set(elsets, t))
+        elif section == "boundary":
+            first = s.split(",", 1)[0].strip()
+            if first:
+                bset = _resolve_set(nsets, first)
+                if cur_step == 0:
+                    base_boundary_nodes.update(bset)
                 else:
-                    for t in toks:
-                        nsets[cur_set].update(_resolve_set(nsets, t))
-            elif section == "elset" and cur_set:
-                toks = [t.strip() for t in s.split(",") if t.strip()]
-                if cur_generate and len(toks) >= 2:
-                    a, b = int(toks[0]), int(toks[1])
-                    step = int(toks[2]) if len(toks) >= 3 else 1
-                    elsets[cur_set].update(range(a, b + 1, step))
-                else:
-                    for t in toks:
-                        elsets[cur_set].update(_resolve_set(elsets, t))
-            elif section == "boundary":
-                first = s.split(",", 1)[0].strip()
-                if first:
-                    boundary_nodes.update(_resolve_set(nsets, first))
+                    step_boundary[cur_step].update(bset)
 
     out: dict[str, int] = {}
-    if stress_elset_names and all_elems:
+    if cur_step == 0:
+        return out
+    active_step = cur_step
+    s_sets = step_stress_sets.get(active_step, [])
+    u_sets = step_disp_sets.get(active_step, [])
+    rf_sets = step_rf_sets.get(active_step, [])
+    b_nodes = step_boundary.get(active_step, base_boundary_nodes)
+
+    if s_sets and all_elems:
         covered: set[int] = set()
-        for name in stress_elset_names:
+        for name in s_sets:
             covered.update(all_elems if name is None else elsets.get(name, set()))
         out["stress_elset_coverage_permille"] = (len(covered & all_elems) * 1000) // len(all_elems)
-    if disp_nset_names and all_nodes:
+    if u_sets and all_nodes:
         covered_n: set[int] = set()
-        for name in disp_nset_names:
+        for name in u_sets:
             covered_n.update(all_nodes if name is None else nsets.get(name, set()))
         out["disp_nset_coverage_permille"] = (len(covered_n & all_nodes) * 1000) // len(all_nodes)
-    if rf_nset_names and boundary_nodes:
-        rf_n: set[int] = set()
-        for name in rf_nset_names:
-            rf_n.update(all_nodes if name is None else nsets.get(name, set()))
-        out["rf_boundary_coverage_permille"] = (len(rf_n & boundary_nodes) * 1000) // len(boundary_nodes)
+    if rf_sets and b_nodes:
+        # Red-Team fix: check coverage strictly for the EXACT RF set whose reaction was extracted!
+        if target_rf_set is not None:
+            rf_n = nsets.get(target_rf_set.upper(), set())
+        else:
+            last_set = rf_sets[-1]
+            rf_n = all_nodes if last_set is None else nsets.get(last_set, set())
+        out["rf_boundary_coverage_permille"] = (len(rf_n & b_nodes) * 1000) // len(b_nodes)
     return out
 
 
-def _parse_ccx_field_peaks(dat_path: Path) -> dict[str, Any]:
-    """Stream CalculiX .dat for max displacement magnitude (in solver length units) and max von Mises stress."""
-    max_disp: float | None = None
-    max_disp_line: int | None = None
-    max_mises: float | None = None
-    max_mises_line: int | None = None
-
+def _parse_ccx_field_peaks_last_step(dat_path: Path) -> dict[str, Any]:
+    """Stream CalculiX .dat for max displacement & max von Mises stress strictly on the LAST *STEP."""
+    by_step_disp: dict[int, tuple[float, int]] = {}
+    by_step_mises: dict[int, tuple[float, int]] = {}
+    cur_step = 1
     mode: str | None = None
+
     with dat_path.open("r", encoding="utf-8", errors="replace") as fh:
         for lineno, line in enumerate(fh, 1):
+            ms = _CCX_STEP_HDR_RE.match(line)
+            if ms:
+                cur_step = int(ms.group(1))
+                mode = None
+                continue
             if _CCX_DISP_HDR_RE.match(line):
                 mode = "disp"
                 continue
@@ -239,9 +343,9 @@ def _parse_ccx_field_peaks(dat_path: Path) -> dict[str, Any]:
                         mode = None
                         continue
                     mag = math.sqrt(vx * vx + vy * vy + vz * vz)
-                    if max_disp is None or mag > max_disp:
-                        max_disp = mag
-                        max_disp_line = lineno
+                    prev = by_step_disp.get(cur_step)
+                    if prev is None or mag > prev[0]:
+                        by_step_disp[cur_step] = (mag, lineno)
                 else:
                     mode = None
             elif mode == "stress":
@@ -257,17 +361,19 @@ def _parse_ccx_field_peaks(dat_path: Path) -> dict[str, Any]:
                         0.5 * ((sxx - syy) ** 2 + (syy - szz) ** 2 + (szz - sxx) ** 2)
                         + 3.0 * (sxy * sxy + sxz * sxz + syz * syz)
                     )
-                    if max_mises is None or vm > max_mises:
-                        max_mises = vm
-                        max_mises_line = lineno
+                    prev = by_step_mises.get(cur_step)
+                    if prev is None or vm > prev[0]:
+                        by_step_mises[cur_step] = (vm, lineno)
                 else:
                     mode = None
 
+    disp_last = by_step_disp.get(max(by_step_disp)) if by_step_disp else None
+    mises_last = by_step_mises.get(max(by_step_mises)) if by_step_mises else None
     return {
-        "max_disp": max_disp,
-        "max_disp_line": max_disp_line,
-        "max_mises": max_mises,
-        "max_mises_line": max_mises_line,
+        "max_disp": disp_last[0] if disp_last else None,
+        "max_disp_line": disp_last[1] if disp_last else None,
+        "max_mises": mises_last[0] if mises_last else None,
+        "max_mises_line": mises_last[1] if mises_last else None,
     }
 
 
@@ -294,6 +400,47 @@ def _extract_heat_value_w(ev: dict[str, Any], heat_mode: str, heat_set: str | No
     return val, int(hfs[-1].get("line", 0))
 
 
+def _resolve_verified_cad_hash(
+    spec: dict[str, Any],
+    *,
+    solver_path: Path,
+    inp_path: Path | None,
+    base_dir: Path,
+) -> tuple[str, str]:
+    """Resolve `cadHash` ONLY from a verified cryptographic provenance link (NEVER auto-stamped!).
+
+    Supported verified links:
+      1. `meshManifestPath`: mesher JSON with `step_sha256` and `inp_sha256` (verified live against `.inp`!).
+      2. `provenanceManifestPath`: run provenance JSON with `step_sha256` and `solver_sha256` (verified live against solver file!).
+    If missing or mismatched -> returns ("", reason), failing closed in Lean 4.
+    """
+    if spec.get("meshManifestPath"):
+        mpath = _resolve_path(spec["meshManifestPath"], base_dir)
+        if not mpath.is_file():
+            return "", f"missing_mesh_manifest:{mpath}"
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        if inp_path is None or not inp_path.is_file():
+            return "", "mesh_manifest_requires_live_inp"
+        live_inp_sha = sha256_file(inp_path)
+        expected_inp_sha = str(m.get("inp_sha256", ""))
+        if not expected_inp_sha or live_inp_sha != expected_inp_sha:
+            return "", f"inp_sha256_mismatch(manifest={expected_inp_sha[:12]},live={live_inp_sha[:12]})"
+        return str(m.get("step_sha256", "")), f"mesh_manifest:{mpath.name}"
+
+    if spec.get("provenanceManifestPath"):
+        ppath = _resolve_path(spec["provenanceManifestPath"], base_dir)
+        if not ppath.is_file():
+            return "", f"missing_provenance_manifest:{ppath}"
+        pm = json.loads(ppath.read_text(encoding="utf-8"))
+        live_solver_sha = sha256_file(solver_path)
+        expected_solver_sha = str(pm.get("solver_sha256", ""))
+        if not expected_solver_sha or live_solver_sha != expected_solver_sha:
+            return "", f"solver_sha256_mismatch(manifest={expected_solver_sha[:12]},live={live_solver_sha[:12]})"
+        return str(pm.get("step_sha256", "")), f"provenance_manifest:{ppath.name}"
+
+    return "", "unlinked_no_provenance_manifest"
+
+
 def _infer_element_count(ev: dict[str, Any]) -> int | None:
     inp = ev.get("siblings", {}).get("inp")
     if isinstance(inp, dict) and inp.get("elements_total"):
@@ -304,129 +451,160 @@ def _infer_element_count(ev: dict[str, Any]) -> int | None:
     return None
 
 
-def _extract_qoi_from_solver(
+def _extract_qoi_scaled(
     ev: dict[str, Any],
     qoi: str,
     solver_path: Path,
-    *,
-    length_unit_to_um: float = 1000.0,
-    stress_unit_to_kpa: float = 1000.0,
-) -> tuple[float, int | None]:
-    if qoi.startswith("heat_set_abs:"):
-        s = qoi.split(":", 1)[1]
-        val, ln = _extract_heat_value_w(ev, "set_abs", s)
-        if val is None:
-            raise ValueError(f"Heat set '{s}' not found in {solver_path}")
-        return val, ln
-    if qoi.startswith("heat_set:"):
-        s = qoi.split(":", 1)[1]
-        val, ln = _extract_heat_value_w(ev, "set", s)
-        if val is None:
-            raise ValueError(f"Heat set '{s}' not found in {solver_path}")
-        return val, ln
-    if qoi == "heat_net_sum":
-        val, ln = _extract_heat_value_w(ev, "net_sum", None)
-        if val is None:
-            raise ValueError(f"No heat_flows found in {solver_path}")
-        return val, ln
-    if qoi == "reaction_mag":
+    scales: dict[str, float],
+) -> tuple[float, int, int | None]:
+    """Return (raw_float_in_SI_fixed_unit, integer_scaled_for_lean, line)."""
+    if qoi == "max_disp_um":
+        peaks = _parse_ccx_field_peaks_last_step(solver_path)
+        if peaks["max_disp"] is None:
+            raise ValueError(f"No displacements found in {solver_path}")
+        val = float(peaks["max_disp"]) * scales["length_to_um"]
+        # Scale by 1000 -> nanometers for crisp integer GCI monotonicity comparison
+        return val, int(round(val * 1000.0)), peaks["max_disp_line"]
+    if qoi == "max_mises_kPa":
+        peaks = _parse_ccx_field_peaks_last_step(solver_path)
+        if peaks["max_mises"] is None:
+            raise ValueError(f"No stresses found in {solver_path}")
+        val = float(peaks["max_mises"]) * scales["stress_to_kPa"]
+        return val, int(round(val * 1000.0)), peaks["max_mises_line"]
+    if qoi == "reaction_mag_mN":
         rx = ev.get("results", {}).get("reactions", [])
         if not rx:
             raise ValueError(f"No reactions found in {solver_path}")
-        return float(rx[-1]["magnitude"]), int(rx[-1].get("line", 0))
-    if qoi == "mode_1_hz":
+        val = float(rx[-1]["magnitude"]) * scales["force_to_mN"]
+        return val, int(round(val * 1000.0)), int(rx[-1].get("line", 0))
+    if qoi == "mode_1_mHz":
         modes = ev.get("results", {}).get("modes_hz", [])
         if not modes:
             raise ValueError(f"No modal frequencies found in {solver_path}")
-        return float(modes[0]["freq_hz"]), int(modes[0].get("line", 0))
-    if qoi == "buckling_1":
-        bfs = ev.get("results", {}).get("buckling_factors", [])
-        if not bfs:
-            raise ValueError(f"No buckling factors found in {solver_path}")
-        return float(bfs[0]["buckling_factor"]), int(bfs[0].get("line", 0))
-    if qoi == "max_disp":
-        peaks = _parse_ccx_field_peaks(solver_path)
-        if peaks["max_disp"] is None:
-            raise ValueError(f"No displacements found in {solver_path}")
-        return float(peaks["max_disp"]) * length_unit_to_um, peaks["max_disp_line"]
-    if qoi == "max_mises":
-        peaks = _parse_ccx_field_peaks(solver_path)
-        if peaks["max_mises"] is None:
-            raise ValueError(f"No stresses found in {solver_path}")
-        return float(peaks["max_mises"]) * stress_unit_to_kpa, peaks["max_mises_line"]
-    raise ValueError(f"Unsupported GCI QoI selector: {qoi!r}")
+        val = float(modes[0]["freq_hz"]) * 1000.0
+        return val, int(round(val * 1000.0)), int(modes[0].get("line", 0))
+    if qoi.startswith("heat_set_abs:"):
+        s = qoi.split(":", 1)[1]
+        val_w, ln = _extract_heat_value_w(ev, "set_abs", s)
+        if val_w is None:
+            raise ValueError(f"Heat set '{s}' not found in {solver_path}")
+        val_mw = val_w * scales["heat_to_mW"]
+        return val_mw, int(round(val_mw * 1000.0)), ln
+    if qoi == "heat_net_mW":
+        val_w, ln = _extract_heat_value_w(ev, "net_sum", None)
+        if val_w is None:
+            raise ValueError(f"No heat_flows found in {solver_path}")
+        val_mw = val_w * scales["heat_to_mW"]
+        return val_mw, int(round(val_mw * 1000.0)), ln
+    raise ValueError(f"Unsupported GCI qoiKey: {qoi!r}")
 
 
 def extract_solver_run(
     spec: dict[str, Any],
     *,
-    default_cad_hash: str,
     base_dir: Path,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    # Reject removed Red-Team backdoor keys immediately!
+    for forbidden in ("massUnitToG", "lengthUnitToUm", "stressUnitToKPa", "forceUnitToMN", "heatUnitToMW", "modeIndex", "singleLayerWallPct", "cadHashOverride", "includeSiblings"):
+        if forbidden in spec:
+            raise ValueError(
+                f"Forbidden unverified override '{forbidden}' in run '{spec.get('runId')}'. "
+                "Use `unitSystem` enum and verified provenance manifests instead."
+            )
+
+    unit_sys = str(spec["unitSystem"])
+    if unit_sys not in UNIT_SCALES:
+        raise ValueError(f"Invalid unitSystem {unit_sys!r}; expected one of {sorted(UNIT_SCALES)}")
+    scales = UNIT_SCALES[unit_sys]
+
     extract_solver, _ = _load_femis_modules()
     solver_path = _resolve_path(spec["path"], base_dir)
-    include_siblings = bool(spec.get("includeSiblings", True))
-    ev = extract_solver.extract_solver_evidence(solver_path, include_siblings=include_siblings)
+    if not solver_path.is_file():
+        raise FileNotFoundError(f"Solver output not found: {solver_path}")
 
-    if spec.get("cadStepPath"):
-        cad_hash = sha256_file(_resolve_path(spec["cadStepPath"], base_dir))
-    elif spec.get("cadHashOverride") is not None:
-        cad_hash = str(spec["cadHashOverride"])
+    # Always include siblings (fail-closed: never hide .log errors!)
+    ev = extract_solver.extract_solver_evidence(solver_path, include_siblings=True)
+    solver = str(ev["solver"])
+
+    bundle_files: list[tuple[str, Path]] = [("primary", solver_path)]
+    inp_path: Path | None = None
+    log_present = True
+    if solver == "CalculiX":
+        for ext in (".inp", ".sta", ".log"):
+            cand = solver_path.with_suffix(ext)
+            if cand.is_file():
+                bundle_files.append((ext.lstrip("."), cand))
+                if ext == ".inp":
+                    inp_path = cand
+            elif ext == ".log":
+                log_present = False
     else:
-        cad_hash = default_cad_hash
+        err_cand = solver_path.with_suffix(".err")
+        if err_cand.is_file():
+            bundle_files.append(("err", err_cand))
+
+    bundle_sha = _bundle_sha256(bundle_files)
+    cad_hash, prov_source = _resolve_verified_cad_hash(
+        spec, solver_path=solver_path, inp_path=inp_path, base_dir=base_dir
+    )
+
+    # Red-Team fix: for CalculiX, missing .log means run completion CANNOT be trusted!
+    run_completed = bool(ev["diagnostics"]["run_completed"]) and (log_present if solver == "CalculiX" else True)
+    solver_errors = int(ev["diagnostics"]["errors"])
 
     metrics: dict[str, int] = {}
     lines: dict[str, int | None] = {}
 
-    # 1. Reaction force magnitude (mN)
+    # 1. Reaction magnitude (mN) — last step, last set
     rx = ev.get("results", {}).get("reactions", [])
+    target_rf_set: str | None = None
     if rx:
-        rx_idx = int(spec.get("reactionIndex", -1))
-        force_scale = float(spec.get("forceUnitToMN", 1000.0))  # default N -> mN
-        metrics["reaction_mag_mN"] = int(round(float(rx[rx_idx]["magnitude"]) * force_scale))
-        lines["reaction_mag_mN"] = rx[rx_idx].get("line")
+        target_rf_set = str(rx[-1].get("set", "")) or None
+        metrics["reaction_mag_mN"] = int(round(float(rx[-1]["magnitude"]) * scales["force_to_mN"]))
+        lines["reaction_mag_mN"] = rx[-1].get("line")
 
     # 2. Total mesh mass (g)
     raw_mass = ev.get("model", {}).get("total_mass")
     if raw_mass is not None:
-        mass_scale = float(spec.get("massUnitToG", 1000.0))  # default kg -> g (use 1e6 if tonne in mm-N-t-s!)
-        metrics["mesh_mass_g"] = int(round(float(raw_mass) * mass_scale))
+        metrics["mesh_mass_g"] = int(round(float(raw_mass) * scales["mass_to_g"]))
 
     # 3. Heat flows (mW)
     hfs = ev.get("results", {}).get("heat_flows", [])
     if hfs:
-        heat_scale = float(spec.get("heatUnitToMW", 1000.0))
         val_last, ln_last = _extract_heat_value_w(ev, "last_abs", None)
         if val_last is not None:
-            metrics["heat_abs_mW"] = int(round(val_last * heat_scale))
+            metrics["heat_abs_mW"] = int(round(val_last * scales["heat_to_mW"]))
             lines["heat_abs_mW"] = ln_last
         val_net, ln_net = _extract_heat_value_w(ev, "net_sum", None)
         if val_net is not None:
-            metrics["heat_net_mW"] = int(round(val_net * heat_scale))
+            metrics["heat_net_mW"] = int(round(val_net * scales["heat_to_mW"]))
             lines["heat_net_mW"] = ln_net
         if spec.get("heatSet"):
             hs = str(spec["heatSet"])
             v_set, ln_set = _extract_heat_value_w(ev, "set_abs", hs)
             if v_set is not None:
-                metrics[f"heat_set_abs_{hs}_mW"] = int(round(v_set * heat_scale))
+                metrics[f"heat_set_abs_{hs}_mW"] = int(round(v_set * scales["heat_to_mW"]))
                 lines[f"heat_set_abs_{hs}_mW"] = ln_set
 
-    # 4. Buckling safety factor (milli-SF, conservative floor)
+    # 4. Buckling factors — NEVER silently drop negative eigenvalues!
     bfs = ev.get("results", {}).get("buckling_factors", [])
     if bfs:
-        pos_bfs = [b for b in bfs if float(b["buckling_factor"]) > 0.0]
-        target_bf = min(pos_bfs, key=lambda b: float(b["buckling_factor"])) if pos_bfs else bfs[0]
-        metrics["buckling_sf_milli"] = int(math.floor(max(0.0, float(target_bf["buckling_factor"])) * 1000.0))
-        lines["buckling_sf_milli"] = target_bf.get("line")
+        vals = [float(b["buckling_factor"]) for b in bfs]
+        neg_vals = [v for v in vals if v < 0.0]
+        pos_vals = [v for v in vals if v > 0.0]
+        metrics["has_negative_buckling"] = 1 if neg_vals else 0
+        metrics["min_signed_buckling_sf_milli"] = int(math.floor(min(vals) * 1000.0))
+        if pos_vals:
+            metrics["buckling_sf_milli"] = int(math.floor(min(pos_vals) * 1000.0))
+        lines["buckling_sf_milli"] = bfs[0].get("line")
 
-    # 5. Modal 1st frequency (mHz, conservative floor)
+    # 5. Modal 1st frequency — ALWAYS modes[0] (zero rigid-body mode skipping!)
     modes = ev.get("results", {}).get("modes_hz", [])
-    mode_idx = int(spec.get("modeIndex", 0))
-    if modes and len(modes) > mode_idx:
-        metrics["mode_1_mHz"] = int(math.floor(max(0.0, float(modes[mode_idx]["freq_hz"])) * 1000.0))
-        lines["mode_1_mHz"] = modes[mode_idx].get("line")
+    if modes:
+        metrics["mode_1_mHz"] = int(math.floor(max(0.0, float(modes[0]["freq_hz"])) * 1000.0))
+        lines["mode_1_mHz"] = modes[0].get("line")
 
-    # 6. Temperature bounds (mK, conservative ceil/floor)
+    # 6. Temperature bounds (mK)
     tb = ev.get("results", {}).get("temperature_bounds")
     if tb:
         if tb.get("max") is not None:
@@ -434,46 +612,46 @@ def extract_solver_run(
         if tb.get("min") is not None:
             metrics["min_temp_mK"] = int(math.floor(float(tb["min"]) * 1000.0))
 
-    # 7. CalculiX field peaks: displacement (um) & von Mises stress (kPa) + .inp set-coverage audit
-    if ev["solver"] == "CalculiX" and solver_path.suffix.lower() == ".dat":
-        peaks = _parse_ccx_field_peaks(solver_path)
+    # 7. CalculiX field peaks (last step) + hardened per-step .inp coverage with *INCLUDE
+    if solver == "CalculiX" and solver_path.suffix.lower() == ".dat":
+        peaks = _parse_ccx_field_peaks_last_step(solver_path)
         if peaks["max_disp"] is not None:
-            disp_scale = float(spec.get("lengthUnitToUm", 1000.0))  # default mm -> um
-            metrics["max_disp_um"] = int(math.ceil(float(peaks["max_disp"]) * disp_scale))
+            metrics["max_disp_um"] = int(math.ceil(float(peaks["max_disp"]) * scales["length_to_um"]))
             lines["max_disp_um"] = peaks["max_disp_line"]
         if peaks["max_mises"] is not None:
-            stress_scale = float(spec.get("stressUnitToKPa", 1000.0))  # default MPa -> kPa
-            metrics["max_mises_kPa"] = int(math.ceil(float(peaks["max_mises"]) * stress_scale))
+            metrics["max_mises_kPa"] = int(math.ceil(float(peaks["max_mises"]) * scales["stress_to_kPa"]))
             lines["max_mises_kPa"] = peaks["max_mises_line"]
-        inp_sib = ev.get("siblings", {}).get("inp")
-        if isinstance(inp_sib, dict) and inp_sib.get("path"):
-            inp_cov = _parse_ccx_inp_coverage(Path(inp_sib["path"]))
+        if inp_path is not None and inp_path.is_file():
+            inp_cov = _parse_ccx_inp_coverage(inp_path, target_rf_set=target_rf_set)
             metrics.update(inp_cov)
 
-    # 8. Optional wall single-layer mesh audit from audited JSON file
+    # 8. Optional audited wall-layer JSON (only if hashed file on disk)
     if spec.get("singleLayerAuditJson"):
-        audit_data = json.loads(_resolve_path(spec["singleLayerAuditJson"], base_dir).read_text(encoding="utf-8"))
+        apath = _resolve_path(spec["singleLayerAuditJson"], base_dir)
+        audit_data = json.loads(apath.read_text(encoding="utf-8"))
         raw_pct = float(_nested_get(audit_data, list(spec["singleLayerAuditKey"])))
         metrics["single_layer_pct"] = int(math.ceil(max(0.0, raw_pct)))
-    elif "singleLayerWallPct" in spec:
-        metrics["single_layer_pct"] = int(math.ceil(max(0.0, float(spec["singleLayerWallPct"]))))
 
     run_record = {
         "runId": str(spec["runId"]),
         "mode": str(spec["mode"]),
-        "solver": str(ev["solver"]),
-        "artifactSha256": str(ev["primary_artifact"]["sha256"]),
+        "solver": solver,
+        "unitSystem": unit_sys,
+        "bundleSha256": bundle_sha,
         "cadHash": cad_hash,
-        "runCompleted": bool(ev["diagnostics"]["run_completed"]),
-        "solverErrors": int(ev["diagnostics"]["errors"]),
+        "runCompleted": run_completed,
+        "solverErrors": solver_errors,
         "metrics": [{"key": k, "value": v} for k, v in sorted(metrics.items())],
     }
     provenance = {
         "runId": run_record["runId"],
         "mode": run_record["mode"],
-        "solver": run_record["solver"],
+        "solver": solver,
+        "unitSystem": unit_sys,
         "path": str(solver_path),
-        "sha256": run_record["artifactSha256"],
+        "bundleSha256": bundle_sha,
+        "cadHashSource": prov_source,
+        "logPresent": log_present,
         "metrics": metrics,
         "lines": lines,
     }
@@ -496,53 +674,74 @@ def _map_gci_status(raw_status: str | None) -> str:
 def extract_gci_study(
     spec: dict[str, Any],
     *,
-    default_cad_hash: str,
     base_dir: Path,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    unit_sys = str(spec["unitSystem"])
+    if unit_sys not in UNIT_SCALES:
+        raise ValueError(f"Invalid unitSystem {unit_sys!r} in GCI study '{spec.get('studyId')}'")
+    scales = UNIT_SCALES[unit_sys]
+
     extract_solver, gci_mod = _load_femis_modules()
     p_fine = _resolve_path(spec["finePath"], base_dir)
     p_med = _resolve_path(spec["medPath"], base_dir)
     p_coarse = _resolve_path(spec["coarsePath"], base_dir)
-    inc_sib = bool(spec.get("includeSiblings", True))
 
-    ev_f = extract_solver.extract_solver_evidence(p_fine, include_siblings=inc_sib)
-    ev_m = extract_solver.extract_solver_evidence(p_med, include_siblings=inc_sib)
-    ev_c = extract_solver.extract_solver_evidence(p_coarse, include_siblings=inc_sib)
+    ev_f = extract_solver.extract_solver_evidence(p_fine, include_siblings=True)
+    ev_m = extract_solver.extract_solver_evidence(p_med, include_siblings=True)
+    ev_c = extract_solver.extract_solver_evidence(p_coarse, include_siblings=True)
 
-    qoi = str(spec["qoi"])
-    len_scale = float(spec.get("lengthUnitToUm", 1000.0))
-    str_scale = float(spec.get("stressUnitToKPa", 1000.0))
-    f1, ln1 = _extract_qoi_from_solver(ev_f, qoi, p_fine, length_unit_to_um=len_scale, stress_unit_to_kpa=str_scale)
-    f2, ln2 = _extract_qoi_from_solver(ev_m, qoi, p_med, length_unit_to_um=len_scale, stress_unit_to_kpa=str_scale)
-    f3, ln3 = _extract_qoi_from_solver(ev_c, qoi, p_coarse, length_unit_to_um=len_scale, stress_unit_to_kpa=str_scale)
+    def _run_bundle_sha(p: Path, solver: str) -> tuple[str, Path | None]:
+        files: list[tuple[str, Path]] = [("primary", p)]
+        inp_p: Path | None = None
+        if solver == "CalculiX":
+            for ext in (".inp", ".sta", ".log"):
+                c = p.with_suffix(ext)
+                if c.is_file():
+                    files.append((ext.lstrip("."), c))
+                    if ext == ".inp":
+                        inp_p = c
+        else:
+            ec = p.with_suffix(".err")
+            if ec.is_file():
+                files.append(("err", ec))
+        return _bundle_sha256(files), inp_p
+
+    fine_sha, fine_inp = _run_bundle_sha(p_fine, ev_f["solver"])
+    med_sha, _ = _run_bundle_sha(p_med, ev_m["solver"])
+    coarse_sha, _ = _run_bundle_sha(p_coarse, ev_c["solver"])
+
+    cad_hash, prov_source = _resolve_verified_cad_hash(
+        spec, solver_path=p_fine, inp_path=fine_inp, base_dir=base_dir
+    )
+
+    qoi = str(spec["qoiKey"])
+    f1, f1_sc, ln1 = _extract_qoi_scaled(ev_f, qoi, p_fine, scales)
+    f2, f2_sc, ln2 = _extract_qoi_scaled(ev_m, qoi, p_med, scales)
+    f3, f3_sc, ln3 = _extract_qoi_scaled(ev_c, qoi, p_coarse, scales)
 
     if spec.get("hValuesMm") is not None:
-        h1, h2, h3 = [float(x) for x in spec["hValuesMm"]]
-        h_source = "charter_hValuesMm"
+        h1_mm, h2_mm, h3_mm = [float(x) for x in spec["hValuesMm"]]
+        h1_um = int(round(h1_mm * 1000.0))
+        h2_um = int(round(h2_mm * 1000.0))
+        h3_um = int(round(h3_mm * 1000.0))
+        h_source = "manifest_hValuesMm"
     else:
         n1 = _infer_element_count(ev_f)
         n2 = _infer_element_count(ev_m)
         n3 = _infer_element_count(ev_c)
         if not (n1 and n2 and n3):
-            raise ValueError(
-                f"GCI study '{spec['studyId']}' has no hValuesMm and could not infer element counts."
-            )
-        h1, h2, h3 = (1.0 / n1) ** (1.0 / 3.0), (1.0 / n2) ** (1.0 / 3.0), (1.0 / n3) ** (1.0 / 3.0)
-        h_source = f"inferred_N_elems({n1},{n2},{n3})"
+            raise ValueError(f"GCI study '{spec['studyId']}' could not infer 3D element counts.")
+        # Dimensionless characteristic h scaled to integer um (normalized to h1 = 1000 um)
+        h1_mm = (1.0 / n1) ** (1.0 / 3.0)
+        h2_mm = (1.0 / n2) ** (1.0 / 3.0)
+        h3_mm = (1.0 / n3) ** (1.0 / 3.0)
+        h1_um = 10000
+        h2_um = int(round(10000.0 * (h2_mm / h1_mm)))
+        h3_um = int(round(10000.0 * (h3_mm / h1_mm)))
+        h_source = f"inferred_3D_N_elems({n1},{n2},{n3})"
 
-    formal_order = float(spec["formalOrder"]) if spec.get("formalOrder") is not None else None
-    abs_tol = float(spec["absTol"]) if spec.get("absTol") is not None else None
-    gci_res = gci_mod.gci(h1, f1, h2, f2, h3, f3, formal_order=formal_order, abs_tol=abs_tol)
-
-    if spec.get("cadStepPath"):
-        cad_hash = sha256_file(_resolve_path(spec["cadStepPath"], base_dir))
-    elif spec.get("cadHashOverride") is not None:
-        cad_hash = str(spec["cadHashOverride"])
-    else:
-        cad_hash = default_cad_hash
-
-    r21_milli = int(math.floor(float(gci_res["r21"]) * 1000.0)) if gci_res.get("r21") is not None else 0
-    r32_milli = int(math.floor(float(gci_res["r32"]) * 1000.0)) if gci_res.get("r32") is not None else 0
+    formal_order = float(spec["formalOrder"])
+    gci_res = gci_mod.gci(h1_mm, f1, h2_mm, f2, h3_mm, f3, formal_order=formal_order)
     gci_pct = gci_res.get("gci_fine_pct")
     gci_permille = (
         int(math.ceil(float(gci_pct) * 10.0))
@@ -554,23 +753,28 @@ def extract_gci_study(
     record = {
         "studyId": str(spec["studyId"]),
         "mode": str(spec["mode"]),
+        "qoiKey": qoi,
         "cadHash": cad_hash,
-        "fineSha256": str(ev_f["primary_artifact"]["sha256"]),
-        "medSha256": str(ev_m["primary_artifact"]["sha256"]),
-        "coarseSha256": str(ev_c["primary_artifact"]["sha256"]),
-        "r21Milli": r21_milli,
-        "r32Milli": r32_milli,
-        "monotonic": bool(gci_res.get("monotonic", False)),
-        "converging": bool(gci_res.get("converging", False)),
+        "fineBundleSha256": fine_sha,
+        "medBundleSha256": med_sha,
+        "coarseBundleSha256": coarse_sha,
+        "h1Um": h1_um,
+        "h2Um": h2_um,
+        "h3Um": h3_um,
+        "f1Scaled": f1_sc,
+        "f2Scaled": f2_sc,
+        "f3Scaled": f3_sc,
         "gciFinePermille": gci_permille,
+        "formalOrderMilli": int(round(formal_order * 1000.0)),
         "status": status_str,
     }
     provenance = {
         "studyId": record["studyId"],
         "mode": record["mode"],
-        "qoi": qoi,
+        "qoiKey": qoi,
+        "cadHashSource": prov_source,
         "h_source": h_source,
-        "h": [h1, h2, h3],
+        "h_um": [h1_um, h2_um, h3_um],
         "f": [f1, f2, f3],
         "lines": [ln1, ln2, ln3],
         "observed_order_p": gci_res.get("observed_order_p"),

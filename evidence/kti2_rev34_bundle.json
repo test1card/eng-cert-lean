@@ -34,7 +34,22 @@
       "Port_P4_KF25_khomut_ZJ27",
       "Port_P4_KF25_khomut_klapana"
     ],
+    "allowedCollisions": [],
     "requirements": [
+      {
+        "reqId": "R0_vessel_ccx_units",
+        "type": "runUnitSystem",
+        "mode": "vacuum_1bar",
+        "runId": "vessel_ccx",
+        "expectedUnits": "SI_m_kg_s"
+      },
+      {
+        "reqId": "R0b_vessel_mapdl_units",
+        "type": "runUnitSystem",
+        "mode": "vacuum_1bar",
+        "runId": "vessel_mapdl",
+        "expectedUnits": "SI_m_kg_s"
+      },
       {
         "reqId": "R1_vessel_load_ccx",
         "type": "runParity",
@@ -42,7 +57,8 @@
         "runId": "vessel_ccx",
         "metric": "reaction_mag_mN",
         "target": 1286300,
-        "tolPermille": 10
+        "absTol": 0,
+        "relTolPermille": 10
       },
       {
         "reqId": "R2_vessel_load_mapdl",
@@ -51,7 +67,8 @@
         "runId": "vessel_mapdl",
         "metric": "reaction_mag_mN",
         "target": 1286300,
-        "tolPermille": 10
+        "absTol": 0,
+        "relTolPermille": 10
       },
       {
         "reqId": "R3_vessel_cross_solver_load",
@@ -60,7 +77,8 @@
         "runA": "vessel_ccx",
         "runB": "vessel_mapdl",
         "metric": "reaction_mag_mN",
-        "tolPermille": 10
+        "absTol": 0,
+        "relTolPermille": 10
       },
       {
         "reqId": "R4_vessel_mass_mapdl",
@@ -69,7 +87,8 @@
         "runId": "vessel_mapdl",
         "metric": "mesh_mass_g",
         "target": 21250,
-        "tolPermille": 20
+        "absTol": 0,
+        "relTolPermille": 20
       },
       {
         "reqId": "R5_vessel_buckling_sf",
@@ -78,6 +97,14 @@
         "runId": "vessel_mapdl",
         "metric": "buckling_sf_milli",
         "minVal": 5000
+      },
+      {
+        "reqId": "R5b_vessel_no_neg_buckling",
+        "type": "runUpperBound",
+        "mode": "vacuum_1bar",
+        "runId": "vessel_mapdl",
+        "metric": "has_negative_buckling",
+        "maxVal": 0
       },
       {
         "reqId": "R6_vessel_no_single_layer",
@@ -94,7 +121,8 @@
         "runId": "s1_modal_ccx",
         "metric": "mesh_mass_g",
         "target": 2770,
-        "tolPermille": 20
+        "absTol": 0,
+        "relTolPermille": 20
       },
       {
         "reqId": "R8_s1_mass_mapdl",
@@ -103,7 +131,8 @@
         "runId": "s1_modal_mapdl",
         "metric": "mesh_mass_g",
         "target": 2770,
-        "tolPermille": 20
+        "absTol": 0,
+        "relTolPermille": 20
       },
       {
         "reqId": "R9_s1_cross_solver_f1",
@@ -112,7 +141,8 @@
         "runA": "s1_modal_ccx",
         "runB": "s1_modal_mapdl",
         "metric": "mode_1_mHz",
-        "tolPermille": 20
+        "absTol": 0,
+        "relTolPermille": 20
       },
       {
         "reqId": "R10_s1_f1_min",
@@ -129,7 +159,8 @@
         "runId": "s2_modal_ccx",
         "metric": "mesh_mass_g",
         "target": 6395,
-        "tolPermille": 20
+        "absTol": 0,
+        "relTolPermille": 20
       },
       {
         "reqId": "R12_s2_f1_min",
@@ -146,7 +177,8 @@
         "runId": "s1_flange_thermal",
         "metric": "heat_abs_mW",
         "target": 17000,
-        "tolPermille": 10
+        "absTol": 0,
+        "relTolPermille": 10
       },
       {
         "reqId": "R14_tol_m3_bearing_land",
@@ -203,32 +235,27 @@
         "maxVal": 1
       },
       {
-        "reqId": "R20_ssot_bom_clean",
-        "type": "artifactBound",
+        "reqId": "R20_kti2_rkd_ssot_125row",
+        "type": "rkdPackage",
         "mode": "assembly_eskd",
-        "artifactId": "kti2_ssot",
-        "metric": "bom_discrepancies",
-        "minVal": 0,
-        "maxVal": 0
-      },
-      {
-        "reqId": "R21_ssot_status_pass",
-        "type": "artifactBound",
-        "mode": "assembly_eskd",
-        "artifactId": "kti2_ssot",
-        "metric": "status_pass",
-        "minVal": 1,
-        "maxVal": 1
+        "packageId": "kti2_rev3_rkd",
+        "rkdCharter": {
+          "massRollupTolPermille": 5,
+          "requireMaterialOnDraws": true,
+          "requireE4Schematic": true,
+          "allowedStandards": []
+        }
       }
     ]
   },
+  "charter_sha256": "e40cfbb5b834141221b464b2cf3e21bebb965e5cdd449934b248e4701742d56f",
   "evidence": {
-    "revision": "Rev 3.4 (7/7 GO)",
+    "revision": "Rev 3.4 (7/7 GO + 125-row raw RKD SSOT)",
     "cad": {
       "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
       "totalSolids": 805,
       "invalidSolids": 0,
-      "collisions": 0,
+      "collisions": [],
       "detachedParts": [
         "Koltso_tsentriruyushchee_ISOK200_razem_01",
         "Koltso_tsentriruyushchee_ISOK200_verkh_01",
@@ -289,7 +316,8 @@
         "runId": "vessel_ccx",
         "mode": "vacuum_1bar",
         "solver": "CalculiX",
-        "artifactSha256": "0c5e31104aef1e27ba865b75a093e9217b1d78e656cd86ce6ee992a70d5ef301",
+        "unitSystem": "SI_m_kg_s",
+        "bundleSha256": "5b4291c7a3b905e349681817482cf5214e0601564bd808b2284d6ac45553c34a",
         "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
         "runCompleted": true,
         "solverErrors": 0,
@@ -312,7 +340,8 @@
         "runId": "vessel_mapdl",
         "mode": "vacuum_1bar",
         "solver": "Ansys MAPDL",
-        "artifactSha256": "5fbe2f3aeb54d9e1ad5f021f1acb30ef33db6561e41287d75fafc47b7acae41d",
+        "unitSystem": "SI_m_kg_s",
+        "bundleSha256": "4f631da86145fef04ea00623a639a2847be573358e096fd23d3e2e94cf1e9f9a",
         "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
         "runCompleted": true,
         "solverErrors": 0,
@@ -322,8 +351,16 @@
             "value": 7036
           },
           {
+            "key": "has_negative_buckling",
+            "value": 0
+          },
+          {
             "key": "mesh_mass_g",
             "value": 21252
+          },
+          {
+            "key": "min_signed_buckling_sf_milli",
+            "value": 7036
           },
           {
             "key": "reaction_mag_mN",
@@ -335,7 +372,8 @@
         "runId": "s1_modal_ccx",
         "mode": "modal_structural",
         "solver": "CalculiX",
-        "artifactSha256": "ccbdad7fbca8dee4558a0f1dc648cbb13547b1bf0fad7f95a77702ee3a26957d",
+        "unitSystem": "SI_m_kg_s",
+        "bundleSha256": "690066c3378423b3fb52f84f60231351321be90e388938a9d7ddc13d60b96a50",
         "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
         "runCompleted": true,
         "solverErrors": 0,
@@ -354,7 +392,8 @@
         "runId": "s1_modal_mapdl",
         "mode": "modal_structural",
         "solver": "Ansys MAPDL",
-        "artifactSha256": "80b23d81a1afb77bbef92707d5d35280c69664a62468a45c7d0a5e315da956e9",
+        "unitSystem": "SI_m_kg_s",
+        "bundleSha256": "c6243cb954918d90c734484e8ef6a3f35cbcafee1a8046c76e52acfda6cdb338",
         "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
         "runCompleted": true,
         "solverErrors": 0,
@@ -377,7 +416,8 @@
         "runId": "s2_modal_ccx",
         "mode": "modal_structural",
         "solver": "CalculiX",
-        "artifactSha256": "f17c261083ae930d430c06b1ff37af1e0d8ae37604ceaeb0d67c4f4cf1716721",
+        "unitSystem": "SI_m_kg_s",
+        "bundleSha256": "11a20827f70500e2819c719fff6a66f7e10ffb6710c6653dc2e6c3f1b4f1d0b9",
         "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
         "runCompleted": true,
         "solverErrors": 0,
@@ -396,7 +436,8 @@
         "runId": "s1_flange_thermal",
         "mode": "cryo_4K_70K",
         "solver": "CalculiX",
-        "artifactSha256": "530c124892a4d5b4002e22f2b778f29aceeca652de99bb6487aa5e4be197cfdd",
+        "unitSystem": "SI_m_kg_s",
+        "bundleSha256": "350723aa5e1d78193f3b710b48f5e0bf998b17de20f4cfd632fed56f8ed40c0e",
         "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
         "runCompleted": true,
         "solverErrors": 0,
@@ -413,6 +454,2750 @@
       }
     ],
     "gci": [],
+    "rkdPackages": [
+      {
+        "packageId": "kti2_rev3_rkd",
+        "packageSha256": "54de6c2f219a4ca7c6f001bedd38aba7283c8691211a9867e5a09dabffd7f2a3",
+        "embeddedCadStepSha": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
+        "declaredTotalMassMg": 51989300,
+        "sourceDigests": [
+          {
+            "artifactKey": "cad_meta",
+            "expectedSha256": "731fbf6ccbd487cb364037d5a325d22a73cb91210275b02685da7af4a7a7534b",
+            "actualSha256": "731fbf6ccbd487cb364037d5a325d22a73cb91210275b02685da7af4a7a7534b"
+          },
+          {
+            "artifactKey": "cad_step",
+            "expectedSha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
+            "actualSha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb"
+          },
+          {
+            "artifactKey": "design_inputs",
+            "expectedSha256": "8504df6c5d06ecdfa7528db8c69cad738af6a9570fcfe7a157c42f7d046ba1c9",
+            "actualSha256": "8504df6c5d06ecdfa7528db8c69cad738af6a9570fcfe7a157c42f7d046ba1c9"
+          },
+          {
+            "artifactKey": "e4_schematic",
+            "expectedSha256": "d7659f793ed438a7f83239f6d51dbe545bbe23d6d1f5478b493639d209c3c0cd",
+            "actualSha256": "d7659f793ed438a7f83239f6d51dbe545bbe23d6d1f5478b493639d209c3c0cd"
+          },
+          {
+            "artifactKey": "kd_01",
+            "expectedSha256": "31dc077e01cc4e55d2809a156c975d07dafd341cb01bd41acd1e528a64d9d5e7",
+            "actualSha256": "31dc077e01cc4e55d2809a156c975d07dafd341cb01bd41acd1e528a64d9d5e7"
+          },
+          {
+            "artifactKey": "kd_02",
+            "expectedSha256": "e07fd6751abdfd6ffce0faab890ae84dd1bf2b63e6940fb36fefedb5d8d0da5e",
+            "actualSha256": "e07fd6751abdfd6ffce0faab890ae84dd1bf2b63e6940fb36fefedb5d8d0da5e"
+          },
+          {
+            "artifactKey": "kd_03",
+            "expectedSha256": "e95cb57b7ce01f38c430ff43d74238f6e97733f5d597a39a724cc7dfe26e42b0",
+            "actualSha256": "e95cb57b7ce01f38c430ff43d74238f6e97733f5d597a39a724cc7dfe26e42b0"
+          },
+          {
+            "artifactKey": "kd_04",
+            "expectedSha256": "29db1d59bdf6b8965776e887184843823ed51f2b57fd2bb193e09d37a867b0aa",
+            "actualSha256": "29db1d59bdf6b8965776e887184843823ed51f2b57fd2bb193e09d37a867b0aa"
+          },
+          {
+            "artifactKey": "kd_05",
+            "expectedSha256": "be84e437f761c9bc6a4efb8cf07578b85156e5b9da216636382564e0126bc6eb",
+            "actualSha256": "be84e437f761c9bc6a4efb8cf07578b85156e5b9da216636382564e0126bc6eb"
+          },
+          {
+            "artifactKey": "kd_06",
+            "expectedSha256": "61fc17e3298d681046e98df99de389b0d93d72d19c8884f810f30f172ab7f478",
+            "actualSha256": "61fc17e3298d681046e98df99de389b0d93d72d19c8884f810f30f172ab7f478"
+          },
+          {
+            "artifactKey": "kd_07",
+            "expectedSha256": "733da86ef4faedea8f40a62f7868ac84898b18b08f4317e87c424bdd43711d4c",
+            "actualSha256": "733da86ef4faedea8f40a62f7868ac84898b18b08f4317e87c424bdd43711d4c"
+          },
+          {
+            "artifactKey": "kd_08",
+            "expectedSha256": "00da91c0387c19014a534f7841af2995151909d61c8bf7f1c7d7f7140455eaae",
+            "actualSha256": "00da91c0387c19014a534f7841af2995151909d61c8bf7f1c7d7f7140455eaae"
+          },
+          {
+            "artifactKey": "kd_09",
+            "expectedSha256": "10708616054ee7b72a265d6fcde607ae3605e3d56721557ce20b9c1f87ea5264",
+            "actualSha256": "10708616054ee7b72a265d6fcde607ae3605e3d56721557ce20b9c1f87ea5264"
+          },
+          {
+            "artifactKey": "kd_10",
+            "expectedSha256": "b82be494b04885000a2d01e1cbf29876c5597bc5a7fcbc674da3f05754e45cc4",
+            "actualSha256": "b82be494b04885000a2d01e1cbf29876c5597bc5a7fcbc674da3f05754e45cc4"
+          },
+          {
+            "artifactKey": "kd_11",
+            "expectedSha256": "f661f8d76f463a7924bb556518999ad88bd2d22d3e8364e94018f71ce240df02",
+            "actualSha256": "f661f8d76f463a7924bb556518999ad88bd2d22d3e8364e94018f71ce240df02"
+          },
+          {
+            "artifactKey": "manifest",
+            "expectedSha256": "7914c16ee6b05c53d36ed6b1cacc1180fc8b1f5275a5a14dd15b73ee24d2b991",
+            "actualSha256": "7914c16ee6b05c53d36ed6b1cacc1180fc8b1f5275a5a14dd15b73ee24d2b991"
+          },
+          {
+            "artifactKey": "procurement_bom",
+            "expectedSha256": "adf0ebf84db9970492f14661ce249bba08b579daeb90d690517fbcb595d58cf5",
+            "actualSha256": "adf0ebf84db9970492f14661ce249bba08b579daeb90d690517fbcb595d58cf5"
+          }
+        ],
+        "cadParts": [
+          {
+            "partNumber": "COTS-CMT64",
+            "qty": 2,
+            "massEachMg": 1860,
+            "material": "М0б-Au"
+          },
+          {
+            "partNumber": "COTS-EK1-500R-TO126",
+            "qty": 1,
+            "massEachMg": 4360,
+            "material": "Al2O3"
+          },
+          {
+            "partNumber": "COTS-EK2-1K-SMD2512",
+            "qty": 2,
+            "massEachMg": 265,
+            "material": "Al2O3"
+          },
+          {
+            "partNumber": "COTS-EK3-500R-TO220",
+            "qty": 1,
+            "massEachMg": 1960,
+            "material": "Al2O3"
+          },
+          {
+            "partNumber": "COTS-HENOX-CU",
+            "qty": 2,
+            "massEachMg": 1710,
+            "material": "М0б-Au"
+          },
+          {
+            "partNumber": "COTS-HENOX-SD",
+            "qty": 6,
+            "massEachMg": 25,
+            "material": "Al2O3"
+          },
+          {
+            "partNumber": "COTS-LTO50-100R",
+            "qty": 8,
+            "massEachMg": 1907,
+            "material": "Al2O3"
+          },
+          {
+            "partNumber": "COTS-PRV-005MPA",
+            "qty": 1,
+            "massEachMg": 448960,
+            "material": "Латунь"
+          },
+          {
+            "partNumber": "COTS-SPRING-IN718-25",
+            "qty": 1,
+            "massEachMg": 860,
+            "material": "Inconel 718"
+          },
+          {
+            "partNumber": "COTS-XP2-MIL32",
+            "qty": 1,
+            "massEachMg": 190110,
+            "material": "08Х18Н10/Al2O3"
+          },
+          {
+            "partNumber": "COTS-XP3-MIL19",
+            "qty": 1,
+            "massEachMg": 98360,
+            "material": "08Х18Н10/Al2O3"
+          },
+          {
+            "partNumber": "COTS-ZJ27",
+            "qty": 1,
+            "massEachMg": 417730,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "COTS-ZJ52T",
+            "qty": 1,
+            "massEachMg": 508470,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "DIN125-A2.7-A4",
+            "qty": 4,
+            "massEachMg": 76,
+            "material": "A4"
+          },
+          {
+            "partNumber": "DIN125-A3.2-A4",
+            "qty": 9,
+            "massEachMg": 113,
+            "material": "A4"
+          },
+          {
+            "partNumber": "DIN125-A6.4-A4",
+            "qty": 6,
+            "massEachMg": 1030,
+            "material": "A4"
+          },
+          {
+            "partNumber": "DIN2093-A10-IN718",
+            "qty": 160,
+            "massEachMg": 234,
+            "material": "Inconel 718"
+          },
+          {
+            "partNumber": "DIN2093-A8-IN718",
+            "qty": 46,
+            "massEachMg": 142,
+            "material": "Inconel 718"
+          },
+          {
+            "partNumber": "DIN2093-B8-BRB2",
+            "qty": 4,
+            "massEachMg": 132,
+            "material": "БрБ2"
+          },
+          {
+            "partNumber": "DIN439-12X18-M3",
+            "qty": 1,
+            "massEachMg": 220,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "DIN580-M8-A4",
+            "qty": 3,
+            "massEachMg": 53817,
+            "material": "A4"
+          },
+          {
+            "partNumber": "DIN8140-EG-M2.5",
+            "qty": 6,
+            "massEachMg": 81,
+            "material": "A4"
+          },
+          {
+            "partNumber": "DIN8140-EG-M3",
+            "qty": 44,
+            "massEachMg": 141,
+            "material": "A4"
+          },
+          {
+            "partNumber": "DIN8140-EG-M4",
+            "qty": 26,
+            "massEachMg": 283,
+            "material": "A4"
+          },
+          {
+            "partNumber": "DIN912-12X18-M3x12",
+            "qty": 1,
+            "massEachMg": 1011,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "DIN912-A4-M2.5x6",
+            "qty": 3,
+            "massEachMg": 396,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M2.5x8",
+            "qty": 3,
+            "massEachMg": 484,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M2x5",
+            "qty": 8,
+            "massEachMg": 220,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M2x6",
+            "qty": 2,
+            "massEachMg": 246,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x10-V",
+            "qty": 7,
+            "massEachMg": 897,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x12-V",
+            "qty": 22,
+            "massEachMg": 1011,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x20-V",
+            "qty": 2,
+            "massEachMg": 1451,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x28",
+            "qty": 2,
+            "massEachMg": 1891,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x30",
+            "qty": 2,
+            "massEachMg": 2005,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x8-V",
+            "qty": 11,
+            "massEachMg": 791,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x16-V",
+            "qty": 14,
+            "massEachMg": 2066,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x18-V",
+            "qty": 6,
+            "massEachMg": 2242,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x20",
+            "qty": 6,
+            "massEachMg": 2418,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x22",
+            "qty": 12,
+            "massEachMg": 2594,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x30",
+            "qty": 2,
+            "massEachMg": 3254,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M6x22-V",
+            "qty": 6,
+            "massEachMg": 8463,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "DIN912-A4-M8x16",
+            "qty": 4,
+            "massEachMg": 10112,
+            "material": "A4-70"
+          },
+          {
+            "partNumber": "GOST3128-3x10",
+            "qty": 8,
+            "massEachMg": 530,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "GOST3128-3x14",
+            "qty": 2,
+            "massEachMg": 740,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "ISO-K200-CLAMP",
+            "qty": 16,
+            "massEachMg": 40904,
+            "material": "АД31Т1"
+          },
+          {
+            "partNumber": "ISO-K200-CR",
+            "qty": 2,
+            "massEachMg": 316910,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "ISO-K200-ORING",
+            "qty": 2,
+            "massEachMg": 13700,
+            "material": "FKM"
+          },
+          {
+            "partNumber": "ISO-KF25-CLAMP",
+            "qty": 5,
+            "massEachMg": 48340,
+            "material": "АД31Т1"
+          },
+          {
+            "partNumber": "ISO-KF25-CR",
+            "qty": 5,
+            "massEachMg": 4410,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "ISO-KF25-CROSS",
+            "qty": 1,
+            "massEachMg": 300100,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "ISO-KF25-ORING",
+            "qty": 5,
+            "massEachMg": 1910,
+            "material": "FKM"
+          },
+          {
+            "partNumber": "ISO-KF40-BLANK",
+            "qty": 1,
+            "massEachMg": 104160,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "ISO-KF40-CLAMP",
+            "qty": 2,
+            "massEachMg": 62900,
+            "material": "АД31Т1"
+          },
+          {
+            "partNumber": "ISO-KF40-CR",
+            "qty": 2,
+            "massEachMg": 6690,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "ISO-KF40-ORING",
+            "qty": 2,
+            "massEachMg": 2960,
+            "material": "FKM"
+          },
+          {
+            "partNumber": "ISO3290-2-AL2O3-D3",
+            "qty": 1,
+            "massEachMg": 60,
+            "material": "Al2O3"
+          },
+          {
+            "partNumber": "ISO3601-140x2.62-FKM",
+            "qty": 1,
+            "massEachMg": 2370,
+            "material": "FKM"
+          },
+          {
+            "partNumber": "MAT-BAU-A",
+            "qty": 1,
+            "massEachMg": 26450,
+            "material": "БАУ-А"
+          },
+          {
+            "partNumber": "MAT-KEVLAR49",
+            "qty": 1,
+            "massEachMg": 0,
+            "material": "Кевлар-49"
+          },
+          {
+            "partNumber": "PRIDE-KDE420SA",
+            "qty": 1,
+            "massEachMg": 15051460,
+            "material": "Комплект КГМ"
+          },
+          {
+            "partNumber": "КТИ2.000.011",
+            "qty": 40,
+            "massEachMg": 99,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.000.012",
+            "qty": 25,
+            "massEachMg": 30,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.000.013",
+            "qty": 8,
+            "massEachMg": 1006,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.000.014",
+            "qty": 52,
+            "massEachMg": 738,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.000.015",
+            "qty": 25,
+            "massEachMg": 331,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.001.001",
+            "qty": 1,
+            "massEachMg": 4228820,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "КТИ2.001.002-01",
+            "qty": 1,
+            "massEachMg": 4349790,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "КТИ2.001.002-02",
+            "qty": 1,
+            "massEachMg": 13839330,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "КТИ2.001.004",
+            "qty": 4,
+            "massEachMg": 123493,
+            "material": "08Х18Н10"
+          },
+          {
+            "partNumber": "КТИ2.001.006",
+            "qty": 2,
+            "massEachMg": 199155,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.002.001",
+            "qty": 1,
+            "massEachMg": 2125980,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.002",
+            "qty": 3,
+            "massEachMg": 357620,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.003",
+            "qty": 1,
+            "massEachMg": 2006410,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.004-01",
+            "qty": 1,
+            "massEachMg": 364540,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.004-02",
+            "qty": 3,
+            "massEachMg": 98413,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.006",
+            "qty": 1,
+            "massEachMg": 510,
+            "material": "СТЭФ-1"
+          },
+          {
+            "partNumber": "КТИ2.002.007",
+            "qty": 1,
+            "massEachMg": 27620,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.008",
+            "qty": 1,
+            "massEachMg": 120,
+            "material": "Ф-4"
+          },
+          {
+            "partNumber": "КТИ2.002.009",
+            "qty": 1,
+            "massEachMg": 17560,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.009-01",
+            "qty": 1,
+            "massEachMg": 32860,
+            "material": "М0б/БрБ2"
+          },
+          {
+            "partNumber": "КТИ2.002.009-02",
+            "qty": 1,
+            "massEachMg": 41050,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.009-03",
+            "qty": 1,
+            "massEachMg": 5690,
+            "material": "БрБ2"
+          },
+          {
+            "partNumber": "КТИ2.002.009-04",
+            "qty": 2,
+            "massEachMg": 29030,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.009-05",
+            "qty": 4,
+            "massEachMg": 1362,
+            "material": "БрБ2"
+          },
+          {
+            "partNumber": "КТИ2.002.009-06",
+            "qty": 2,
+            "massEachMg": 355,
+            "material": "БрБ2"
+          },
+          {
+            "partNumber": "КТИ2.002.010",
+            "qty": 1,
+            "massEachMg": 25620,
+            "material": "12Х18Н10Т/БрАЖ9-4"
+          },
+          {
+            "partNumber": "КТИ2.002.010-01",
+            "qty": 1,
+            "massEachMg": 750,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.002.010-02",
+            "qty": 1,
+            "massEachMg": 630,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.002.011",
+            "qty": 1,
+            "massEachMg": 110,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.002.012",
+            "qty": 2,
+            "massEachMg": 9125,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.013",
+            "qty": 1,
+            "massEachMg": 1730,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.014",
+            "qty": 1,
+            "massEachMg": 1430,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.015-01",
+            "qty": 1,
+            "massEachMg": 168600,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.015-02",
+            "qty": 1,
+            "massEachMg": 21520,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "partNumber": "КТИ2.002.015-03",
+            "qty": 1,
+            "massEachMg": 18980,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.002.016",
+            "qty": 3,
+            "massEachMg": 500,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.017",
+            "qty": 4,
+            "massEachMg": 107,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.018",
+            "qty": 2,
+            "massEachMg": 75,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.019",
+            "qty": 1,
+            "massEachMg": 5140,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.020",
+            "qty": 1,
+            "massEachMg": 320,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.021",
+            "qty": 1,
+            "massEachMg": 60,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.022",
+            "qty": 2,
+            "massEachMg": 75,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.002.023",
+            "qty": 2,
+            "massEachMg": 290,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.003.001",
+            "qty": 1,
+            "massEachMg": 710120,
+            "material": "АД31Т1"
+          },
+          {
+            "partNumber": "КТИ2.003.002",
+            "qty": 1,
+            "massEachMg": 1593830,
+            "material": "АД1Н/АД31Т1"
+          },
+          {
+            "partNumber": "КТИ2.003.003",
+            "qty": 1,
+            "massEachMg": 302980,
+            "material": "АД1Н"
+          },
+          {
+            "partNumber": "КТИ2.003.004",
+            "qty": 2,
+            "massEachMg": 23355,
+            "material": "М0б"
+          },
+          {
+            "partNumber": "КТИ2.003.005",
+            "qty": 1,
+            "massEachMg": 14600,
+            "material": "АД31Т1"
+          },
+          {
+            "partNumber": "КТИ2.003.005-01",
+            "qty": 1,
+            "massEachMg": 570,
+            "material": "Ф-4"
+          },
+          {
+            "partNumber": "КТИ2.003.006",
+            "qty": 1,
+            "massEachMg": 2360,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.003.007",
+            "qty": 1,
+            "massEachMg": 2290,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.003.008",
+            "qty": 1,
+            "massEachMg": 12330,
+            "material": "АД31Т1"
+          },
+          {
+            "partNumber": "КТИ2.003.009",
+            "qty": 1,
+            "massEachMg": 2260,
+            "material": "AlN"
+          },
+          {
+            "partNumber": "КТИ2.003.010",
+            "qty": 2,
+            "massEachMg": 135,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.003.011",
+            "qty": 4,
+            "massEachMg": 107,
+            "material": "Ин00"
+          },
+          {
+            "partNumber": "КТИ2.003.012",
+            "qty": 1,
+            "massEachMg": 340,
+            "material": "Ин00"
+          }
+        ],
+        "bomItems": [
+          {
+            "partNumber": "COTS-CMT64",
+            "balloon": "002-64/003-30",
+            "qty": 2,
+            "massEachMg": 1860,
+            "material": "М0б-Au",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-EK1-500R-TO126",
+            "balloon": "002-65",
+            "qty": 1,
+            "massEachMg": 4360,
+            "material": "Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-EK2-1K-SMD2512",
+            "balloon": "002-66",
+            "qty": 2,
+            "massEachMg": 265,
+            "material": "Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-EK3-500R-TO220",
+            "balloon": "002-67",
+            "qty": 1,
+            "massEachMg": 1960,
+            "material": "Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-HENOX-CU",
+            "balloon": "002-63/003-29",
+            "qty": 2,
+            "massEachMg": 1710,
+            "material": "М0б-Au",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-HENOX-SD",
+            "balloon": "002-62",
+            "qty": 6,
+            "massEachMg": 25,
+            "material": "Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-LTO50-100R",
+            "balloon": "002-68/003-31",
+            "qty": 8,
+            "massEachMg": 1907,
+            "material": "Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-PRV-005MPA",
+            "balloon": "001-23",
+            "qty": 1,
+            "massEachMg": 448960,
+            "material": "Латунь",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-SPRING-IN718-25",
+            "balloon": "002-69",
+            "qty": 1,
+            "massEachMg": 860,
+            "material": "Inconel 718",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-XP2-MIL32",
+            "balloon": "001-21",
+            "qty": 1,
+            "massEachMg": 190110,
+            "material": "08Х18Н10/Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-XP3-MIL19",
+            "balloon": "001-22",
+            "qty": 1,
+            "massEachMg": 98360,
+            "material": "08Х18Н10/Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-ZJ27",
+            "balloon": "001-19",
+            "qty": 1,
+            "massEachMg": 417730,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "COTS-ZJ52T",
+            "balloon": "001-20",
+            "qty": 1,
+            "massEachMg": 508470,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN125-A2.7-A4",
+            "balloon": "002-58",
+            "qty": 4,
+            "massEachMg": 76,
+            "material": "A4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN125-A3.2-A4",
+            "balloon": "002-59/003-27",
+            "qty": 9,
+            "massEachMg": 113,
+            "material": "A4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN125-A6.4-A4",
+            "balloon": "000-13",
+            "qty": 6,
+            "massEachMg": 1030,
+            "material": "A4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN2093-A10-IN718",
+            "balloon": "000-12/002-56/003-26",
+            "qty": 160,
+            "massEachMg": 234,
+            "material": "Inconel 718",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN2093-A8-IN718",
+            "balloon": "002-55/003-25",
+            "qty": 46,
+            "massEachMg": 142,
+            "material": "Inconel 718",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN2093-B8-BRB2",
+            "balloon": "002-57",
+            "qty": 4,
+            "massEachMg": 132,
+            "material": "БрБ2",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN439-12X18-M3",
+            "balloon": "002-54",
+            "qty": 1,
+            "massEachMg": 220,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN580-M8-A4",
+            "balloon": "001-16",
+            "qty": 3,
+            "massEachMg": 53817,
+            "material": "A4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN8140-EG-M2.5",
+            "balloon": "002-51",
+            "qty": 6,
+            "massEachMg": 81,
+            "material": "A4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN8140-EG-M3",
+            "balloon": "002-52/003-23",
+            "qty": 44,
+            "massEachMg": 141,
+            "material": "A4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN8140-EG-M4",
+            "balloon": "002-53/003-24",
+            "qty": 26,
+            "massEachMg": 283,
+            "material": "A4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-12X18-M3x12",
+            "balloon": "002-45",
+            "qty": 1,
+            "massEachMg": 1011,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M2.5x6",
+            "balloon": "002-40",
+            "qty": 3,
+            "massEachMg": 396,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M2.5x8",
+            "balloon": "002-41",
+            "qty": 3,
+            "massEachMg": 484,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M2x5",
+            "balloon": "002-38",
+            "qty": 8,
+            "massEachMg": 220,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M2x6",
+            "balloon": "002-39",
+            "qty": 2,
+            "massEachMg": 246,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x10-V",
+            "balloon": "002-43/003-19",
+            "qty": 7,
+            "massEachMg": 897,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x12-V",
+            "balloon": "002-44/003-20",
+            "qty": 22,
+            "massEachMg": 1011,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x20-V",
+            "balloon": "002-46",
+            "qty": 2,
+            "massEachMg": 1451,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x28",
+            "balloon": "002-47",
+            "qty": 2,
+            "massEachMg": 1891,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x30",
+            "balloon": "002-48",
+            "qty": 2,
+            "massEachMg": 2005,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M3x8-V",
+            "balloon": "002-42/003-18",
+            "qty": 11,
+            "massEachMg": 791,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x16-V",
+            "balloon": "000-8/002-49",
+            "qty": 14,
+            "massEachMg": 2066,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x18-V",
+            "balloon": "000-9",
+            "qty": 6,
+            "massEachMg": 2242,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x20",
+            "balloon": "002-50",
+            "qty": 6,
+            "massEachMg": 2418,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x22",
+            "balloon": "003-21",
+            "qty": 12,
+            "massEachMg": 2594,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M4x30",
+            "balloon": "003-22",
+            "qty": 2,
+            "massEachMg": 3254,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M6x22-V",
+            "balloon": "000-10",
+            "qty": 6,
+            "massEachMg": 8463,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "DIN912-A4-M8x16",
+            "balloon": "001-6",
+            "qty": 4,
+            "massEachMg": 10112,
+            "material": "A4-70",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "GOST3128-3x10",
+            "balloon": "002-60/003-28",
+            "qty": 8,
+            "massEachMg": 530,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "GOST3128-3x14",
+            "balloon": "002-61",
+            "qty": 2,
+            "massEachMg": 740,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-K200-CLAMP",
+            "balloon": "001-8",
+            "qty": 16,
+            "massEachMg": 40904,
+            "material": "АД31Т1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-K200-CR",
+            "balloon": "001-14",
+            "qty": 2,
+            "massEachMg": 316910,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-K200-ORING",
+            "balloon": "001-11",
+            "qty": 2,
+            "massEachMg": 13700,
+            "material": "FKM",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF25-CLAMP",
+            "balloon": "001-17",
+            "qty": 5,
+            "massEachMg": 48340,
+            "material": "АД31Т1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF25-CR",
+            "balloon": "001-12",
+            "qty": 5,
+            "massEachMg": 4410,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF25-CROSS",
+            "balloon": "001-15",
+            "qty": 1,
+            "massEachMg": 300100,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF25-ORING",
+            "balloon": "001-9",
+            "qty": 5,
+            "massEachMg": 1910,
+            "material": "FKM",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF40-BLANK",
+            "balloon": "001-7",
+            "qty": 1,
+            "massEachMg": 104160,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF40-CLAMP",
+            "balloon": "001-18",
+            "qty": 2,
+            "massEachMg": 62900,
+            "material": "АД31Т1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF40-CR",
+            "balloon": "001-13",
+            "qty": 2,
+            "massEachMg": 6690,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO-KF40-ORING",
+            "balloon": "001-10",
+            "qty": 2,
+            "massEachMg": 2960,
+            "material": "FKM",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO3290-2-AL2O3-D3",
+            "balloon": "002-70",
+            "qty": 1,
+            "massEachMg": 60,
+            "material": "Al2O3",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "ISO3601-140x2.62-FKM",
+            "balloon": "000-11",
+            "qty": 1,
+            "massEachMg": 2370,
+            "material": "FKM",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "MAT-BAU-A",
+            "balloon": "002-72",
+            "qty": 1,
+            "massEachMg": 26450,
+            "material": "БАУ-А",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "MAT-BF2",
+            "balloon": "000-15",
+            "qty": 50,
+            "massEachMg": 1000,
+            "material": "БФ-2",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-BLACK-BF2-AK243",
+            "balloon": "000-22",
+            "qty": 30,
+            "massEachMg": 1000,
+            "material": "БФ-2+сажа/АК-243",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-CUSN5-0.15",
+            "balloon": "000-16",
+            "qty": 5,
+            "massEachMg": 160,
+            "material": "CuSn5",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-CUSN5-0.80",
+            "balloon": "000-17",
+            "qty": 5,
+            "massEachMg": 4400,
+            "material": "CuSn5",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-KEVLAR49",
+            "balloon": "002-71",
+            "qty": 1,
+            "massEachMg": 0,
+            "material": "Кевлар-49",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "MAT-MGTF-0.75",
+            "balloon": "000-20",
+            "qty": 10,
+            "massEachMg": 8500,
+            "material": "МГТФ",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-MOS2",
+            "balloon": "000-21",
+            "qty": 20,
+            "massEachMg": 1000,
+            "material": "MoS2",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-PEVMM-0.05",
+            "balloon": "000-18",
+            "qty": 50,
+            "massEachMg": 18,
+            "material": "ПЭВММ",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-PEVMM-0.10",
+            "balloon": "000-19",
+            "qty": 10,
+            "massEachMg": 70,
+            "material": "ПЭВММ",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "MAT-PTFE-TUBE",
+            "balloon": "000-23",
+            "qty": 1,
+            "massEachMg": 15000,
+            "material": "Ф-4Д",
+            "cadStatus": "consumable"
+          },
+          {
+            "partNumber": "PRIDE-KDE420SA",
+            "balloon": "000-14",
+            "qty": 1,
+            "massEachMg": 15051460,
+            "material": "Комплект КГМ",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.000.011",
+            "balloon": "000-4/002-2/003-2",
+            "qty": 40,
+            "massEachMg": 99,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.000.012",
+            "balloon": "002-3/003-3",
+            "qty": 25,
+            "massEachMg": 30,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.000.013",
+            "balloon": "002-4/003-4",
+            "qty": 8,
+            "massEachMg": 1006,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.000.014",
+            "balloon": "000-5/002-5/003-5",
+            "qty": 52,
+            "massEachMg": 738,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.000.015",
+            "balloon": "002-6/003-6",
+            "qty": 25,
+            "massEachMg": 331,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.001.001",
+            "balloon": "001-3",
+            "qty": 1,
+            "massEachMg": 4228820,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.001.002-01",
+            "balloon": "001-1",
+            "qty": 1,
+            "massEachMg": 4349790,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.001.002-02",
+            "balloon": "001-2",
+            "qty": 1,
+            "massEachMg": 13839330,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.001.004",
+            "balloon": "001-4",
+            "qty": 4,
+            "massEachMg": 123493,
+            "material": "08Х18Н10",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.001.006",
+            "balloon": "001-5",
+            "qty": 2,
+            "massEachMg": 199155,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.001",
+            "balloon": "002-7",
+            "qty": 1,
+            "massEachMg": 2125980,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.002",
+            "balloon": "002-8",
+            "qty": 3,
+            "massEachMg": 357620,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.003",
+            "balloon": "002-1",
+            "qty": 1,
+            "massEachMg": 2006410,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.004-01",
+            "balloon": "002-9",
+            "qty": 1,
+            "massEachMg": 364540,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.004-02",
+            "balloon": "002-10",
+            "qty": 3,
+            "massEachMg": 98413,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.006",
+            "balloon": "002-11",
+            "qty": 1,
+            "massEachMg": 510,
+            "material": "СТЭФ-1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.007",
+            "balloon": "002-12",
+            "qty": 1,
+            "massEachMg": 27620,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.008",
+            "balloon": "002-13",
+            "qty": 1,
+            "massEachMg": 120,
+            "material": "Ф-4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.009",
+            "balloon": "002-14",
+            "qty": 1,
+            "massEachMg": 17560,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.009-01",
+            "balloon": "002-15",
+            "qty": 1,
+            "massEachMg": 32860,
+            "material": "М0б/БрБ2",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.009-02",
+            "balloon": "002-16",
+            "qty": 1,
+            "massEachMg": 41050,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.009-03",
+            "balloon": "002-17",
+            "qty": 1,
+            "massEachMg": 5690,
+            "material": "БрБ2",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.009-04",
+            "balloon": "002-18",
+            "qty": 2,
+            "massEachMg": 29030,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.009-05",
+            "balloon": "002-19",
+            "qty": 4,
+            "massEachMg": 1362,
+            "material": "БрБ2",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.009-06",
+            "balloon": "002-20",
+            "qty": 2,
+            "massEachMg": 355,
+            "material": "БрБ2",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.010",
+            "balloon": "002-21",
+            "qty": 1,
+            "massEachMg": 25620,
+            "material": "12Х18Н10Т/БрАЖ9-4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.010-01",
+            "balloon": "002-22",
+            "qty": 1,
+            "massEachMg": 750,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.010-02",
+            "balloon": "002-23",
+            "qty": 1,
+            "massEachMg": 630,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.011",
+            "balloon": "002-24",
+            "qty": 1,
+            "massEachMg": 110,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.012",
+            "balloon": "002-25",
+            "qty": 2,
+            "massEachMg": 9125,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.013",
+            "balloon": "000-6",
+            "qty": 1,
+            "massEachMg": 1730,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.014",
+            "balloon": "002-26",
+            "qty": 1,
+            "massEachMg": 1430,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.015-01",
+            "balloon": "002-27",
+            "qty": 1,
+            "massEachMg": 168600,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.015-02",
+            "balloon": "002-28",
+            "qty": 1,
+            "massEachMg": 21520,
+            "material": "12Х18Н10Т",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.015-03",
+            "balloon": "002-29",
+            "qty": 1,
+            "massEachMg": 18980,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.016",
+            "balloon": "002-30",
+            "qty": 3,
+            "massEachMg": 500,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.017",
+            "balloon": "002-31",
+            "qty": 4,
+            "massEachMg": 107,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.018",
+            "balloon": "002-32",
+            "qty": 2,
+            "massEachMg": 75,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.019",
+            "balloon": "002-33",
+            "qty": 1,
+            "massEachMg": 5140,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.020",
+            "balloon": "002-34",
+            "qty": 1,
+            "massEachMg": 320,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.021",
+            "balloon": "002-35",
+            "qty": 1,
+            "massEachMg": 60,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.022",
+            "balloon": "002-36",
+            "qty": 2,
+            "massEachMg": 75,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.002.023",
+            "balloon": "002-37",
+            "qty": 2,
+            "massEachMg": 290,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.001",
+            "balloon": "003-7",
+            "qty": 1,
+            "massEachMg": 710120,
+            "material": "АД31Т1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.002",
+            "balloon": "003-1",
+            "qty": 1,
+            "massEachMg": 1593830,
+            "material": "АД1Н/АД31Т1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.003",
+            "balloon": "003-8",
+            "qty": 1,
+            "massEachMg": 302980,
+            "material": "АД1Н",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.004",
+            "balloon": "003-9",
+            "qty": 2,
+            "massEachMg": 23355,
+            "material": "М0б",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.005",
+            "balloon": "003-10",
+            "qty": 1,
+            "massEachMg": 14600,
+            "material": "АД31Т1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.005-01",
+            "balloon": "003-11",
+            "qty": 1,
+            "massEachMg": 570,
+            "material": "Ф-4",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.006",
+            "balloon": "003-12",
+            "qty": 1,
+            "massEachMg": 2360,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.007",
+            "balloon": "000-7",
+            "qty": 1,
+            "massEachMg": 2290,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.008",
+            "balloon": "003-13",
+            "qty": 1,
+            "massEachMg": 12330,
+            "material": "АД31Т1",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.009",
+            "balloon": "003-14",
+            "qty": 1,
+            "massEachMg": 2260,
+            "material": "AlN",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.010",
+            "balloon": "003-15",
+            "qty": 2,
+            "massEachMg": 135,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.011",
+            "balloon": "003-16",
+            "qty": 4,
+            "massEachMg": 107,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          },
+          {
+            "partNumber": "КТИ2.003.012",
+            "balloon": "003-17",
+            "qty": 1,
+            "massEachMg": 340,
+            "material": "Ин00",
+            "cadStatus": "modeled"
+          }
+        ],
+        "drawingCallouts": [
+          {
+            "balloon": "002-64/003-30",
+            "partNumber": "COTS-CMT64",
+            "qty": 2,
+            "material": "М0б-Au"
+          },
+          {
+            "balloon": "002-65",
+            "partNumber": "COTS-EK1-500R-TO126",
+            "qty": 1,
+            "material": "Al2O3"
+          },
+          {
+            "balloon": "002-66",
+            "partNumber": "COTS-EK2-1K-SMD2512",
+            "qty": 2,
+            "material": "Al2O3"
+          },
+          {
+            "balloon": "002-67",
+            "partNumber": "COTS-EK3-500R-TO220",
+            "qty": 1,
+            "material": "Al2O3"
+          },
+          {
+            "balloon": "002-63/003-29",
+            "partNumber": "COTS-HENOX-CU",
+            "qty": 2,
+            "material": "М0б-Au"
+          },
+          {
+            "balloon": "002-62",
+            "partNumber": "COTS-HENOX-SD",
+            "qty": 6,
+            "material": "Al2O3"
+          },
+          {
+            "balloon": "002-68/003-31",
+            "partNumber": "COTS-LTO50-100R",
+            "qty": 8,
+            "material": "Al2O3"
+          },
+          {
+            "balloon": "001-23",
+            "partNumber": "COTS-PRV-005MPA",
+            "qty": 1,
+            "material": "Латунь"
+          },
+          {
+            "balloon": "002-69",
+            "partNumber": "COTS-SPRING-IN718-25",
+            "qty": 1,
+            "material": "Inconel 718"
+          },
+          {
+            "balloon": "001-21",
+            "partNumber": "COTS-XP2-MIL32",
+            "qty": 1,
+            "material": "08Х18Н10/Al2O3"
+          },
+          {
+            "balloon": "001-22",
+            "partNumber": "COTS-XP3-MIL19",
+            "qty": 1,
+            "material": "08Х18Н10/Al2O3"
+          },
+          {
+            "balloon": "001-19",
+            "partNumber": "COTS-ZJ27",
+            "qty": 1,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-20",
+            "partNumber": "COTS-ZJ52T",
+            "qty": 1,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "002-58",
+            "partNumber": "DIN125-A2.7-A4",
+            "qty": 4,
+            "material": "A4"
+          },
+          {
+            "balloon": "002-59/003-27",
+            "partNumber": "DIN125-A3.2-A4",
+            "qty": 9,
+            "material": "A4"
+          },
+          {
+            "balloon": "000-13",
+            "partNumber": "DIN125-A6.4-A4",
+            "qty": 6,
+            "material": "A4"
+          },
+          {
+            "balloon": "000-12/002-56/003-26",
+            "partNumber": "DIN2093-A10-IN718",
+            "qty": 160,
+            "material": "Inconel 718"
+          },
+          {
+            "balloon": "002-55/003-25",
+            "partNumber": "DIN2093-A8-IN718",
+            "qty": 46,
+            "material": "Inconel 718"
+          },
+          {
+            "balloon": "002-57",
+            "partNumber": "DIN2093-B8-BRB2",
+            "qty": 4,
+            "material": "БрБ2"
+          },
+          {
+            "balloon": "002-54",
+            "partNumber": "DIN439-12X18-M3",
+            "qty": 1,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "001-16",
+            "partNumber": "DIN580-M8-A4",
+            "qty": 3,
+            "material": "A4"
+          },
+          {
+            "balloon": "002-51",
+            "partNumber": "DIN8140-EG-M2.5",
+            "qty": 6,
+            "material": "A4"
+          },
+          {
+            "balloon": "002-52/003-23",
+            "partNumber": "DIN8140-EG-M3",
+            "qty": 44,
+            "material": "A4"
+          },
+          {
+            "balloon": "002-53/003-24",
+            "partNumber": "DIN8140-EG-M4",
+            "qty": 26,
+            "material": "A4"
+          },
+          {
+            "balloon": "002-45",
+            "partNumber": "DIN912-12X18-M3x12",
+            "qty": 1,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-40",
+            "partNumber": "DIN912-A4-M2.5x6",
+            "qty": 3,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-41",
+            "partNumber": "DIN912-A4-M2.5x8",
+            "qty": 3,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-38",
+            "partNumber": "DIN912-A4-M2x5",
+            "qty": 8,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-39",
+            "partNumber": "DIN912-A4-M2x6",
+            "qty": 2,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-43/003-19",
+            "partNumber": "DIN912-A4-M3x10-V",
+            "qty": 7,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-44/003-20",
+            "partNumber": "DIN912-A4-M3x12-V",
+            "qty": 22,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-46",
+            "partNumber": "DIN912-A4-M3x20-V",
+            "qty": 2,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-47",
+            "partNumber": "DIN912-A4-M3x28",
+            "qty": 2,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-48",
+            "partNumber": "DIN912-A4-M3x30",
+            "qty": 2,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-42/003-18",
+            "partNumber": "DIN912-A4-M3x8-V",
+            "qty": 11,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "000-8/002-49",
+            "partNumber": "DIN912-A4-M4x16-V",
+            "qty": 14,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "000-9",
+            "partNumber": "DIN912-A4-M4x18-V",
+            "qty": 6,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-50",
+            "partNumber": "DIN912-A4-M4x20",
+            "qty": 6,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "003-21",
+            "partNumber": "DIN912-A4-M4x22",
+            "qty": 12,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "003-22",
+            "partNumber": "DIN912-A4-M4x30",
+            "qty": 2,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "000-10",
+            "partNumber": "DIN912-A4-M6x22-V",
+            "qty": 6,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "001-6",
+            "partNumber": "DIN912-A4-M8x16",
+            "qty": 4,
+            "material": "A4-70"
+          },
+          {
+            "balloon": "002-60/003-28",
+            "partNumber": "GOST3128-3x10",
+            "qty": 8,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-61",
+            "partNumber": "GOST3128-3x14",
+            "qty": 2,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "001-8",
+            "partNumber": "ISO-K200-CLAMP",
+            "qty": 16,
+            "material": "АД31Т1"
+          },
+          {
+            "balloon": "001-14",
+            "partNumber": "ISO-K200-CR",
+            "qty": 2,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-11",
+            "partNumber": "ISO-K200-ORING",
+            "qty": 2,
+            "material": "FKM"
+          },
+          {
+            "balloon": "001-17",
+            "partNumber": "ISO-KF25-CLAMP",
+            "qty": 5,
+            "material": "АД31Т1"
+          },
+          {
+            "balloon": "001-12",
+            "partNumber": "ISO-KF25-CR",
+            "qty": 5,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-15",
+            "partNumber": "ISO-KF25-CROSS",
+            "qty": 1,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-9",
+            "partNumber": "ISO-KF25-ORING",
+            "qty": 5,
+            "material": "FKM"
+          },
+          {
+            "balloon": "001-7",
+            "partNumber": "ISO-KF40-BLANK",
+            "qty": 1,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-18",
+            "partNumber": "ISO-KF40-CLAMP",
+            "qty": 2,
+            "material": "АД31Т1"
+          },
+          {
+            "balloon": "001-13",
+            "partNumber": "ISO-KF40-CR",
+            "qty": 2,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-10",
+            "partNumber": "ISO-KF40-ORING",
+            "qty": 2,
+            "material": "FKM"
+          },
+          {
+            "balloon": "002-70",
+            "partNumber": "ISO3290-2-AL2O3-D3",
+            "qty": 1,
+            "material": "Al2O3"
+          },
+          {
+            "balloon": "000-11",
+            "partNumber": "ISO3601-140x2.62-FKM",
+            "qty": 1,
+            "material": "FKM"
+          },
+          {
+            "balloon": "002-72",
+            "partNumber": "MAT-BAU-A",
+            "qty": 1,
+            "material": "БАУ-А"
+          },
+          {
+            "balloon": "000-15",
+            "partNumber": "MAT-BF2",
+            "qty": 50,
+            "material": "БФ-2"
+          },
+          {
+            "balloon": "000-22",
+            "partNumber": "MAT-BLACK-BF2-AK243",
+            "qty": 30,
+            "material": "БФ-2+сажа/АК-243"
+          },
+          {
+            "balloon": "000-16",
+            "partNumber": "MAT-CUSN5-0.15",
+            "qty": 5,
+            "material": "CuSn5"
+          },
+          {
+            "balloon": "000-17",
+            "partNumber": "MAT-CUSN5-0.80",
+            "qty": 5,
+            "material": "CuSn5"
+          },
+          {
+            "balloon": "002-71",
+            "partNumber": "MAT-KEVLAR49",
+            "qty": 1,
+            "material": "Кевлар-49"
+          },
+          {
+            "balloon": "000-20",
+            "partNumber": "MAT-MGTF-0.75",
+            "qty": 10,
+            "material": "МГТФ"
+          },
+          {
+            "balloon": "000-21",
+            "partNumber": "MAT-MOS2",
+            "qty": 20,
+            "material": "MoS2"
+          },
+          {
+            "balloon": "000-18",
+            "partNumber": "MAT-PEVMM-0.05",
+            "qty": 50,
+            "material": "ПЭВММ"
+          },
+          {
+            "balloon": "000-19",
+            "partNumber": "MAT-PEVMM-0.10",
+            "qty": 10,
+            "material": "ПЭВММ"
+          },
+          {
+            "balloon": "000-23",
+            "partNumber": "MAT-PTFE-TUBE",
+            "qty": 1,
+            "material": "Ф-4Д"
+          },
+          {
+            "balloon": "000-14",
+            "partNumber": "PRIDE-KDE420SA",
+            "qty": 1,
+            "material": "Комплект КГМ"
+          },
+          {
+            "balloon": "000-4/002-2/003-2",
+            "partNumber": "КТИ2.000.011",
+            "qty": 40,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-3/003-3",
+            "partNumber": "КТИ2.000.012",
+            "qty": 25,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-4/003-4",
+            "partNumber": "КТИ2.000.013",
+            "qty": 8,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "000-5/002-5/003-5",
+            "partNumber": "КТИ2.000.014",
+            "qty": 52,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-6/003-6",
+            "partNumber": "КТИ2.000.015",
+            "qty": 25,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "001-3",
+            "partNumber": "КТИ2.001.001",
+            "qty": 1,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-1",
+            "partNumber": "КТИ2.001.002-01",
+            "qty": 1,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-2",
+            "partNumber": "КТИ2.001.002-02",
+            "qty": 1,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-4",
+            "partNumber": "КТИ2.001.004",
+            "qty": 4,
+            "material": "08Х18Н10"
+          },
+          {
+            "balloon": "001-5",
+            "partNumber": "КТИ2.001.006",
+            "qty": 2,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-7",
+            "partNumber": "КТИ2.002.001",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-8",
+            "partNumber": "КТИ2.002.002",
+            "qty": 3,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-1",
+            "partNumber": "КТИ2.002.003",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-9",
+            "partNumber": "КТИ2.002.004-01",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-10",
+            "partNumber": "КТИ2.002.004-02",
+            "qty": 3,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-11",
+            "partNumber": "КТИ2.002.006",
+            "qty": 1,
+            "material": "СТЭФ-1"
+          },
+          {
+            "balloon": "002-12",
+            "partNumber": "КТИ2.002.007",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-13",
+            "partNumber": "КТИ2.002.008",
+            "qty": 1,
+            "material": "Ф-4"
+          },
+          {
+            "balloon": "002-14",
+            "partNumber": "КТИ2.002.009",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-15",
+            "partNumber": "КТИ2.002.009-01",
+            "qty": 1,
+            "material": "М0б/БрБ2"
+          },
+          {
+            "balloon": "002-16",
+            "partNumber": "КТИ2.002.009-02",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-17",
+            "partNumber": "КТИ2.002.009-03",
+            "qty": 1,
+            "material": "БрБ2"
+          },
+          {
+            "balloon": "002-18",
+            "partNumber": "КТИ2.002.009-04",
+            "qty": 2,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-19",
+            "partNumber": "КТИ2.002.009-05",
+            "qty": 4,
+            "material": "БрБ2"
+          },
+          {
+            "balloon": "002-20",
+            "partNumber": "КТИ2.002.009-06",
+            "qty": 2,
+            "material": "БрБ2"
+          },
+          {
+            "balloon": "002-21",
+            "partNumber": "КТИ2.002.010",
+            "qty": 1,
+            "material": "12Х18Н10Т/БрАЖ9-4"
+          },
+          {
+            "balloon": "002-22",
+            "partNumber": "КТИ2.002.010-01",
+            "qty": 1,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-23",
+            "partNumber": "КТИ2.002.010-02",
+            "qty": 1,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-24",
+            "partNumber": "КТИ2.002.011",
+            "qty": 1,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-25",
+            "partNumber": "КТИ2.002.012",
+            "qty": 2,
+            "material": "М0б"
+          },
+          {
+            "balloon": "000-6",
+            "partNumber": "КТИ2.002.013",
+            "qty": 1,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-26",
+            "partNumber": "КТИ2.002.014",
+            "qty": 1,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-27",
+            "partNumber": "КТИ2.002.015-01",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-28",
+            "partNumber": "КТИ2.002.015-02",
+            "qty": 1,
+            "material": "12Х18Н10Т"
+          },
+          {
+            "balloon": "002-29",
+            "partNumber": "КТИ2.002.015-03",
+            "qty": 1,
+            "material": "М0б"
+          },
+          {
+            "balloon": "002-30",
+            "partNumber": "КТИ2.002.016",
+            "qty": 3,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-31",
+            "partNumber": "КТИ2.002.017",
+            "qty": 4,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-32",
+            "partNumber": "КТИ2.002.018",
+            "qty": 2,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-33",
+            "partNumber": "КТИ2.002.019",
+            "qty": 1,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-34",
+            "partNumber": "КТИ2.002.020",
+            "qty": 1,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-35",
+            "partNumber": "КТИ2.002.021",
+            "qty": 1,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-36",
+            "partNumber": "КТИ2.002.022",
+            "qty": 2,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "002-37",
+            "partNumber": "КТИ2.002.023",
+            "qty": 2,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "003-7",
+            "partNumber": "КТИ2.003.001",
+            "qty": 1,
+            "material": "АД31Т1"
+          },
+          {
+            "balloon": "003-1",
+            "partNumber": "КТИ2.003.002",
+            "qty": 1,
+            "material": "АД1Н/АД31Т1"
+          },
+          {
+            "balloon": "003-8",
+            "partNumber": "КТИ2.003.003",
+            "qty": 1,
+            "material": "АД1Н"
+          },
+          {
+            "balloon": "003-9",
+            "partNumber": "КТИ2.003.004",
+            "qty": 2,
+            "material": "М0б"
+          },
+          {
+            "balloon": "003-10",
+            "partNumber": "КТИ2.003.005",
+            "qty": 1,
+            "material": "АД31Т1"
+          },
+          {
+            "balloon": "003-11",
+            "partNumber": "КТИ2.003.005-01",
+            "qty": 1,
+            "material": "Ф-4"
+          },
+          {
+            "balloon": "003-12",
+            "partNumber": "КТИ2.003.006",
+            "qty": 1,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "000-7",
+            "partNumber": "КТИ2.003.007",
+            "qty": 1,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "003-13",
+            "partNumber": "КТИ2.003.008",
+            "qty": 1,
+            "material": "АД31Т1"
+          },
+          {
+            "balloon": "003-14",
+            "partNumber": "КТИ2.003.009",
+            "qty": 1,
+            "material": "AlN"
+          },
+          {
+            "balloon": "003-15",
+            "partNumber": "КТИ2.003.010",
+            "qty": 2,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "003-16",
+            "partNumber": "КТИ2.003.011",
+            "qty": 4,
+            "material": "Ин00"
+          },
+          {
+            "balloon": "003-17",
+            "partNumber": "КТИ2.003.012",
+            "qty": 1,
+            "material": "Ин00"
+          }
+        ],
+        "schematicDesigs": [
+          {
+            "designator": "BT1",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT10",
+            "partNumber": "COTS-CMT64"
+          },
+          {
+            "designator": "BT2",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT3",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT4",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT5",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT6",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT7",
+            "partNumber": "COTS-HENOX-CU"
+          },
+          {
+            "designator": "BT8",
+            "partNumber": "COTS-HENOX-CU"
+          },
+          {
+            "designator": "BT9",
+            "partNumber": "COTS-CMT64"
+          },
+          {
+            "designator": "EK1",
+            "partNumber": "COTS-EK1-500R-TO126"
+          },
+          {
+            "designator": "EK2.1",
+            "partNumber": "COTS-EK2-1K-SMD2512"
+          },
+          {
+            "designator": "EK2.2",
+            "partNumber": "COTS-EK2-1K-SMD2512"
+          },
+          {
+            "designator": "EK3",
+            "partNumber": "COTS-EK3-500R-TO220"
+          },
+          {
+            "designator": "EK4.1",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK4.2",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK4.3",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK4.4",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.1",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.2",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.3",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.4",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "XP2",
+            "partNumber": "COTS-XP2-MIL32"
+          },
+          {
+            "designator": "XP3",
+            "partNumber": "COTS-XP3-MIL19"
+          }
+        ],
+        "bomDesigs": [
+          {
+            "designator": "BT1",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT10",
+            "partNumber": "COTS-CMT64"
+          },
+          {
+            "designator": "BT2",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT3",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT4",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT5",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT6",
+            "partNumber": "COTS-HENOX-SD"
+          },
+          {
+            "designator": "BT7",
+            "partNumber": "COTS-HENOX-CU"
+          },
+          {
+            "designator": "BT8",
+            "partNumber": "COTS-HENOX-CU"
+          },
+          {
+            "designator": "BT9",
+            "partNumber": "COTS-CMT64"
+          },
+          {
+            "designator": "EK1",
+            "partNumber": "COTS-EK1-500R-TO126"
+          },
+          {
+            "designator": "EK2.1",
+            "partNumber": "COTS-EK2-1K-SMD2512"
+          },
+          {
+            "designator": "EK2.2",
+            "partNumber": "COTS-EK2-1K-SMD2512"
+          },
+          {
+            "designator": "EK3",
+            "partNumber": "COTS-EK3-500R-TO220"
+          },
+          {
+            "designator": "EK4.1",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK4.2",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK4.3",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK4.4",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.1",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.2",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.3",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "EK5.4",
+            "partNumber": "COTS-LTO50-100R"
+          },
+          {
+            "designator": "XP2",
+            "partNumber": "COTS-XP2-MIL32"
+          },
+          {
+            "designator": "XP3",
+            "partNumber": "COTS-XP3-MIL19"
+          }
+        ],
+        "citedStandards": []
+      }
+    ],
     "artifacts": [
       {
         "artifactId": "kti2_tol_dfm",
@@ -444,23 +3229,6 @@
           {
             "key": "top_lid_rem_wall_um",
             "value": 5747
-          }
-        ]
-      },
-      {
-        "artifactId": "kti2_ssot",
-        "mode": "assembly_eskd",
-        "kind": "ssot",
-        "artifactSha256": "5ca3446648cff81420c0e638261c93b3e0a2dc9d6b5699643a5f532c13008bdf",
-        "cadHash": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
-        "metrics": [
-          {
-            "key": "bom_discrepancies",
-            "value": 0
-          },
-          {
-            "key": "status_pass",
-            "value": 1
           }
         ]
       }

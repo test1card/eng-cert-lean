@@ -1,0 +1,11 @@
+{
+  "schema": "engcert.mesh_manifest.v1",
+  "mesher": "gmsh",
+  "lc_mm": 9.0,
+  "nodes": 1434,
+  "elements_c3d10": 646,
+  "step_file": "beam_200x20x10.step",
+  "step_sha256": "e8a03f4bb5c310caa3acfc8670a1791621eddafec714db2cb67d63b313969731",
+  "inp_file": "beam_static_coarse.inp",
+  "inp_sha256": "ad60985478957cf11e529013fb0f326bb6a97b2e75b520cc3e9de490a8041c90"
+}

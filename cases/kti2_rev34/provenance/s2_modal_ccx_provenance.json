@@ -1,0 +1,8 @@
+{
+  "schema": "engcert.provenance_manifest.v1",
+  "runId": "s2_modal_ccx",
+  "step_file": "kti2_full_assembly.step",
+  "step_sha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
+  "solver_file": "stage2_lantern_rev3_fine_modal6.dat",
+  "solver_sha256": "f17c261083ae930d430c06b1ff37af1e0d8ae37604ceaeb0d67c4f4cf1716721"
+}

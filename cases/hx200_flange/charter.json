@@ -1,0 +1,101 @@
+{
+  "projectName": "HX-200 Bolted Pressure Flange Assembly (PN25, Live CCX + RKD)",
+  "requiredModes": [
+    "pressure_2p5MPa",
+    "modal_cover",
+    "rkd_eskd"
+  ],
+  "allowedDetachedParts": [],
+  "allowedCollisions": [],
+  "requirements": [
+    {
+      "reqId": "R0_pressure_units",
+      "type": "runUnitSystem",
+      "mode": "pressure_2p5MPa",
+      "runId": "cover_static_fine",
+      "expectedUnits": "MM_N_tonne_s"
+    },
+    {
+      "reqId": "R1_pressure_reaction_balance",
+      "type": "runParity",
+      "mode": "pressure_2p5MPa",
+      "runId": "cover_static_fine",
+      "metric": "reaction_mag_mN",
+      "target": 36995395,
+      "absTol": 0,
+      "relTolPermille": 10
+    },
+    {
+      "reqId": "R2_cover_disp_limit",
+      "type": "runUpperBound",
+      "mode": "pressure_2p5MPa",
+      "runId": "cover_static_fine",
+      "metric": "max_disp_um",
+      "maxVal": 250
+    },
+    {
+      "reqId": "R3_cover_mises_limit",
+      "type": "runUpperBound",
+      "mode": "pressure_2p5MPa",
+      "runId": "cover_static_fine",
+      "metric": "max_mises_kPa",
+      "maxVal": 150000
+    },
+    {
+      "reqId": "R4_cover_rf_full_boundary",
+      "type": "runLowerBound",
+      "mode": "pressure_2p5MPa",
+      "runId": "cover_static_fine",
+      "metric": "rf_boundary_coverage_permille",
+      "minVal": 1000
+    },
+    {
+      "reqId": "R5_cover_gci_disp",
+      "type": "gciConverged",
+      "mode": "pressure_2p5MPa",
+      "studyId": "hx200_cover_disp_gci",
+      "targetRunId": "cover_static_fine",
+      "qoiKey": "max_disp_um",
+      "formalOrderMilli": 3000,
+      "maxGciPermille": 25,
+      "allowMarginal": false
+    },
+    {
+      "reqId": "R6_cover_submodel_mass_parity",
+      "type": "submodelMassParity",
+      "mode": "modal_cover",
+      "runId": "cover_modal_fine",
+      "parts": [
+        {
+          "partName": "Blind_Cover",
+          "densityKgM3": 7850
+        }
+      ],
+      "tolPermille": 15
+    },
+    {
+      "reqId": "R7_cover_modal_f1",
+      "type": "runLowerBound",
+      "mode": "modal_cover",
+      "runId": "cover_modal_fine",
+      "metric": "mode_1_mHz",
+      "minVal": 1000000
+    },
+    {
+      "reqId": "R8_hx200_rkd_ssot",
+      "type": "rkdPackage",
+      "mode": "rkd_eskd",
+      "packageId": "hx200_rkd",
+      "rkdCharter": {
+        "massRollupTolPermille": 5,
+        "requireMaterialOnDraws": true,
+        "requireE4Schematic": true,
+        "allowedStandards": [
+          "GOST 33259-2015",
+          "GOST 7798-70",
+          "GOST 11371-78"
+        ]
+      }
+    }
+  ]
+}

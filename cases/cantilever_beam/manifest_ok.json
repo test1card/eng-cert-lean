@@ -1,0 +1,39 @@
+{
+  "revision": "Rev A (500 N nominal, live gmsh+ccx)",
+  "geometry": {
+    "stepPath": "../../examples/cantilever_beam/beam_200x20x10.step",
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
+  "runs": [
+    {
+      "runId": "beam_static_fine",
+      "mode": "static_500N",
+      "unitSystem": "MM_N_tonne_s",
+      "path": "../../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
+      "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json"
+    },
+    {
+      "runId": "beam_modal_fine",
+      "mode": "modal_free",
+      "unitSystem": "MM_N_tonne_s",
+      "path": "../../examples/cantilever_beam/raw_ccx/beam_modal_fine.dat",
+      "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_modal_fine_mesh_manifest.json"
+    }
+  ],
+  "gciStudies": [
+    {
+      "studyId": "beam_tip_disp_gci",
+      "mode": "static_500N",
+      "unitSystem": "MM_N_tonne_s",
+      "qoiKey": "max_disp_um",
+      "formalOrder": 3.0,
+      "finePath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
+      "medPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
+      "coarsePath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
+      "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json"
+    }
+  ],
+  "rkdPackages": [],
+  "artifacts": []
+}

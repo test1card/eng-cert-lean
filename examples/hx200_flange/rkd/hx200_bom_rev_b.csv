@@ -1,0 +1,10 @@
+balloon,part_number,qty,mass_each_kg,material,cad_status
+1,HX200.001,1,3.097359,12Kh18N10T,modeled
+2,HX200.002,1,5.698545,12Kh18N10T,modeled
+3,HX200.003,1,0.227244,Cu-OFHC,modeled
+4,HX200.004,1,6.969932,12Kh18N10T,modeled
+5,GOST 11371-78 M16,4,0.021518,A2-70,modeled
+6,GOST 7798-70 M16x65,4,0.188026,A2-70,modeled
+7,HX200-PE1-PT100,1,0.045000,SS316L,consumable
+8,HX200-TE1-PT100,1,0.032000,SS316L,consumable
+9,LOCTITE-243,1,0.005000,Methacrylate,consumable

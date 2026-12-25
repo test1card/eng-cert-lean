@@ -1,0 +1,44 @@
+{
+  "revision": "HX-200 Rev B (100% live gmsh+ccx + raw RKD SSOT)",
+  "geometry": {
+    "stepPath": "../../examples/hx200_flange/hx200_rev_b.step",
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
+  "runs": [
+    {
+      "runId": "cover_static_fine",
+      "mode": "pressure_2p5MPa",
+      "unitSystem": "MM_N_tonne_s",
+      "path": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine.dat",
+      "meshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine_mesh_manifest.json"
+    },
+    {
+      "runId": "cover_modal_fine",
+      "mode": "modal_cover",
+      "unitSystem": "MM_N_tonne_s",
+      "path": "../../examples/hx200_flange/raw_ccx/hx200_cover_modal_fine.dat",
+      "meshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_modal_fine_mesh_manifest.json"
+    }
+  ],
+  "gciStudies": [
+    {
+      "studyId": "hx200_cover_disp_gci",
+      "mode": "pressure_2p5MPa",
+      "unitSystem": "MM_N_tonne_s",
+      "qoiKey": "max_disp_um",
+      "formalOrder": 3.0,
+      "finePath": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine.dat",
+      "medPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_medium.dat",
+      "coarsePath": "../../examples/hx200_flange/raw_ccx/hx200_cover_coarse.dat",
+      "meshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine_mesh_manifest.json"
+    }
+  ],
+  "rkdPackages": [
+    {
+      "packageId": "hx200_rkd",
+      "ssotPackagePath": "../../examples/hx200_flange/rkd/hx200_ssot_package.json"
+    }
+  ],
+  "artifacts": []
+}

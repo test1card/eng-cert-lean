@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
-"""Direct OpenCASCADE STEP geometry extractor powered by system `freecadcmd` (v2 — named STEP parts).
+"""Hardened OpenCASCADE STEP geometry extractor powered by isolated `freecadcmd` (v4).
 
-Extracts verifiable geometric facts directly from a `.step` / `.stp` file with zero
-third-party Python packages:
-  - File SHA-256 provenance
-  - Real STEP PRODUCT part names via `FreeCAD` + `Import.insert` (fallback to `Part.read`)
-  - Solid count, invalid solid count (`isValid()`), total/min/max volume, assembly bbox (mm & um)
-  - Exact 3D static collisions with part names, volumes, and coordinates
-  - Disconnected / floating fragments by exact STEP part name, `min_gap_mm`, and coordinates
-
-Fail-closed: never fabricates `collisions=0` if FreeCAD/OCCT is missing or fails.
+Red-Team hardened against all known STEP TCB holes:
+  - Isolates `FREECAD_USER_HOME` / `XDG_CONFIG_HOME` in a fresh temp dir (zero host GUI config leakage).
+  - Forces deterministic STEP import settings (`UseLinkGroup=False`, `ExpandCompound=True`).
+  - Handles `Part::Feature`, `PartDesign::Body`, AND `App::Link` with exact global placements.
+  - Fails closed on broken unclosed `TopoDS_Shell`s (`Solids == []` with `Shells` -> `invalid_solids += 1`).
+  - Uses exact overlapping AABB (`eps = 0.0`) so thin large-area overlaps never slip past broad-phase.
+  - Reports ALL collisions (`part_i`, `part_j`, `volume_milli_mm3`) directly to Lean (zero hidden suppression!).
+  - Reads declared length unit directly from the raw STEP header (`MILLIMETRE` / `METRE` / `INCH`).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
+import os
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "engcert.step_evidence.v3"
+SCHEMA_VERSION = "engcert.step_evidence.v4"
 
 _FREECAD_WORKER_CODE = r'''
 import json
@@ -41,51 +43,89 @@ cfg = json.loads(open(cfg_path, "r", encoding="utf-8").read())
 step_path = cfg["step_path"]
 vol_tol = float(cfg["vol_tol_mm3"])
 contact_tol = float(cfg["contact_tol_mm"])
-eps_coll = float(cfg.get("aabb_eps_mm", 1e-3))
-allowed_pairs = {
-    (min(int(a), int(b)), max(int(a), int(b)))
-    for a, b in cfg.get("allowed_pairs", [])
-}
+
+# Enforce deterministic STEP import preferences inside isolated FREECAD_USER_HOME
+try:
+    p_hstep = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/Import/hSTEP")
+    p_hstep.SetBool("ReadShapeCompoundMode", False)
+    p_imp = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/Import")
+    p_imp.SetBool("ExpandCompound", True)
+    p_imp.SetBool("UseLinkGroup", False)
+    p_doc = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Document")
+    p_doc.SetBool("DuplicateLabels", True)
+except Exception:
+    pass
 
 t0 = time.perf_counter()
 
 solids = []
 raw_names = []
+unclosed_shell_parts = []
+
 doc = FreeCAD.newDocument("engcert_step_audit")
 try:
     Import.insert(step_path, doc.Name)
-    leaves = [
-        o for o in doc.Objects
-        if hasattr(o, "Shape") and o.Shape and o.Shape.Solids
-        and o.TypeId in ("Part::Feature", "PartDesign::Body")
-    ]
-    for obj in leaves:
-        gpl = obj.getGlobalPlacement()
-        parent_pl = gpl.multiply(obj.Placement.inverse())
-        world_shape = obj.Shape.copy()
-        if not parent_pl.isIdentity():
-            world_shape.transformShape(parent_pl.toMatrix())
+
+    def _collect_shape(obj, world_shape, base_lbl):
         obj_solids = list(world_shape.Solids)
-        base_lbl = str(obj.Label or obj.Name or "Solid").strip()
-        if len(obj_solids) == 1:
-            solids.append(obj_solids[0])
-            raw_names.append(base_lbl)
+        if obj_solids:
+            if len(obj_solids) == 1:
+                solids.append(obj_solids[0])
+                raw_names.append(base_lbl)
+            else:
+                for k, s in enumerate(obj_solids):
+                    solids.append(s)
+                    raw_names.append(f"{base_lbl}#{k}")
         else:
-            for k, s in enumerate(obj_solids):
-                solids.append(s)
-                raw_names.append(f"{base_lbl}#{k}")
+            # Red-Team fix: catch unclosed shells / broken faces instead of silently dropping them!
+            shells = list(getattr(world_shape, "Shells", []))
+            faces = list(getattr(world_shape, "Faces", []))
+            if shells or faces:
+                unclosed_shell_parts.append({
+                    "part_name": base_lbl,
+                    "n_shells": len(shells),
+                    "n_faces": len(faces),
+                })
+
+    for obj in doc.Objects:
+        tid = getattr(obj, "TypeId", "")
+        if tid in ("Part::Feature", "PartDesign::Body"):
+            sh = getattr(obj, "Shape", None)
+            if sh is None or sh.isNull():
+                continue
+            gpl = obj.getGlobalPlacement()
+            parent_pl = gpl.multiply(obj.Placement.inverse())
+            wsh = sh.copy()
+            if not parent_pl.isIdentity():
+                wsh.transformShape(parent_pl.toMatrix())
+            base_lbl = str(obj.Label or obj.Name or "Solid").strip()
+            _collect_shape(obj, wsh, base_lbl)
+        elif tid == "App::Link":
+            linked = getattr(obj, "LinkedObject", None)
+            if linked is not None and hasattr(linked, "Shape") and linked.Shape and not linked.Shape.isNull():
+                gpl = obj.getGlobalPlacement()
+                wsh = linked.Shape.copy()
+                if not gpl.isIdentity():
+                    wsh.transformShape(gpl.toMatrix())
+                base_lbl = str(obj.Label or obj.Name or "Link").strip()
+                _collect_shape(obj, wsh, base_lbl)
 finally:
     try:
         FreeCAD.closeDocument(doc.Name)
     except Exception:
         pass
 
-if not solids:
+if not solids and not unclosed_shell_parts:
     shape = Part.read(step_path)
     solids = list(shape.Solids)
     raw_names = [f"Solid_{i}" for i in range(len(solids))]
+    if not solids and (shape.Shells or shape.Faces):
+        unclosed_shell_parts.append({
+            "part_name": "RootShape",
+            "n_shells": len(shape.Shells),
+            "n_faces": len(shape.Faces),
+        })
 
-# Ensure unique deterministic part names
 seen_counts = {}
 part_names = []
 for nm in raw_names:
@@ -135,20 +175,19 @@ else:
 
 dist_cache = {}
 collisions = []
-allowed_skipped = 0
 
-# Pass 1: exact 3D static collisions on strictly overlapping AABBs
+# Pass 1: exact 3D static collisions (eps=0.0 so thin large-area overlaps are never missed!)
 for i in range(n):
     bi = bbs[i]
     for j in range(i + 1, n):
         bj = bbs[j]
         if (
-            bi.XMin + eps_coll < bj.XMax
-            and bj.XMin + eps_coll < bi.XMax
-            and bi.YMin + eps_coll < bj.YMax
-            and bj.YMin + eps_coll < bi.YMax
-            and bi.ZMin + eps_coll < bj.ZMax
-            and bj.ZMin + eps_coll < bi.ZMax
+            bi.XMin <= bj.XMax
+            and bj.XMin <= bi.XMax
+            and bi.YMin <= bj.YMax
+            and bj.YMin <= bi.YMax
+            and bi.ZMin <= bj.ZMax
+            and bj.ZMin <= bi.ZMax
         ):
             d = float(solids[i].distToShape(solids[j])[0])
             dist_cache[(i, j)] = d
@@ -165,24 +204,23 @@ for i in range(n):
                         "part_i": part_names[i],
                         "part_j": part_names[j],
                         "volume_mm3": None,
+                        "volume_milli_mm3": 999999999,
                         "error": "boolean_common_failed",
                     })
                 elif ivol > vol_tol:
-                    if (i, j) in allowed_pairs:
-                        allowed_skipped += 1
-                    else:
-                        ib = inter.BoundBox
-                        cx = round(0.5 * (float(ib.XMin) + float(ib.XMax)), 3)
-                        cy = round(0.5 * (float(ib.YMin) + float(ib.YMax)), 3)
-                        cz = round(0.5 * (float(ib.ZMin) + float(ib.ZMax)), 3)
-                        collisions.append({
-                            "solid_i": i,
-                            "solid_j": j,
-                            "part_i": part_names[i],
-                            "part_j": part_names[j],
-                            "volume_mm3": round(ivol, 5),
-                            "center_mm": [cx, cy, cz],
-                        })
+                    ib = inter.BoundBox
+                    cx = round(0.5 * (float(ib.XMin) + float(ib.XMax)), 3)
+                    cy = round(0.5 * (float(ib.YMin) + float(ib.YMax)), 3)
+                    cz = round(0.5 * (float(ib.ZMin) + float(ib.ZMax)), 3)
+                    collisions.append({
+                        "solid_i": i,
+                        "solid_j": j,
+                        "part_i": part_names[i],
+                        "part_j": part_names[j],
+                        "volume_mm3": round(ivol, 5),
+                        "volume_milli_mm3": int(math.ceil(ivol * 1000.0)),
+                        "center_mm": [cx, cy, cz],
+                    })
 
 # Pass 2: strict contact connectivity graph (within contact_tol mm)
 adj = [[] for _ in range(n)]
@@ -264,16 +302,18 @@ for idx in detached_solids[:40]:
     })
 
 elapsed = time.perf_counter() - t0
+total_invalid = len(invalid_indices) + len(unclosed_shell_parts)
 result = {
     "total_solids": n,
-    "invalid_solids": len(invalid_indices),
+    "invalid_solids": total_invalid,
     "invalid_solid_indices": invalid_indices[:50],
+    "unclosed_shell_parts": unclosed_shell_parts[:50],
     "total_volume_mm3": round(total_vol, 3),
     "bbox_mm": bbox,
     "occt_metrics": occt_metrics,
+    "part_volumes_mm3": {part_names[i]: round(vols[i], 3) for i in range(n)},
     "static_collisions": len(collisions),
-    "collisions": collisions[:50],
-    "allowed_collisions_skipped": allowed_skipped,
+    "collisions": collisions[:100],
     "connected_components": [len(c) for c in components],
     "detached_fragments": len(detached_solids),
     "detached_solid_indices": sorted(int(x) for x in detached_solids),
@@ -296,12 +336,35 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _detect_step_length_unit(step_path: Path) -> str:
+    """Inspect STEP text entities for declared length unit (MILLIMETRE / METRE / INCH / UNKNOWN)."""
+    has_milli = False
+    has_metre = False
+    has_inch = False
+    with step_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            up = line.upper()
+            if "SI_UNIT" in up and ".METRE." in up:
+                if ".MILLI." in up:
+                    has_milli = True
+                elif "($,.METRE.)" in up or "( $ , .METRE. )" in up:
+                    has_metre = True
+            if "CONVERSION_BASED_UNIT" in up and "INCH" in up:
+                has_inch = True
+    if has_inch:
+        return "INCH"
+    if has_milli:
+        return "MILLIMETRE"
+    if has_metre:
+        return "METRE"
+    return "UNKNOWN"
+
+
 def extract_step_evidence(
     step_path: str | Path,
     *,
     vol_tol_mm3: float = 1e-3,
     contact_tol_mm: float = 0.20,
-    allowed_pairs: list[tuple[int, int]] | None = None,
     cache_dir: str | Path | None = None,
     timeout_s: int = 300,
 ) -> dict[str, Any]:
@@ -310,7 +373,7 @@ def extract_step_evidence(
         raise FileNotFoundError(f"STEP file not found: {path}")
 
     file_hash = sha256_file(path)
-    norm_allowed = sorted((min(int(a), int(b)), max(int(a), int(b))) for a, b in (allowed_pairs or []))
+    step_unit = _detect_step_length_unit(path)
     cache_key = hashlib.sha256(
         json.dumps(
             {
@@ -318,7 +381,6 @@ def extract_step_evidence(
                 "sha256": file_hash,
                 "vol_tol_mm3": vol_tol_mm3,
                 "contact_tol_mm": contact_tol_mm,
-                "allowed_pairs": norm_allowed,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -342,6 +404,8 @@ def extract_step_evidence(
 
     with tempfile.TemporaryDirectory(prefix="engcert_step_") as tmpdir:
         tmp = Path(tmpdir)
+        iso_home = tmp / "fc_home"
+        iso_home.mkdir()
         script_path = tmp / "worker.py"
         cfg_path = tmp / "cfg.json"
         out_path = tmp / "out.json"
@@ -352,13 +416,20 @@ def extract_step_evidence(
                     "step_path": str(path),
                     "vol_tol_mm3": vol_tol_mm3,
                     "contact_tol_mm": contact_tol_mm,
-                    "allowed_pairs": norm_allowed,
                 }
             ),
             encoding="utf-8",
         )
+        # Red-Team fix: isolate FreeCAD user config from host ~/.config/FreeCAD
+        env = os.environ.copy()
+        env["FREECAD_USER_HOME"] = str(iso_home)
+        env["XDG_CONFIG_HOME"] = str(iso_home / ".config")
+        env["XDG_DATA_HOME"] = str(iso_home / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(iso_home / ".cache")
+
         proc = subprocess.run(
             [freecad, str(script_path), str(cfg_path), str(out_path)],
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -375,6 +446,7 @@ def extract_step_evidence(
         "schema": SCHEMA_VERSION,
         "path": str(path),
         "sha256": file_hash,
+        "step_length_unit": step_unit,
         "vol_tol_mm3": vol_tol_mm3,
         "contact_tol_mm": contact_tol_mm,
         "cached": False,
@@ -386,7 +458,7 @@ def extract_step_evidence(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Direct OpenCASCADE STEP geometry extractor (named parts).")
+    parser = argparse.ArgumentParser(description="Hardened OpenCASCADE STEP geometry extractor (v4).")
     parser.add_argument("step_file", help="Path to .step / .stp file.")
     parser.add_argument("--vol-tol", type=float, default=1e-3, help="Collision volume threshold in mm^3.")
     parser.add_argument("--contact-tol", type=float, default=0.20, help="Strict contact gap threshold in mm.")

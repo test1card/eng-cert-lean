@@ -1,0 +1,31 @@
+{
+  "projectName": "Open 3D Optical Cryostat (PRIDE KDE420SA class)",
+  "requiredModes": [
+    "cryo_4K_50K_steady"
+  ],
+  "allowedDetachedParts": [],
+  "allowedCollisions": [],
+  "requirements": [
+    {
+      "reqId": "R1_global_heat_balance",
+      "type": "runParity",
+      "mode": "cryo_4K_50K_steady",
+      "runId": "open_cryo_fine_al",
+      "metric": "heat_net_mW",
+      "target": -2400,
+      "absTol": 0,
+      "relTolPermille": 10
+    },
+    {
+      "reqId": "R2_gci_s1_heat_load",
+      "type": "gciConverged",
+      "mode": "cryo_4K_50K_steady",
+      "studyId": "Q_s1_3mesh",
+      "targetRunId": "open_cryo_fine_al",
+      "qoiKey": "heat_set_abs:BC_S1_SINK",
+      "formalOrderMilli": 2000,
+      "maxGciPermille": 30,
+      "allowMarginal": false
+    }
+  ]
+}

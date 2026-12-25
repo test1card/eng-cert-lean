@@ -1,0 +1,12 @@
+{
+  "schema": "engcert.mesh_manifest.v1",
+  "mesher": "gmsh",
+  "submodel_part": "Blind_Cover",
+  "lc_mm": 14.0,
+  "nodes": 18322,
+  "elements_c3d10": 10889,
+  "step_file": "hx200_rev_b.step",
+  "step_sha256": "2576f55e669da21185a513d905776416b978e9ad8ae66eb809f724277bb1e94a",
+  "inp_file": "hx200_cover_medium.inp",
+  "inp_sha256": "51ff5781eb4d2c4bb0017ce34997bcf7d90dae3830cdec37e2cfea7f11502814"
+}

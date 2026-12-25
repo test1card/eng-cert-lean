@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end domain-independent engineering audit pipeline (v3).
+"""Hardened engineering & RKD audit pipeline (v4).
 
-Strictly separates:
-  - Frozen `Charter` (ALL targets, tolerances, bounds, required modes, explicit exceptions)
-  - Raw `EvidencePackage` (ONLY extracted measurements + SHA-256 digests from STEP, FEM, GCI, Artifacts)
-and runs the Lean 4 kernel against `EngCert.Spec` v3.
+Strictly enforces:
+  - Physical separation of frozen `charter.json` vs `manifest.json` (records charter SHA-256).
+  - ZERO backdoors: no `default_cad_hash` auto-stamping, no `precomputedCad`, no hidden
+    `allowedCollisionPairs`, no `extraMetrics`, no fileless `artifacts`.
+  - Feeds `EngCert.Spec` v4 + `EngCert.Core.{Units, Physics, RkdSsot}` inside the Lean 4 kernel.
 """
 from __future__ import annotations
 
@@ -19,11 +20,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from engcert.fem_extractor import extract_gci_study, extract_solver_run
+from engcert.fem_extractor import UNIT_SCALES, extract_gci_study, extract_solver_run
+from engcert.rkd_extractor import extract_rkd_package
 from engcert.step_extractor import extract_step_evidence, sha256_file
 
 ROOT = Path(__file__).resolve().parent.parent
 VALID_GCI_STATUSES = {"pass", "marginal", "warn", "inconclusive", "reject"}
+VALID_CAD_STATUSES = {"modeled", "consumable", "reference"}
+_ALLOWED_STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 
 def _env_with_elan() -> dict[str, str]:
@@ -57,79 +61,168 @@ def _lean_bool(v: bool) -> str:
     return "true" if v else "false"
 
 
+def _lean_unit_system(u: str) -> str:
+    if u not in UNIT_SCALES:
+        raise ValueError(f"Invalid UnitSystem {u!r}")
+    return f".{u}"
+
+
 def _lean_metrics(ms: list[dict[str, Any]]) -> str:
     items = [f"{{ key := {_lean_str(str(m['key']))}, value := {_lean_int(m['value'])} }}" for m in ms]
     return "[" + ", ".join(items) + "]"
 
 
+def _lean_part_materials(parts: list[dict[str, Any]]) -> str:
+    items = [
+        f"{{ partName := {_lean_str(p['partName'])}, densityKgM3 := {_lean_nat(p['densityKgM3'])} }}"
+        for p in parts
+    ]
+    return "[" + ", ".join(items) + "]"
+
+
+def _lean_rkd_charter(rc: dict[str, Any]) -> str:
+    stds = ", ".join(_lean_str(str(s)) for s in rc.get("allowedStandards", []))
+    return (
+        "{ "
+        f"massRollupTolPermille := {_lean_nat(rc.get('massRollupTolPermille', 5))}, "
+        f"requireMaterialOnDraws := {_lean_bool(bool(rc.get('requireMaterialOnDraws', True)))}, "
+        f"requireE4Schematic := {_lean_bool(bool(rc.get('requireE4Schematic', False)))}, "
+        f"allowedStandards := [{stds}] "
+        "}"
+    )
+
+
 def _lean_requirement(req: dict[str, Any]) -> str:
     t = req["type"]
     rid = _lean_str(str(req["reqId"]))
-    mode = _lean_str(str(req["mode"]))
     if t == "runParity":
         return (
-            f".runParity {rid} {mode} {_lean_str(req['runId'])} {_lean_str(req['metric'])} "
-            f"{_lean_int(req['target'])} {_lean_nat(req['tolPermille'])}"
+            f".runParity {rid} {_lean_str(req['mode'])} {_lean_str(req['runId'])} {_lean_str(req['metric'])} "
+            f"{_lean_int(req['target'])} {_lean_nat(req.get('absTol', 0))} {_lean_nat(req.get('relTolPermille', 0))}"
         )
     if t == "runLowerBound":
         return (
-            f".runLowerBound {rid} {mode} {_lean_str(req['runId'])} {_lean_str(req['metric'])} "
+            f".runLowerBound {rid} {_lean_str(req['mode'])} {_lean_str(req['runId'])} {_lean_str(req['metric'])} "
             f"{_lean_int(req['minVal'])}"
         )
     if t == "runUpperBound":
         return (
-            f".runUpperBound {rid} {mode} {_lean_str(req['runId'])} {_lean_str(req['metric'])} "
+            f".runUpperBound {rid} {_lean_str(req['mode'])} {_lean_str(req['runId'])} {_lean_str(req['metric'])} "
             f"{_lean_int(req['maxVal'])}"
         )
-    if t == "stepMassParity":
+    if t == "runUnitSystem":
         return (
-            f".stepMassParity {rid} {mode} {_lean_str(req['runId'])} "
-            f"{_lean_nat(req['densityKgM3'])} {_lean_nat(req['tolPermille'])}"
+            f".runUnitSystem {rid} {_lean_str(req['mode'])} {_lean_str(req['runId'])} "
+            f"{_lean_unit_system(req['expectedUnits'])}"
+        )
+    if t == "submodelMassParity":
+        return (
+            f".submodelMassParity {rid} {_lean_str(req['mode'])} {_lean_str(req['runId'])} "
+            f"{_lean_part_materials(req['parts'])} {_lean_nat(req['tolPermille'])}"
         )
     if t == "crossSolver":
         return (
-            f".crossSolver {rid} {mode} {_lean_str(req['runA'])} {_lean_str(req['runB'])} "
-            f"{_lean_str(req['metric'])} {_lean_nat(req['tolPermille'])}"
+            f".crossSolver {rid} {_lean_str(req['mode'])} {_lean_str(req['runA'])} {_lean_str(req['runB'])} "
+            f"{_lean_str(req['metric'])} {_lean_nat(req.get('absTol', 0))} {_lean_nat(req.get('relTolPermille', 0))}"
         )
     if t == "gciConverged":
         return (
-            f".gciConverged {rid} {mode} {_lean_str(req['studyId'])} "
-            f"{_lean_nat(req['maxGciPermille'])} {_lean_bool(bool(req.get('allowMarginal', False)))}"
+            f".gciConverged {rid} {_lean_str(req['mode'])} {_lean_str(req['studyId'])} "
+            f"{_lean_str(req['targetRunId'])} {_lean_str(req['qoiKey'])} "
+            f"{_lean_nat(req['formalOrderMilli'])} {_lean_nat(req['maxGciPermille'])} "
+            f"{_lean_bool(bool(req.get('allowMarginal', False)))}"
         )
     if t == "cadLowerBound":
-        return f".cadLowerBound {rid} {mode} {_lean_str(req['metric'])} {_lean_int(req['minVal'])}"
+        return f".cadLowerBound {rid} {_lean_str(req['metric'])} {_lean_int(req['minVal'])}"
     if t == "cadUpperBound":
-        return f".cadUpperBound {rid} {mode} {_lean_str(req['metric'])} {_lean_int(req['maxVal'])}"
+        return f".cadUpperBound {rid} {_lean_str(req['metric'])} {_lean_int(req['maxVal'])}"
+    if t == "rkdPackage":
+        return f".rkdPackage {rid} {_lean_str(req['mode'])} {_lean_str(req['packageId'])} {_lean_rkd_charter(req['rkdCharter'])}"
     if t == "artifactBound":
         return (
-            f".artifactBound {rid} {mode} {_lean_str(req['artifactId'])} {_lean_str(req['metric'])} "
+            f".artifactBound {rid} {_lean_str(req['mode'])} {_lean_str(req['artifactId'])} {_lean_str(req['metric'])} "
             f"{_lean_int(req['minVal'])} {_lean_int(req['maxVal'])}"
         )
     raise ValueError(f"Unsupported requirement type: {t!r}")
 
 
-def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any]) -> str:
+def _lean_rkd_pkg(r: dict[str, Any]) -> str:
+    srcs = ", ".join(
+        f"{{ artifactKey := {_lean_str(s['artifactKey'])}, expectedSha256 := {_lean_str(s['expectedSha256'])}, actualSha256 := {_lean_str(s['actualSha256'])} }}"
+        for s in r.get("sourceDigests", [])
+    )
+    cads = ", ".join(
+        f"{{ partNumber := {_lean_str(c['partNumber'])}, qty := {_lean_nat(c['qty'])}, massEachMg := {_lean_nat(c['massEachMg'])}, material := {_lean_str(c['material'])} }}"
+        for c in r.get("cadParts", [])
+    )
+    boms = []
+    for b in r.get("bomItems", []):
+        st = str(b["cadStatus"])
+        if st not in VALID_CAD_STATUSES:
+            raise ValueError(f"Invalid cadStatus {st!r}")
+        boms.append(
+            f"{{ partNumber := {_lean_str(b['partNumber'])}, balloon := {_lean_str(b['balloon'])}, qty := {_lean_nat(b['qty'])}, massEachMg := {_lean_nat(b['massEachMg'])}, material := {_lean_str(b['material'])}, cadStatus := .{st} }}"
+        )
+    calls = ", ".join(
+        f"{{ balloon := {_lean_str(c['balloon'])}, partNumber := {_lean_str(c['partNumber'])}, qty := {_lean_nat(c['qty'])}, material := {_lean_str(c['material'])} }}"
+        for c in r.get("drawingCallouts", [])
+    )
+    schs = ", ".join(
+        f"{{ designator := {_lean_str(d['designator'])}, partNumber := {_lean_str(d['partNumber'])} }}"
+        for d in r.get("schematicDesigs", [])
+    )
+    bdes = ", ".join(
+        f"{{ designator := {_lean_str(d['designator'])}, partNumber := {_lean_str(d['partNumber'])} }}"
+        for d in r.get("bomDesigs", [])
+    )
+    stds = ", ".join(_lean_str(str(s)) for s in r.get("citedStandards", []))
+    return (
+        "    {\n"
+        f"      packageId := {_lean_str(r['packageId'])},\n"
+        f"      packageSha256 := {_lean_str(r['packageSha256'])},\n"
+        f"      embeddedCadStepSha := {_lean_str(r['embeddedCadStepSha'])},\n"
+        f"      declaredTotalMassMg := {_lean_nat(r['declaredTotalMassMg'])},\n"
+        f"      sourceDigests := [{srcs}],\n"
+        f"      cadParts := [{cads}],\n"
+        f"      bomItems := [{', '.join(boms)}],\n"
+        f"      drawingCallouts := [{calls}],\n"
+        f"      schematicDesigs := [{schs}],\n"
+        f"      bomDesigs := [{bdes}],\n"
+        f"      citedStandards := [{stds}]\n"
+        "    }"
+    )
+
+
+def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sha256: str = "") -> str:
     modes_lean = ", ".join(_lean_str(str(m)) for m in charter.get("requiredModes", []))
     allowed_det_lean = ", ".join(_lean_str(str(x)) for x in charter.get("allowedDetachedParts", []))
+    allowed_col_lean = ", ".join(
+        f"{{ partA := {_lean_str(a['partA'])}, partB := {_lean_str(a['partB'])}, maxVolumeMilliMm3 := {_lean_nat(a['maxVolumeMilliMm3'])} }}"
+        for a in charter.get("allowedCollisions", [])
+    )
     reqs_lean = ",\n    ".join(_lean_requirement(r) for r in charter.get("requirements", []))
 
     cad = pkg["cad"]
     det_parts_lean = ", ".join(_lean_str(str(x)) for x in cad.get("detachedParts", []))
+    col_lean = ", ".join(
+        f"{{ partA := {_lean_str(c['partA'])}, partB := {_lean_str(c['partB'])}, volumeMilliMm3 := {_lean_nat(c['volumeMilliMm3'])} }}"
+        for c in cad.get("collisions", [])
+    )
 
-    run_lines = []
-    for r in pkg.get("runs", []):
-        run_lines.append(
-            "    {\n"
-            f"      runId := {_lean_str(r['runId'])},\n"
-            f"      mode := {_lean_str(r['mode'])},\n"
-            f"      solver := {_lean_str(r['solver'])},\n"
-            f"      artifactSha256 := {_lean_str(r['artifactSha256'])},\n"
-            f"      cadHash := {_lean_str(r['cadHash'])},\n"
-            f"      runCompleted := {_lean_bool(r['runCompleted'])},\n"
-            f"      solverErrors := {_lean_nat(r['solverErrors'])},\n"
-            f"      metrics := {_lean_metrics(r.get('metrics', []))}\n"
-            "    }"
-        )
+    run_lines = [
+        "    {\n"
+        f"      runId := {_lean_str(r['runId'])},\n"
+        f"      mode := {_lean_str(r['mode'])},\n"
+        f"      solver := {_lean_str(r['solver'])},\n"
+        f"      unitSystem := {_lean_unit_system(r['unitSystem'])},\n"
+        f"      bundleSha256 := {_lean_str(r['bundleSha256'])},\n"
+        f"      cadHash := {_lean_str(r['cadHash'])},\n"
+        f"      runCompleted := {_lean_bool(r['runCompleted'])},\n"
+        f"      solverErrors := {_lean_nat(r['solverErrors'])},\n"
+        f"      metrics := {_lean_metrics(r.get('metrics', []))}\n"
+        "    }"
+        for r in pkg.get("runs", [])
+    ]
 
     gci_lines = []
     for g in pkg.get("gci", []):
@@ -140,40 +233,49 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any]) -> str:
             "    {\n"
             f"      studyId := {_lean_str(g['studyId'])},\n"
             f"      mode := {_lean_str(g['mode'])},\n"
+            f"      qoiKey := {_lean_str(g['qoiKey'])},\n"
             f"      cadHash := {_lean_str(g['cadHash'])},\n"
-            f"      fineSha256 := {_lean_str(g['fineSha256'])},\n"
-            f"      medSha256 := {_lean_str(g['medSha256'])},\n"
-            f"      coarseSha256 := {_lean_str(g['coarseSha256'])},\n"
-            f"      r21Milli := {_lean_nat(g['r21Milli'])},\n"
-            f"      r32Milli := {_lean_nat(g['r32Milli'])},\n"
-            f"      monotonic := {_lean_bool(g['monotonic'])},\n"
-            f"      converging := {_lean_bool(g['converging'])},\n"
+            f"      fineBundleSha256 := {_lean_str(g['fineBundleSha256'])},\n"
+            f"      medBundleSha256 := {_lean_str(g['medBundleSha256'])},\n"
+            f"      coarseBundleSha256 := {_lean_str(g['coarseBundleSha256'])},\n"
+            f"      h1Um := {_lean_nat(g['h1Um'])},\n"
+            f"      h2Um := {_lean_nat(g['h2Um'])},\n"
+            f"      h3Um := {_lean_nat(g['h3Um'])},\n"
+            f"      f1Scaled := {_lean_int(g['f1Scaled'])},\n"
+            f"      f2Scaled := {_lean_int(g['f2Scaled'])},\n"
+            f"      f3Scaled := {_lean_int(g['f3Scaled'])},\n"
             f"      gciFinePermille := {_lean_nat(g['gciFinePermille'])},\n"
+            f"      formalOrderMilli := {_lean_nat(g['formalOrderMilli'])},\n"
             f"      status := .{st}\n"
             "    }"
         )
 
-    art_lines = []
-    for a in pkg.get("artifacts", []):
-        art_lines.append(
-            "    {\n"
-            f"      artifactId := {_lean_str(a['artifactId'])},\n"
-            f"      mode := {_lean_str(a['mode'])},\n"
-            f"      kind := {_lean_str(a['kind'])},\n"
-            f"      artifactSha256 := {_lean_str(a['artifactSha256'])},\n"
-            f"      cadHash := {_lean_str(a['cadHash'])},\n"
-            f"      metrics := {_lean_metrics(a.get('metrics', []))}\n"
-            "    }"
-        )
+    rkd_lines = [_lean_rkd_pkg(r) for r in pkg.get("rkdPackages", [])]
 
-    return f"""import EngCert.Spec
+    art_lines = [
+        "    {\n"
+        f"      artifactId := {_lean_str(a['artifactId'])},\n"
+        f"      mode := {_lean_str(a['mode'])},\n"
+        f"      kind := {_lean_str(a['kind'])},\n"
+        f"      artifactSha256 := {_lean_str(a['artifactSha256'])},\n"
+        f"      cadHash := {_lean_str(a['cadHash'])},\n"
+        f"      metrics := {_lean_metrics(a.get('metrics', []))}\n"
+        "    }"
+        for a in pkg.get("artifacts", [])
+    ]
 
-open EngCert
+    header_comment = f"/- Frozen Charter SHA-256: {charter_sha256} -/\n" if charter_sha256 else ""
+    return f"""{header_comment}import EngCert
+
+open EngCert EngCert.Core
+
+set_option maxRecDepth 4096
 
 def charter : Charter := {{
   projectName := {_lean_str(charter['projectName'])},
   requiredModes := [{modes_lean}],
   allowedDetachedParts := [{allowed_det_lean}],
+  allowedCollisions := [{allowed_col_lean}],
   requirements := [
     {reqs_lean}
   ]
@@ -184,7 +286,7 @@ def evidence : EvidencePackage := {{
     cadHash := {_lean_str(cad['cadHash'])},
     totalSolids := {_lean_nat(cad['totalSolids'])},
     invalidSolids := {_lean_nat(cad['invalidSolids'])},
-    collisions := {_lean_nat(cad['collisions'])},
+    collisions := [{col_lean}],
     detachedParts := [{det_parts_lean}],
     totalVolumeMm3 := {_lean_nat(cad['totalVolumeMm3'])},
     measurements := {_lean_metrics(cad.get('measurements', []))}
@@ -195,6 +297,9 @@ def evidence : EvidencePackage := {{
   gci := [
 {",\n".join(gci_lines)}
   ],
+  rkdPackages := [
+{",\n".join(rkd_lines)}
+  ],
   artifacts := [
 {",\n".join(art_lines)}
   ]
@@ -204,9 +309,15 @@ def evidence : EvidencePackage := {{
 
 def _ensure_spec_built(env: dict[str, str]) -> None:
     olean = ROOT / ".lake" / "build" / "lib" / "lean" / "EngCert" / "Spec.olean"
-    spec_src = ROOT / "EngCert" / "Spec.lean"
-    if not olean.is_file() or olean.stat().st_mtime < spec_src.stat().st_mtime:
-        subprocess.run(["lake", "build", "EngCert.Spec"], cwd=ROOT, env=env, check=True, capture_output=True)
+    spec_files = [
+        ROOT / "EngCert" / "Core" / "Units.lean",
+        ROOT / "EngCert" / "Core" / "Physics.lean",
+        ROOT / "EngCert" / "Core" / "RkdSsot.lean",
+        ROOT / "EngCert" / "Spec.lean",
+    ]
+    newest = max(p.stat().st_mtime for p in spec_files if p.is_file())
+    if not olean.is_file() or olean.stat().st_mtime < newest:
+        subprocess.run(["lake", "build"], cwd=ROOT, env=env, check=True, capture_output=True)
 
 
 def _run_lean_file(lean_src: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -230,15 +341,10 @@ def _parse_lean_diag_list(stdout: str) -> list[str]:
     return re.findall(r'"((?:[^"\\]|\\.)*)"', stdout)
 
 
-_ALLOWED_STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-
-
 def _audit_theorem_axioms(stdout: str, theorem_name: str) -> tuple[bool, list[str]]:
-    """Verify theorem proved without sorryAx, ofReduceBool, or any non-standard axiom."""
     if "sorryAx" in stdout or "ofReduceBool" in stdout or "trustCompiler" in stdout:
         return False, ["FORBIDDEN_AXIOM"]
-    no_ax_marker = f"'{theorem_name}' does not depend on any axioms"
-    if no_ax_marker in stdout:
+    if f"'{theorem_name}' does not depend on any axioms" in stdout:
         return True, []
     dep_prefix = f"'{theorem_name}' depends on axioms:"
     for line in stdout.splitlines():
@@ -256,13 +362,14 @@ def verify_package(
     pkg: dict[str, Any],
     *,
     out_cert: Path | None = None,
+    charter_sha256: str = "",
 ) -> dict[str, Any]:
     env = _env_with_elan()
     if shutil.which("lake", path=env.get("PATH")) is None:
         raise RuntimeError("Lean 4 `lake` binary not found on PATH or ~/.elan/bin")
 
     _ensure_spec_built(env)
-    defs = render_lean_defs(charter, pkg)
+    defs = render_lean_defs(charter, pkg, charter_sha256=charter_sha256)
 
     t0 = time.perf_counter()
     cert_src = (
@@ -285,6 +392,7 @@ def verify_package(
             "verdict": "GO",
             "kernel_verified": True,
             "axioms": axioms,
+            "charter_sha256": charter_sha256 or None,
             "lean_elapsed_s": round(elapsed_s, 3),
             "project": charter["projectName"],
             "revision": pkg.get("revision", "unknown"),
@@ -303,7 +411,6 @@ def verify_package(
     elapsed_s += time.perf_counter() - t1
 
     ref_ax_ok, ref_axioms = _audit_theorem_axioms(res_ref.stdout, "refuted")
-    refuted_ok = res_ref.returncode == 0 and ref_ax_ok
     eval_lines = [
         ln for ln in res_ref.stdout.splitlines()
         if "does not depend on any axioms" not in ln and "depends on axioms:" not in ln
@@ -315,8 +422,9 @@ def verify_package(
     return {
         "status": "WITHHELD",
         "verdict": "NO-GO",
-        "kernel_verified": refuted_ok,
+        "kernel_verified": bool(res_ref.returncode == 0 and ref_ax_ok),
         "axioms": ref_axioms,
+        "charter_sha256": charter_sha256 or None,
         "lean_elapsed_s": round(elapsed_s, 3),
         "project": charter["projectName"],
         "revision": pkg.get("revision", "unknown"),
@@ -337,57 +445,79 @@ def _nested_get(obj: dict[str, Any], keys: list[str]) -> Any:
     return cur
 
 
+def _reject_unconfirmed(obj: Any, loc: str = "root") -> None:
+    if isinstance(obj, str) and obj == "__CONFIRM_FROM_TZ__":
+        raise ValueError(
+            f"Unconfirmed placeholder '__CONFIRM_FROM_TZ__' at {loc}. "
+            "Freeze real engineering targets from your TZ before running `eng-cert audit`."
+        )
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not str(k).startswith("_"):
+                _reject_unconfirmed(v, f"{loc}.{k}")
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            _reject_unconfirmed(v, f"{loc}[{idx}]")
+
+
 def _extract_artifact_record(
     spec: dict[str, Any],
     *,
-    default_cad_hash: str,
     base_dir: Path,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    if spec.get("cadStepPath"):
-        cad_hash = sha256_file(_resolve_path(spec["cadStepPath"], base_dir))
-    elif spec.get("cadHashOverride") is not None:
-        cad_hash = str(spec["cadHashOverride"])
-    else:
-        cad_hash = default_cad_hash
+    # Red-Team hardened: fileless artifacts and extraMetrics overrides are FORBIDDEN!
+    for forbidden in ("extraMetrics", "metrics", "cadHashOverride"):
+        if forbidden in spec:
+            raise ValueError(
+                f"Forbidden unverified field '{forbidden}' in artifact '{spec.get('artifactId')}'. "
+                "Artifacts MUST come from a real hashed `jsonPath` with verified CAD provenance."
+            )
+    if not spec.get("jsonPath"):
+        raise ValueError(f"Artifact '{spec.get('artifactId')}' MUST specify a real `jsonPath` on disk.")
+
+    apath = _resolve_path(spec["jsonPath"], base_dir)
+    if not apath.is_file():
+        raise FileNotFoundError(f"Artifact JSON not found: {apath}")
+    art_sha = sha256_file(apath)
+    payload = json.loads(apath.read_text(encoding="utf-8"))
+
+    # Resolve cadHash ONLY from verified embedded keys or verified provenanceManifestPath (ZERO default_cad_hash!)
+    cad_hash = ""
+    if spec.get("cadStepShaKeys"):
+        try:
+            cad_hash = str(_nested_get(payload, list(spec["cadStepShaKeys"])))
+        except (KeyError, IndexError, TypeError):
+            cad_hash = ""
+    elif spec.get("provenanceManifestPath"):
+        ppath = _resolve_path(spec["provenanceManifestPath"], base_dir)
+        if ppath.is_file():
+            pm = json.loads(ppath.read_text(encoding="utf-8"))
+            if str(pm.get("artifact_sha256", "")) == art_sha:
+                cad_hash = str(pm.get("step_sha256", ""))
 
     metrics: dict[str, int] = {}
-    art_path_str: str | None = None
-    if spec.get("jsonPath"):
-        apath = _resolve_path(spec["jsonPath"], base_dir)
-        art_path_str = str(apath)
-        art_sha = sha256_file(apath)
-        payload = json.loads(apath.read_text(encoding="utf-8"))
-        for metric_key, spec_val in spec.get("extractMetrics", {}).items():
-            if isinstance(spec_val, dict):
-                json_keys = list(spec_val["keys"])
-                scale = float(spec_val.get("scale", 1.0))
-                rmode = str(spec_val.get("round", "round"))
+    for metric_key, spec_val in spec.get("extractMetrics", {}).items():
+        if isinstance(spec_val, dict):
+            json_keys = list(spec_val["keys"])
+            scale = float(spec_val.get("scale", 1.0))
+            rmode = str(spec_val.get("round", "round"))
+        else:
+            json_keys = list(spec_val)
+            scale = 1.0
+            rmode = "round"
+        raw_v = _nested_get(payload, json_keys)
+        if isinstance(raw_v, bool):
+            metrics[metric_key] = 1 if raw_v else 0
+        elif isinstance(raw_v, str):
+            raise ValueError(f"Artifact metric '{metric_key}' is string {raw_v!r}; use numeric raw fields.")
+        else:
+            scaled = float(raw_v) * scale
+            if rmode == "floor":
+                metrics[metric_key] = int(math.floor(scaled))
+            elif rmode == "ceil":
+                metrics[metric_key] = int(math.ceil(scaled))
             else:
-                json_keys = list(spec_val)
-                scale = 1.0
-                rmode = "round"
-            raw_v = _nested_get(payload, json_keys)
-            if isinstance(raw_v, bool):
-                metrics[metric_key] = 1 if raw_v else 0
-            elif isinstance(raw_v, str):
-                raise ValueError(f"Artifact metric '{metric_key}' resolved to string {raw_v!r}; use extractMatches.")
-            else:
-                scaled = float(raw_v) * scale
-                if rmode == "floor":
-                    metrics[metric_key] = int(math.floor(scaled))
-                elif rmode == "ceil":
-                    metrics[metric_key] = int(math.ceil(scaled))
-                else:
-                    metrics[metric_key] = int(round(scaled))
-        for metric_key, match_spec in spec.get("extractMatches", {}).items():
-            raw_v = _nested_get(payload, list(match_spec["keys"]))
-            metrics[metric_key] = 1 if raw_v == match_spec["equals"] else 0
-        for metric_key, val in spec.get("extraMetrics", {}).items():
-            metrics[metric_key] = int(val)
-    else:
-        art_sha = str(spec.get("artifactSha256", ""))
-        for metric_key, val in spec.get("metrics", {}).items():
-            metrics[metric_key] = int(val)
+                metrics[metric_key] = int(round(scaled))
 
     rec = {
         "artifactId": str(spec["artifactId"]),
@@ -400,140 +530,145 @@ def _extract_artifact_record(
     prov = {
         "artifactId": rec["artifactId"],
         "mode": rec["mode"],
-        "path": art_path_str,
+        "path": str(apath),
         "sha256": art_sha,
+        "cadHash": cad_hash,
         "metrics": metrics,
     }
     return rec, prov
 
 
-def audit_case(
-    case_path: str | Path,
+def audit_project(
+    charter_path: str | Path,
+    manifest_path: str | Path,
     *,
     out_cert: Path | None = None,
     out_evidence: Path | None = None,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run full artifact-first extraction (STEP + FEM + GCI + Artifacts) and Lean 4 kernel check."""
+    """Run hardened v4 audit over physically separated frozen `charter.json` and `manifest.json`."""
     t_start = time.perf_counter()
-    cpath = Path(case_path).resolve()
-    base_dir = cpath.parent
-    case_cfg = json.loads(cpath.read_text(encoding="utf-8"))
+    cpath = Path(charter_path).resolve()
+    mpath = Path(manifest_path).resolve()
+    if not cpath.is_file():
+        raise FileNotFoundError(f"Charter file not found: {cpath}")
+    if not mpath.is_file():
+        raise FileNotFoundError(f"Manifest file not found: {mpath}")
 
-    # Fail-closed guard: reject unconfirmed draft placeholders emitted by `eng-cert init`
-    def _reject_unconfirmed(obj: Any, loc: str = "root") -> None:
-        if isinstance(obj, str) and obj == "__CONFIRM_FROM_TZ__":
-            raise ValueError(
-                f"Unconfirmed placeholder '__CONFIRM_FROM_TZ__' at {loc}. "
-                "Freeze real engineering targets from your TZ before running `eng-cert audit`."
-            )
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                if not str(k).startswith("_"):
-                    _reject_unconfirmed(v, f"{loc}.{k}")
-        elif isinstance(obj, list):
-            for idx, v in enumerate(obj):
-                _reject_unconfirmed(v, f"{loc}[{idx}]")
-
-    _reject_unconfirmed(case_cfg)
+    charter_sha = sha256_file(cpath)
+    raw_charter = json.loads(cpath.read_text(encoding="utf-8"))
+    raw_manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    _reject_unconfirmed(raw_charter, "charter")
+    _reject_unconfirmed(raw_manifest, "manifest")
 
     charter = {
-        "projectName": str(case_cfg["charter"]["projectName"]),
-        "requiredModes": list(case_cfg["charter"].get("requiredModes", [])),
-        "allowedDetachedParts": [str(x) for x in case_cfg["charter"].get("allowedDetachedParts", [])],
-        "requirements": list(case_cfg["charter"].get("requirements", [])),
+        "projectName": str(raw_charter["projectName"]),
+        "requiredModes": list(raw_charter.get("requiredModes", [])),
+        "allowedDetachedParts": [str(x) for x in raw_charter.get("allowedDetachedParts", [])],
+        "allowedCollisions": list(raw_charter.get("allowedCollisions", [])),
+        "requirements": list(raw_charter.get("requirements", [])),
     }
 
-    geom_cfg = case_cfg["geometry"]
-    step_report: dict[str, Any] | None = None
-    if geom_cfg.get("stepPath"):
-        if geom_cfg.get("measurements"):
+    base_dir = mpath.parent
+    geom_cfg = raw_manifest["geometry"]
+    # Red-Team hardened: forbid precomputedCad, allowedCollisionPairs, and hand-typed measurements!
+    for forbidden in ("precomputedCad", "allowedCollisionPairs", "measurements"):
+        if forbidden in geom_cfg and geom_cfg[forbidden]:
             raise ValueError(
-                "Hand-typed geometry.measurements is forbidden when stepPath is used; "
-                "extract tolerance/DFM metrics from a hashed ArtifactRecord (jsonPath) instead."
+                f"Forbidden unverified geometry field '{forbidden}' in manifest {mpath}. "
+                "Real STEP audit is mandatory; collision exceptions belong strictly in frozen Charter.allowedCollisions."
             )
-        step_file = _resolve_path(geom_cfg["stepPath"], base_dir)
-        step_report = extract_step_evidence(
-            step_file,
-            vol_tol_mm3=float(geom_cfg.get("volTolMm3", 1e-3)),
-            contact_tol_mm=float(geom_cfg.get("contactTolMm", 0.20)),
-            allowed_pairs=geom_cfg.get("allowedCollisionPairs"),
-            cache_dir=cache_dir,
-        )
-        cad_hash = step_report["sha256"]
-        cad_evidence = {
-            "cadHash": cad_hash,
-            "totalSolids": int(step_report["total_solids"]),
-            "invalidSolids": int(step_report["invalid_solids"]),
-            "collisions": int(step_report["static_collisions"]),
-            "detachedParts": [str(x) for x in step_report["detached_part_names"]],
-            "totalVolumeMm3": int(round(float(step_report["total_volume_mm3"]))),
-            "measurements": [
-                {"key": str(k), "value": int(v)}
-                for k, v in sorted(step_report.get("occt_metrics", {}).items())
-            ],
-        }
-    elif "precomputedCad" in geom_cfg:
-        raw_cad = dict(geom_cfg["precomputedCad"])
-        cad_hash = str(raw_cad["cadHash"])
-        cad_evidence = {
-            "cadHash": cad_hash,
-            "totalSolids": int(raw_cad["totalSolids"]),
-            "invalidSolids": int(raw_cad["invalidSolids"]),
-            "collisions": int(raw_cad["collisions"]),
-            "detachedParts": [str(x) for x in raw_cad.get("detachedParts", [])],
-            "totalVolumeMm3": int(raw_cad.get("totalVolumeMm3", 0)),
-            "measurements": [
-                {"key": str(k), "value": int(v)}
-                for k, v in sorted(raw_cad.get("measurements", {}).items())
-            ],
-        }
-    else:
-        raise ValueError("Case geometry must specify 'stepPath' or 'precomputedCad'.")
+    if not geom_cfg.get("stepPath"):
+        raise ValueError(f"Manifest {mpath} MUST provide a real `geometry.stepPath`.")
 
-    runs = []
-    run_prov = []
-    for run_spec in case_cfg.get("runs", []):
-        rec, prov = extract_solver_run(run_spec, default_cad_hash=cad_hash, base_dir=base_dir)
+    step_file = _resolve_path(geom_cfg["stepPath"], base_dir)
+    step_report = extract_step_evidence(
+        step_file,
+        vol_tol_mm3=float(geom_cfg.get("volTolMm3", 1e-3)),
+        contact_tol_mm=float(geom_cfg.get("contactTolMm", 0.20)),
+        cache_dir=cache_dir,
+    )
+    # Populate OCCT-computed metrics + live part volumes for any named parts requested by Charter.submodelMassParity
+    cad_metrics_map: dict[str, int] = {
+        str(k): int(v) for k, v in step_report.get("occt_metrics", {}).items()
+    }
+    part_vols = step_report.get("part_volumes_mm3", {})
+    for req in charter["requirements"]:
+        if req.get("type") == "submodelMassParity":
+            for pm in req.get("parts", []):
+                pname = str(pm["partName"])
+                if pname != "*" and pname in part_vols:
+                    cad_metrics_map[f"part_vol_mm3:{pname}"] = int(round(float(part_vols[pname])))
+
+    cad_evidence = {
+        "cadHash": step_report["sha256"],
+        "totalSolids": int(step_report["total_solids"]),
+        "invalidSolids": int(step_report["invalid_solids"]),
+        "collisions": [
+            {
+                "partA": str(col["part_i"]),
+                "partB": str(col["part_j"]),
+                "volumeMilliMm3": int(col["volume_milli_mm3"]),
+            }
+            for col in step_report.get("collisions", [])
+        ],
+        "detachedParts": [str(x) for x in step_report["detached_part_names"]],
+        "totalVolumeMm3": int(round(float(step_report["total_volume_mm3"]))),
+        "measurements": [
+            {"key": str(k), "value": int(v)}
+            for k, v in sorted(cad_metrics_map.items())
+        ],
+    }
+
+    runs, run_prov = [], []
+    for run_spec in raw_manifest.get("runs", []):
+        rec, prov = extract_solver_run(run_spec, base_dir=base_dir)
         runs.append(rec)
         run_prov.append(prov)
 
-    gcis = []
-    gci_prov = []
-    for gci_spec in case_cfg.get("gciStudies", []):
-        rec, prov = extract_gci_study(gci_spec, default_cad_hash=cad_hash, base_dir=base_dir)
+    gcis, gci_prov = [], []
+    for gci_spec in raw_manifest.get("gciStudies", []):
+        rec, prov = extract_gci_study(gci_spec, base_dir=base_dir)
         gcis.append(rec)
         gci_prov.append(prov)
 
-    artifacts = []
-    art_prov = []
-    for art_spec in case_cfg.get("artifacts", []):
-        rec, prov = _extract_artifact_record(art_spec, default_cad_hash=cad_hash, base_dir=base_dir)
+    rkd_pkgs, rkd_prov = [], []
+    for rkd_spec in raw_manifest.get("rkdPackages", []):
+        rec, prov = extract_rkd_package(rkd_spec, base_dir=base_dir)
+        rkd_pkgs.append(rec)
+        rkd_prov.append(prov)
+
+    artifacts, art_prov = [], []
+    for art_spec in raw_manifest.get("artifacts", []):
+        rec, prov = _extract_artifact_record(art_spec, base_dir=base_dir)
         artifacts.append(rec)
         art_prov.append(prov)
 
     evidence_pkg: dict[str, Any] = {
-        "revision": str(case_cfg.get("revision", cpath.stem)),
+        "revision": str(raw_manifest.get("revision", mpath.stem)),
         "cad": cad_evidence,
         "runs": runs,
         "gci": gcis,
+        "rkdPackages": rkd_pkgs,
         "artifacts": artifacts,
     }
 
     if out_evidence is not None:
         out_evidence.parent.mkdir(parents=True, exist_ok=True)
         out_evidence.write_text(
-            json.dumps({"charter": charter, "evidence": evidence_pkg}, indent=2, ensure_ascii=False) + "\n",
+            json.dumps({"charter": charter, "charter_sha256": charter_sha, "evidence": evidence_pkg}, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
 
-    report = verify_package(charter, evidence_pkg, out_cert=out_cert)
+    report = verify_package(charter, evidence_pkg, out_cert=out_cert, charter_sha256=charter_sha)
     report["total_elapsed_s"] = round(time.perf_counter() - t_start, 3)
-    report["case_path"] = str(cpath)
+    report["charter_path"] = str(cpath)
+    report["manifest_path"] = str(mpath)
     report["extraction"] = {
         "step": step_report,
         "runs": run_prov,
         "gci": gci_prov,
+        "rkdPackages": rkd_prov,
         "artifacts": art_prov,
     }
     return report

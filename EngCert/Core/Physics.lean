@@ -1,0 +1,124 @@
+/-
+  EngCert.Core.Physics — Non-trivial physical & numerical verification predicates in Lean 4.
+
+  Moves real engineering math INTO the Lean kernel (replacing Python "trust-me" booleans):
+    1. Combined absolute + relative parity (`absOrRelWithin`) — safe for zero-balance equations (sum Q = 0).
+    2. Multi-material submodel mass rollup (`∑ V_i * rho_i` in exact integer micro-grams vs solver mesh mass).
+    3. Raw-data ASME V&V 20 / Roache-Celik GCI verification on `(h1, h2, h3, f1, f2, f3)`:
+       - Proves refinement ratios r21 >= 1.3 and r32 >= 1.3 directly from raw `h_i`,
+       - Proves strict monotonic convergence `(f2-f1)*(f3-f2) > 0 ∧ |f2-f1| < |f3-f2|` directly from raw `f_i`,
+       - Binds `fineBundleSha256` to the qualified `SolverRun.bundleSha256` and freezes `qoiKey` in Charter.
+-/
+import EngCert.Core.Units
+
+namespace EngCert.Core
+
+/-- Exact integer relative tolerance: |measured - target| / |target| <= tolPermille / 1000. -/
+def relWithinPermille (measured target : Int) (tolPermille : Nat) : Prop :=
+  Int.natAbs (measured - target) * 1000 ≤ tolPermille * Int.natAbs target
+
+instance (m t : Int) (tol : Nat) : Decidable (relWithinPermille m t tol) := by
+  unfold relWithinPermille; infer_instance
+
+/-- Combined absolute-OR-relative tolerance. Handles near-zero balances (e.g. sum Q = 0 ± 10 mW). -/
+def absOrRelWithin (measured target : Int) (absTol : Nat) (relTolPermille : Nat) : Prop :=
+  Int.natAbs (measured - target) ≤ absTol ∨ relWithinPermille measured target relTolPermille
+
+instance (m t : Int) (a r : Nat) : Decidable (absOrRelWithin m t a r) := by
+  unfold absOrRelWithin; infer_instance
+
+/-- Charter specification of a material assignment for one STEP solid (or `"*"` for the full STEP assembly). -/
+structure PartMaterial where
+  partName    : String
+  densityKgM3 : Nat
+  deriving Repr, DecidableEq
+
+/-- Resolved homogeneous volume component in a multi-material STEP submodel (volume in mm^3, density in kg/m^3). -/
+structure MaterialVolume where
+  partName    : String
+  volumeMm3   : Nat
+  densityKgM3 : Nat
+  deriving Repr, DecidableEq
+
+/-- Exact integer total mass in micro-grams: 1 mm^3 * 1 kg/m^3 = 1e-9 m^3 * 1e3 g/m^3 = 1e-6 g = 1 ug. -/
+def totalMassMicroG (parts : List MaterialVolume) : Nat :=
+  parts.foldl (fun acc mv => acc + mv.volumeMm3 * mv.densityKgM3) 0
+
+/-- Multi-material submodel mass parity: solver `meshMassG` vs `∑ V_i * rho_i` within `tolPermille`. -/
+def multiMaterialMassParity (meshMassG : Int) (parts : List MaterialVolume) (tolPermille : Nat) : Prop :=
+  let expectedMicroG : Nat := totalMassMicroG parts
+  expectedMicroG > 0 ∧
+  relWithinPermille (meshMassG * 1000000) (Int.ofNat expectedMicroG) tolPermille
+
+instance (m : Int) (ps : List MaterialVolume) (tol : Nat) : Decidable (multiMaterialMassParity m ps tol) := by
+  unfold multiMaterialMassParity; infer_instance
+
+/-- GCI status emitted by Celik order-of-accuracy solver (`FEMis/scripts/gci.py`). -/
+inductive GciStatus where
+  | pass
+  | marginal
+  | warn
+  | inconclusive
+  | reject
+  deriving Repr, DecidableEq
+
+/-- Raw 3-mesh GCI data extracted directly from 3 distinct solver run bundles. -/
+structure GciRawStudy where
+  studyId          : String
+  mode             : String
+  qoiKey           : String
+  cadHash          : String
+  fineBundleSha256 : String
+  medBundleSha256  : String
+  coarseBundleSha256 : String
+  h1Um             : Nat    -- finest mesh characteristic size (um, > 0)
+  h2Um             : Nat    -- medium mesh characteristic size (um, >= 1.3 * h1)
+  h3Um             : Nat    -- coarse mesh characteristic size (um, >= 1.3 * h2)
+  f1Scaled         : Int    -- finest QoI in fixed-point integer units
+  f2Scaled         : Int    -- medium QoI in same units
+  f3Scaled         : Int    -- coarse QoI in same units
+  gciFinePermille  : Nat    -- conservative ceiling of GCI_fine in permille (10 = 1.0%)
+  formalOrderMilli : Nat    -- formal order used for corroboration (e.g. 2000 = 2.0, 3000 = 3.0)
+  status           : GciStatus
+  deriving Repr, DecidableEq
+
+def GciStatusAllowed (allowMarginal : Bool) (st : GciStatus) : Prop :=
+  match st with
+  | .pass     => True
+  | .marginal => allowMarginal = true
+  | _         => False
+
+instance (am : Bool) (st : GciStatus) : Decidable (GciStatusAllowed am st) := by
+  cases st <;> (unfold GciStatusAllowed; infer_instance)
+
+/-- Mathematical GCI convergence checked directly on raw `(h_i, f_i)` inside the Lean 4 kernel. -/
+def GciMathSound (g : GciRawStudy) (reqQoi : String) (reqFormalOrderMilli : Nat)
+    (maxGciPermille : Nat) (allowMarginal : Bool) : Prop :=
+  g.qoiKey = reqQoi ∧
+  g.formalOrderMilli = reqFormalOrderMilli ∧
+  g.h1Um > 0 ∧
+  g.h2Um * 1000 ≥ 1300 * g.h1Um ∧
+  g.h3Um * 1000 ≥ 1300 * g.h2Um ∧
+  let e21 : Int := g.f2Scaled - g.f1Scaled
+  let e32 : Int := g.f3Scaled - g.f2Scaled
+  (e21 * e32 > 0) ∧
+  (Int.natAbs e21 < Int.natAbs e32) ∧
+  g.gciFinePermille ≤ maxGciPermille ∧
+  GciStatusAllowed allowMarginal g.status
+
+instance (g : GciRawStudy) (q : String) (fo mg : Nat) (am : Bool) :
+    Decidable (GciMathSound g q fo mg am) := by
+  unfold GciMathSound; infer_instance
+
+/-- Meta-theorem: no GCI study with tied fine pair (f1 = f2) or diverging grids can satisfy `GciMathSound`. -/
+theorem gci_sound_forbids_tied_or_divergent (g : GciRawStudy) (q : String) (fo mg : Nat) (am : Bool)
+    (h : GciMathSound g q fo mg am) :
+    g.f2Scaled ≠ g.f1Scaled ∧ Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled) := by
+  have hprod : (g.f2Scaled - g.f1Scaled) * (g.f3Scaled - g.f2Scaled) > 0 := h.2.2.2.2.2.1
+  have hlt : Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled) := h.2.2.2.2.2.2.1
+  refine ⟨?_, hlt⟩
+  intro heq
+  rw [heq, Int.sub_self, Int.zero_mul] at hprod
+  exact absurd hprod (by decide)
+
+end EngCert.Core
