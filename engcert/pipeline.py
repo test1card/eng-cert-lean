@@ -420,6 +420,23 @@ def audit_case(
     base_dir = cpath.parent
     case_cfg = json.loads(cpath.read_text(encoding="utf-8"))
 
+    # Fail-closed guard: reject unconfirmed draft placeholders emitted by `eng-cert init`
+    def _reject_unconfirmed(obj: Any, loc: str = "root") -> None:
+        if isinstance(obj, str) and obj == "__CONFIRM_FROM_TZ__":
+            raise ValueError(
+                f"Unconfirmed placeholder '__CONFIRM_FROM_TZ__' at {loc}. "
+                "Freeze real engineering targets from your TZ before running `eng-cert audit`."
+            )
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if not str(k).startswith("_"):
+                    _reject_unconfirmed(v, f"{loc}.{k}")
+        elif isinstance(obj, list):
+            for idx, v in enumerate(obj):
+                _reject_unconfirmed(v, f"{loc}[{idx}]")
+
+    _reject_unconfirmed(case_cfg)
+
     charter = {
         "projectName": str(case_cfg["charter"]["projectName"]),
         "requiredModes": list(case_cfg["charter"].get("requiredModes", [])),

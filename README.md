@@ -29,7 +29,11 @@ End-to-end engineering verifier that takes **Frozen Requirements (`Charter`) + R
 # 1. Compile EngCert.Spec v3 and audit all 6 universal theorems
 ./bin/eng-cert check-spec
 
-# 2. Domain 1 — Live gmsh + CalculiX Steel Cantilever Beam (with STEP volume*rho mass parity & P2 GCI)
+# 2. Auto-scan any engineering project directory into a fail-closed draft case.json
+./bin/eng-cert init /path/to/project_dir --out case_draft.json
+#    (Replace every "__CONFIRM_FROM_TZ__" target with your frozen TZ numbers, then run `audit`)
+
+# 3. Domain 1 — Live gmsh + CalculiX Steel Cantilever Beam (with STEP volume*rho mass parity & P2 GCI)
 ./bin/eng-cert audit cases/cantilever_beam_ok.json     # GO (exit 0)
 ./bin/eng-cert audit cases/cantilever_beam_bad.json    # NO-GO (exit 2)
 

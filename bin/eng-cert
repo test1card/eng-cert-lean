@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from engcert.init_scanner import scan_project_dir
 from engcert.pipeline import _env_with_elan, _run_lean_file, audit_case, verify_package
 
 _ALLOWED_STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -109,6 +110,14 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("check-spec", help="Build EngCert.Spec v3 and audit all 6 universal theorems.")
 
+    p_init = sub.add_parser("init", help="Scan a project folder (STEP + CCX/MAPDL + GCI + JSON) and emit a fail-closed draft case.json.")
+    p_init.add_argument("project_dir", help="Path to engineering project directory.")
+    p_init.add_argument("--out", default=None, help="Output draft case JSON path (prints summary if set, or JSON to stdout).")
+    p_init.add_argument("--step", default=None, help="Explicit STEP file path (defaults to largest .step/.stp found).")
+    p_init.add_argument("--skip-step-audit", action="store_true", help="Skip live OCCT STEP audit during scan.")
+    p_init.add_argument("--cache-dir", default=None, help="Optional STEP cache directory.")
+    p_init.add_argument("--json", action="store_true", help="Print full draft JSON to stdout.")
+
     p_aud = sub.add_parser("audit", help="Run end-to-end audit on a case JSON (Charter + STEP + FEM + GCI + Artifacts).")
     p_aud.add_argument("case", help="Path to case JSON file.")
     p_aud.add_argument("--out-cert", default=None, help="Optional path to save proven .lean certificate on GO.")
@@ -125,6 +134,37 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "check-spec":
         return cmd_check_spec()
+
+    if args.cmd == "init":
+        draft = scan_project_dir(
+            args.project_dir,
+            out_path=args.out,
+            step_override=args.step,
+            skip_step_audit=bool(args.skip_step_audit),
+            cache_dir=args.cache_dir,
+        )
+        if args.json or not args.out:
+            print(json.dumps(draft, indent=2, ensure_ascii=False))
+        else:
+            sm = draft["_scan_summary"]
+            sa = sm.get("step_audit")
+            print(f"Draft case written: {args.out}")
+            print(f"  STEP: {draft['geometry']['stepPath']} (candidates={len(sm['step_candidates'])})")
+            if sa:
+                print(
+                    f"    solids={sa['total_solids']}, collisions={sa['static_collisions']}, "
+                    f"detached={len(sa['detached_part_names'])}, vol={sa['total_volume_mm3']} mm^3"
+                )
+            print(
+                f"  Discovered: {len(draft['runs'])} solver runs, "
+                f"{len(draft['gciStudies'])} GCI triplets, "
+                f"{len(draft['artifacts'])} audit JSONs"
+            )
+            print(
+                f"  Draft requirements: {len(draft['charter']['requirements'])} "
+                f"({sm['unconfirmed_targets_count']} awaiting __CONFIRM_FROM_TZ__)"
+            )
+        return 0
 
     if args.cmd == "audit":
         report = audit_case(

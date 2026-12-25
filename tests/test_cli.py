@@ -198,6 +198,28 @@ def test_hand_typed_cad_measurements_rejected_fail_closed(tmp_path):
         audit_case(cfile)
 
 
+def test_init_scanner_discovers_artifacts_and_fails_closed_until_confirmed(tmp_path):
+    """`eng-cert init` discovers STEP, CCX/MAPDL runs, GCI triplets, and audit JSONs,
+    and refuses `audit` until all `__CONFIRM_FROM_TZ__` targets are explicitly frozen."""
+    out_beam = tmp_path / "beam_draft.json"
+    r_b = _run_cli("init", "examples/cantilever_beam", "--out", str(out_beam))
+    assert r_b.returncode == 0, r_b.stderr + r_b.stdout
+    d_b = json.loads(out_beam.read_text(encoding="utf-8"))
+    assert len(d_b["runs"]) >= 4
+    assert len(d_b["gciStudies"]) == 1
+    assert d_b["_scan_summary"]["unconfirmed_targets_count"] > 0
+    with pytest.raises(ValueError, match="__CONFIRM_FROM_TZ__"):
+        audit_case(out_beam)
+
+    out_hx = tmp_path / "hx_draft.json"
+    r_h = _run_cli("init", "examples/hx200_flange", "--out", str(out_hx))
+    assert r_h.returncode == 0, r_h.stderr + r_h.stdout
+    d_h = json.loads(out_hx.read_text(encoding="utf-8"))
+    assert len(d_h["gciStudies"]) == 1
+    assert len(d_h["artifacts"]) >= 2
+    assert any(req["type"] == "crossSolver" for req in d_h["charter"]["requirements"])
+
+
 def test_domain2_hx200_flange_named_step_go_and_nogo(tmp_path):
     cert = tmp_path / "Hx200Cert.lean"
     r_ok = _run_cli("audit", "cases/hx200_rev_b.json", "--out-cert", str(cert), "--json")
