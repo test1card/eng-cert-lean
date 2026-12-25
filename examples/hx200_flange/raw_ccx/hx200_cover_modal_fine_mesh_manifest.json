@@ -1,12 +1,17 @@
 {
-  "schema": "engcert.mesh_manifest.v1",
+  "schema": "engcert.run_manifest.v4.1",
   "mesher": "gmsh",
+  "solver": "CalculiX",
   "submodel_part": "Blind_Cover",
   "lc_mm": 8.5,
   "nodes": 63517,
   "elements_c3d10": 40733,
   "step_file": "hx200_rev_b.step",
-  "step_sha256": "2576f55e669da21185a513d905776416b978e9ad8ae66eb809f724277bb1e94a",
+  "step_sha256": "0e5e5d48de0a516aabdfe1abf6e9de11c6c6d99bf0102e8598c79bc2d51df95e",
   "inp_file": "hx200_cover_modal_fine.inp",
-  "inp_sha256": "9d64f13bbda873163616312a2c7a15b1747665b561926feb10edc64ee4bf985f"
+  "inp_sha256": "9d64f13bbda873163616312a2c7a15b1747665b561926feb10edc64ee4bf985f",
+  "dat_file": "hx200_cover_modal_fine.dat",
+  "dat_sha256": "0a3a5a5a2070ecc64a7c75cdddc04683233ff5fca883e74f8bfb0237512af802",
+  "sta_sha256": "20946efba93047e4092386fb9fedd29e43961806698459a19066356660f2e1a9",
+  "log_sha256": "482869f8f8b6a9134009d541efd1c56f19197a805af8ec3f4e5193348d292707"
 }

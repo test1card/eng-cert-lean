@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""eng-cert (v4) — Hardened engineering & RKD qualification verifier backed by OpenCASCADE, FEMis, and Lean 4."""
+"""eng-cert v4.1 — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
+
+Subcommands:
+  check-spec   Build EngCert v4.1 and verify all 13 universal theorems (0 sorryAx, 0 ofReduceBool).
+  init         Auto-scan a project directory into 3 separate files:
+               `charter.draft.json` (zero observed values), `manifest.draft.json`, `scan_report.json`.
+  audit        Run end-to-end verification on physically separated `--charter` + `--manifest`.
+  verify       Re-verify a frozen `--charter` against an extracted `--evidence` bundle JSON.
+"""
 from __future__ import annotations
 
 import argparse
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -15,7 +24,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from engcert.init_scanner import scan_project_dir
-from engcert.pipeline import _ALLOWED_STANDARD_AXIOMS, _env_with_elan, _run_lean_file, audit_project, verify_package
+from engcert.pipeline import (
+    _ALLOWED_STANDARD_AXIOMS,
+    _env_with_elan,
+    audit_project,
+    load_strict_json,
+    verify_package,
+)
+from engcert.step_extractor import sha256_file
 
 
 def cmd_check_spec() -> int:
@@ -24,33 +40,39 @@ def cmd_check_spec() -> int:
     subprocess.run(["lake", "build"], cwd=ROOT, env=env, check=True)
     theorems = [
         "EngCert.Core.unit_system_scales_positive",
+        "EngCert.Core.unit_system_power_consistent",
         "EngCert.Core.gci_sound_forbids_tied_or_divergent",
         "EngCert.Core.rkd_cad_bom_qty_parity",
         "EngCert.Core.rkd_no_ghost_callout",
         "EngCert.Core.rkd_schematic_designators_closed",
         "EngCert.Core.rkd_all_source_digests_verified",
-        "EngCert.qualified_modes_backed_by_non_cad_requirements",
+        "EngCert.qualified_physics_modes_backed_by_solver_physics",
         "EngCert.qualified_unifies_all_revisions",
         "EngCert.qualified_gci_bound_to_run_and_monotone",
         "EngCert.qualified_cross_solver_truly_independent",
         "EngCert.qualified_forbids_unauthorized_cad_defects",
         "EngCert.diagnose_iff_qualified",
     ]
-    check_src = "import EngCert\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
-    res = _run_lean_file(check_src, env)
+    probe = "import EngCert\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".lean", encoding="utf-8", delete=False) as tf:
+        tf.write(probe)
+        tp = Path(tf.name)
+    try:
+        res = subprocess.run(["lake", "env", "lean", str(tp)], cwd=ROOT, env=env, capture_output=True, text=True)
+    finally:
+        tp.unlink(missing_ok=True)
     dt = time.perf_counter() - t0
-    if res.returncode != 0 or "sorryAx" in res.stdout or "ofReduceBool" in res.stdout:
-        print(res.stdout, res.stderr, file=sys.stderr)
+    if res.returncode != 0 or "sorryAx" in res.stdout or "ofReduceBool" in res.stdout or "trustCompiler" in res.stdout:
+        print(f"ERROR: Spec audit failed:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
         return 2
-    for line in res.stdout.splitlines():
-        if "depends on axioms:" in line:
-            ax_part = line.split("depends on axioms:", 1)[1].strip().strip("[]")
-            axioms = {a.strip() for a in ax_part.split(",") if a.strip()}
-            bad = axioms - _ALLOWED_STANDARD_AXIOMS
+    for ln in res.stdout.splitlines():
+        if "depends on axioms:" in ln:
+            ax = [a.strip() for a in ln.split("depends on axioms:", 1)[1].strip().strip("[]").split(",") if a.strip()]
+            bad = set(ax) - _ALLOWED_STANDARD_AXIOMS
             if bad:
                 print(f"ERROR: non-standard axioms detected: {bad}\n{res.stdout}", file=sys.stderr)
                 return 2
-    print(f"OK: EngCert v4 compiled and all {len(theorems)} universal theorems verified ({dt:.2f}s).")
+    print(f"OK: EngCert v4.1 compiled and all {len(theorems)} universal theorems verified ({dt:.2f}s).")
     print(res.stdout.strip())
     return 0
 
@@ -58,12 +80,13 @@ def cmd_check_spec() -> int:
 def _print_human_report(report: dict[str, Any]) -> None:
     verdict = report["verdict"]
     status = report["status"]
+    outcome = report.get("outcome", status)
     lean_s = report.get("lean_elapsed_s", 0.0)
     total_s = report.get("total_elapsed_s", lean_s)
     ax_label = "std-only" if report.get("axioms") else "0"
     ch_sha = (report.get("charter_sha256") or "")[:12]
     print(
-        f"{verdict} ({status}): {report['project']} [{report['revision']}] "
+        f"{verdict} ({status}/{outcome}): {report['project']} [{report['revision']}] "
         f"(Lean4 kernel={report['kernel_verified']}, axioms={ax_label}, charter={ch_sha or 'inline'}, "
         f"lean={lean_s:.2f}s, total={total_s:.2f}s)"
     )
@@ -76,8 +99,9 @@ def _print_human_report(report: dict[str, Any]) -> None:
             print(
                 f"  STEP{cache_tag}: {Path(step['path']).name} (sha256={step['sha256'][:12]}..., "
                 f"unit={step.get('step_length_unit')}, solids={step['total_solids']}, "
-                f"invalid={step['invalid_solids']}, collisions={step['static_collisions']}, "
-                f"detached={step['detached_fragments']}, vol={step['total_volume_mm3']} mm^3)"
+                f"invalid={step['invalid_solids']}, bool_err={step.get('boolean_errors', 0)}, "
+                f"collisions={step['static_collisions']}, detached={step['detached_fragments']}, "
+                f"vol={step['total_volume_mm3']} mm^3)"
             )
             for col in step.get("collisions", [])[:5]:
                 print(
@@ -118,33 +142,37 @@ def _print_human_report(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4).")
+    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.1).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check-spec", help="Build EngCert v4 and audit all 12 universal theorems.")
+    sub.add_parser("check-spec", help="Build EngCert v4.1 and audit all 13 universal theorems.")
 
     p_init = sub.add_parser("init", help="Scan a project directory into separate charter.draft.json, manifest.draft.json, and scan_report.json.")
-    p_init.add_argument("project_dir", help="Path to engineering project directory.")
-    p_init.add_argument("--out-dir", required=True, help="Directory to write separated draft files.")
-    p_init.add_argument("--step", default=None, help="Explicit STEP file path.")
-    p_init.add_argument("--units", default="MM_N_tonne_s", help="Solver unitSystem enum (SI_m_kg_s | MM_N_tonne_s | MM_N_kg_ms).")
-    p_init.add_argument("--skip-step-audit", action="store_true", help="Skip live OCCT STEP audit during scan.")
-    p_init.add_argument("--cache-dir", default=None, help="Optional STEP cache directory.")
-    p_init.add_argument("--json", action="store_true", help="Print JSON summary.")
+    p_init.add_argument("project_dir", help="Project root directory containing STEP, solver files, and/or RKD SSOT JSONs.")
+    p_init.add_argument("--out-dir", required=True, help="Output directory for the 3 generated draft files.")
+    p_init.add_argument("--step", default=None, help="Explicit STEP file override.")
+    p_init.add_argument("--units", default="MM_N_tonne_s", choices=["SI_m_kg_s", "MM_N_tonne_s", "MM_N_kg_ms"])
+    p_init.add_argument("--skip-step-audit", action="store_true", help="Skip OpenCASCADE STEP audit during init.")
+    p_init.add_argument("--cache-dir", default=None, help="Optional STEP audit cache directory.")
+    p_init.add_argument("--json", action="store_true")
 
-    p_aud = sub.add_parser("audit", help="Run hardened end-to-end audit over separated --charter and --manifest.")
-    p_aud.add_argument("--charter", required=True, help="Path to frozen Charter JSON.")
-    p_aud.add_argument("--manifest", required=True, help="Path to artifact Manifest JSON.")
-    p_aud.add_argument("--out-cert", default=None, help="Optional path to save proven .lean certificate on GO.")
-    p_aud.add_argument("--out-evidence", default=None, help="Optional path to save extracted evidence JSON.")
-    p_aud.add_argument("--cache-dir", default=None, help="Optional STEP audit cache directory.")
-    p_aud.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
+    p_audit = sub.add_parser("audit", help="Run hardened v4.1 audit on separate frozen --charter and --manifest JSONs.")
+    p_audit.add_argument("--charter", required=True, help="Path to frozen charter.json.")
+    p_audit.add_argument("--manifest", required=True, help="Path to artifact manifest.json.")
+    p_audit.add_argument("--expected-charter-sha256", default=None, help="Optional CI lock: fail if charter SHA-256 differs.")
+    p_audit.add_argument("--out-cert", default=None, help="Write proven Lean 4 certificate here (deleted on NO-GO).")
+    p_audit.add_argument("--out-evidence", default=None, help="Write extracted raw evidence bundle JSON here.")
+    p_audit.add_argument("--cache-dir", default=None, help="Optional self-verifying STEP audit cache directory.")
+    p_audit.add_argument("--lean-timeout", type=int, default=120, help="Timeout in seconds for Lean 4 kernel.")
+    p_audit.add_argument("--json", action="store_true")
 
-    p_ver = sub.add_parser("verify", help="Verify pre-extracted Charter JSON + EvidencePackage JSON in Lean 4.")
-    p_ver.add_argument("--charter", required=True, help="Path to frozen Charter JSON.")
-    p_ver.add_argument("--evidence", required=True, help="Path to extracted EvidencePackage JSON.")
-    p_ver.add_argument("--out-cert", default=None, help="Optional path to save proven .lean certificate on GO.")
-    p_ver.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
+    p_ver = sub.add_parser("verify", help="Verify a frozen --charter against an extracted --evidence bundle JSON.")
+    p_ver.add_argument("--charter", required=True, help="Path to frozen charter.json.")
+    p_ver.add_argument("--evidence", required=True, help="Path to raw evidence JSON or `--out-evidence` bundle.")
+    p_ver.add_argument("--expected-charter-sha256", default=None, help="Optional CI lock: fail if charter SHA-256 differs.")
+    p_ver.add_argument("--out-cert", default=None)
+    p_ver.add_argument("--lean-timeout", type=int, default=120)
+    p_ver.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "check-spec":
@@ -156,16 +184,20 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             step_override=args.step,
             unit_system=args.units,
-            skip_step_audit=bool(args.skip_step_audit),
+            skip_step_audit=args.skip_step_audit,
             cache_dir=args.cache_dir,
         )
         if args.json:
             print(json.dumps(summary, indent=2, ensure_ascii=False))
         else:
-            print(f"Separated draft emitted in {args.out_dir}:")
-            print(f"  Charter (clean, 0 observed numbers): {summary['charter_path']} ({summary['unconfirmed_charter_fields']} fields awaiting __CONFIRM_FROM_TZ__)")
-            print(f"  Manifest (discovered artifacts):     {summary['manifest_path']} (runs={summary['runs_found']}, gci={summary['gci_triplets_found']}, rkd={summary['rkd_packages_found']})")
-            print(f"  Scan report (observed diagnostics):  {summary['scan_report_path']}")
+            print(
+                f"INIT OK: wrote separated files in {args.out_dir}\n"
+                f"  1. {summary['charter_path']} (ZERO observed values; {summary['unconfirmed_charter_fields']} '__CONFIRM_FROM_TZ__' fields)\n"
+                f"  2. {summary['manifest_path']} (runs={summary['runs_found']}, gci={summary['gci_triplets_found']}, rkd={summary['rkd_packages_found']})\n"
+                f"  3. {summary['scan_report_path']} (diagnostic report)\n"
+                f"Freeze targets from your TZ in charter.draft.json, then run:\n"
+                f"  eng-cert audit --charter {summary['charter_path']} --manifest {summary['manifest_path']}"
+            )
         return 0
 
     if args.cmd == "audit":
@@ -175,21 +207,52 @@ def main(argv: list[str] | None = None) -> int:
             out_cert=Path(args.out_cert) if args.out_cert else None,
             out_evidence=Path(args.out_evidence) if args.out_evidence else None,
             cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+            expected_charter_sha256=args.expected_charter_sha256,
+            lean_timeout_s=args.lean_timeout,
         )
-    else:
-        charter = json.loads(Path(args.charter).read_text(encoding="utf-8"))
-        pkg = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            _print_human_report(report)
+        if report["outcome"] == "PROVED":
+            return 0
+        return 3 if report["outcome"] == "INDETERMINATE" else 2
+
+    if args.cmd == "verify":
+        cpath = Path(args.charter).resolve()
+        epath = Path(args.evidence).resolve()
+        charter_sha = sha256_file(cpath)
+        if args.expected_charter_sha256 and charter_sha.lower() != args.expected_charter_sha256.strip().lower():
+            raise ValueError(f"Charter SHA-256 mismatch: expected {args.expected_charter_sha256}, got {charter_sha}")
+        charter = load_strict_json(cpath)
+        ev_raw = load_strict_json(epath)
+        # P1 fix: transparently accept BOTH raw evidence.json AND `--out-evidence` envelope!
+        if isinstance(ev_raw, dict) and "evidence" in ev_raw and "cad" not in ev_raw:
+            ev_ch_sha = ev_raw.get("charter_sha256")
+            if ev_ch_sha and str(ev_ch_sha).lower() != charter_sha.lower():
+                raise ValueError(
+                    f"Evidence bundle was extracted under charter_sha256={ev_ch_sha}, "
+                    f"which does NOT match --charter SHA-256={charter_sha}."
+                )
+            evidence = ev_raw["evidence"]
+        else:
+            evidence = ev_raw
         report = verify_package(
             charter,
-            pkg,
+            evidence,
             out_cert=Path(args.out_cert) if args.out_cert else None,
+            charter_sha256=charter_sha,
+            lean_timeout_s=args.lean_timeout,
         )
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            _print_human_report(report)
+        if report["outcome"] == "PROVED":
+            return 0
+        return 3 if report["outcome"] == "INDETERMINATE" else 2
 
-    if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
-    else:
-        _print_human_report(report)
-    return 0 if report["status"] == "QUALIFIED" else 2
+    return 1
 
 
 if __name__ == "__main__":

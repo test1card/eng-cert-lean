@@ -1,17 +1,18 @@
 /-
-  EngCert.Core.Units — Consistent solver unit systems (eliminates arbitrary float multipliers).
+  EngCert.Core.Units — Coherent solver unit systems with formal dimensional consistency.
 
   Every FEM solver run declares ONE consistent `UnitSystem` frozen in the Charter.
-  All physical scaling factors (length -> um, force -> mN, mass -> g, stress -> kPa, heat -> mW)
-  are derived deterministically from this enum — never free-floating JSON multipliers.
+  All physical scaling factors are derived deterministically from this enum and proved
+  dimensionally consistent (`F * L * f = P`) inside the Lean 4 kernel — preventing 1000x
+  power/frequency unit mistakes.
 -/
 
 namespace EngCert.Core
 
 inductive UnitSystem where
-  | SI_m_kg_s       -- m, kg, s, N, Pa, W
-  | MM_N_tonne_s    -- mm, tonne (1e3 kg), s, N, MPa, mW (standard CalculiX/Abaqus mm system)
-  | MM_N_kg_ms      -- mm, kg, ms, kN, GPa, W
+  | SI_m_kg_s       -- m, kg, s  -> N, Pa, W, Hz
+  | MM_N_tonne_s    -- mm, t, s  -> N, MPa, mW (N*mm/s), Hz
+  | MM_N_kg_ms      -- mm, kg, ms -> kN, GPa, kW (kN*mm/ms), kHz (cycles/ms)
   deriving Repr, DecidableEq
 
 def UnitSystem.label : UnitSystem → String
@@ -48,15 +49,26 @@ def UnitSystem.stressToKPaDen : UnitSystem → Nat
   | .MM_N_tonne_s => 1
   | .MM_N_kg_ms   => 1
 
-/-- Exact integer conversion factor from solver heat-flow unit to mW. -/
+/-- Exact integer conversion factor from coherent solver power (F * L / T) to milli-Watts (mW). -/
 def UnitSystem.heatToMW : UnitSystem → Nat
-  | .SI_m_kg_s    => 1000
-  | .MM_N_tonne_s => 1000    -- Note: thermal CalculiX models typically use W; SI_m_kg_s preferred for thermal
-  | .MM_N_kg_ms   => 1000
+  | .SI_m_kg_s    => 1000      -- 1 W = 1000 mW
+  | .MM_N_tonne_s => 1         -- 1 N*mm/s = 1 mW
+  | .MM_N_kg_ms   => 1000000   -- 1 kN*mm/ms = 1 kW = 1,000,000 mW
+
+/-- Exact integer conversion factor from coherent solver frequency (cycles / T) to milli-Hertz (mHz). -/
+def UnitSystem.freqToMHz : UnitSystem → Nat
+  | .SI_m_kg_s    => 1000      -- 1 cycles/s = 1000 mHz
+  | .MM_N_tonne_s => 1000      -- 1 cycles/s = 1000 mHz
+  | .MM_N_kg_ms   => 1000000   -- 1 cycles/ms = 1 kHz = 1,000,000 mHz
 
 theorem unit_system_scales_positive (u : UnitSystem) :
     u.lengthToUm > 0 ∧ u.massToGrams > 0 ∧ u.forceToMN > 0 ∧
-    u.stressToKPaNum > 0 ∧ u.stressToKPaDen > 0 ∧ u.heatToMW > 0 := by
+    u.stressToKPaNum > 0 ∧ u.stressToKPaDen > 0 ∧ u.heatToMW > 0 ∧ u.freqToMHz > 0 := by
+  cases u <;> decide
+
+/-- Dimensional consistency theorem: `(mN) * (um) * (mHz) = (mW) * 10^9` for every coherent UnitSystem. -/
+theorem unit_system_power_consistent (u : UnitSystem) :
+    u.forceToMN * u.lengthToUm * u.freqToMHz = u.heatToMW * 1000000000 := by
   cases u <;> decide
 
 end EngCert.Core

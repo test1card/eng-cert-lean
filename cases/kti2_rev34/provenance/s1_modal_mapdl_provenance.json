@@ -1,5 +1,5 @@
 {
-  "schema": "engcert.provenance_manifest.v1",
+  "schema": "engcert.provenance_manifest.v4.1",
   "runId": "s1_modal_mapdl",
   "step_file": "kti2_full_assembly.step",
   "step_sha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",

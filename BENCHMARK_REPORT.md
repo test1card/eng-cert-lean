@@ -1,5 +1,7 @@
 # Benchmark Report: Artifact-First Extraction + Lean 4 vs Pure-Python Qualification Gate
 
+> **Historical Snapshot (v1.0 baseline):** The numbers below record the original v1.0 213-line `Spec.lean` benchmark. For the current **v4.1** architecture (13 universal theorems, `StrTrie` `O(n·L)` 125–500 row RKD verification, `Kti2Rev34.lean` ~4.2s Lean with standard `[propext, Classical.choice, Quot.sound]` axioms, live `gmsh + ccx` Beam & HX-200 @ 2.5 MPa, and 26 pytest suites), see [`README.md`](README.md).
+
 **Subject:** Real end-to-end engineering artifacts of `КТИ2.000.000` (Rev 2 NO-GO vs Rev 3.4 7/7 GO), covering:
 `1. Charter (ТЗ) → 2. CAD/Parts (STEP + bolted joints) → 3. FEM Solvers (CalculiX .dat + Ansys MAPDL .out) → 4. Drawings/BOM/SSOT`.
 

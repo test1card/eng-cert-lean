@@ -1,13 +1,16 @@
-/- Frozen Charter SHA-256: e40cfbb5b834141221b464b2cf3e21bebb965e5cdd449934b248e4701742d56f -/
+/- Frozen Charter SHA-256: 39236718499ef9d45e18903eaf93ef4fa5b61cec7c7f278fb12b1a9b4d9937dd -/
 import EngCert
 
 open EngCert EngCert.Core
 
-set_option maxRecDepth 4096
+set_option maxRecDepth 8192
+set_option maxHeartbeats 400000
 
 def charter : Charter := {
   projectName := "KTI2.000.000 Cryogenic Thermal Conductivity Meter",
-  requiredModes := ["vacuum_1bar", "modal_structural", "cryo_4K_70K", "assembly_eskd"],
+  maxVolTolMilliMm3 := 1,
+  maxContactTolUm := 200,
+  requiredModes := [{ name := "vacuum_1bar", kind := .physics }, { name := "modal_structural", kind := .physics }, { name := "cryo_4K_70K", kind := .physics }, { name := "assembly_eskd", kind := .rkd }],
   allowedDetachedParts := ["Koltso_tsentriruyushchee_ISOK200_verkh_01", "Koltso_tsentriruyushchee_ISOK200_razem_01", "Zazhimy_ISOK200_M10_verkh_8sht_01", "Zazhimy_ISOK200_M10_verkh_8sht_02", "Zazhimy_ISOK200_M10_verkh_8sht_03", "Zazhimy_ISOK200_M10_verkh_8sht_04", "Zazhimy_ISOK200_M10_verkh_8sht_05", "Zazhimy_ISOK200_M10_verkh_8sht_06", "Zazhimy_ISOK200_M10_verkh_8sht_07", "Zazhimy_ISOK200_M10_verkh_8sht_08", "Zazhimy_ISOK200_M10_razem_8sht_01", "Zazhimy_ISOK200_M10_razem_8sht_02", "Zazhimy_ISOK200_M10_razem_8sht_03", "Zazhimy_ISOK200_M10_razem_8sht_04", "Zazhimy_ISOK200_M10_razem_8sht_05", "Zazhimy_ISOK200_M10_razem_8sht_06", "Zazhimy_ISOK200_M10_razem_8sht_07", "Zazhimy_ISOK200_M10_razem_8sht_08", "Port_P1_KF40_khomut_nakidnoy", "Port_P2_KF40_khomut_nakidnoy", "Port_P3_KF25_khomut_nakidnoy", "Port_P4_KF25_khomut_nakidnoy", "Port_P4_KF25_khomut_ZJ52T", "Port_P4_KF25_khomut_ZJ27", "Port_P4_KF25_khomut_klapana"],
   allowedCollisions := [],
   requirements := [
@@ -40,8 +43,12 @@ def charter : Charter := {
 def evidence : EvidencePackage := {
   cad := {
     cadHash := "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
+    volTolMilliMm3 := 1,
+    contactTolUm := 200,
     totalSolids := 805,
     invalidSolids := 0,
+    booleanErrors := 0,
+    reportedCollisionCount := 0,
     collisions := [],
     detachedParts := ["Koltso_tsentriruyushchee_ISOK200_razem_01", "Koltso_tsentriruyushchee_ISOK200_verkh_01", "Port_P1_KF40_khomut_nakidnoy", "Port_P2_KF40_khomut_nakidnoy", "Port_P3_KF25_khomut_nakidnoy", "Port_P4_KF25_khomut_ZJ27", "Port_P4_KF25_khomut_ZJ52T", "Port_P4_KF25_khomut_klapana", "Port_P4_KF25_khomut_nakidnoy", "Zazhimy_ISOK200_M10_razem_8sht_01", "Zazhimy_ISOK200_M10_razem_8sht_02", "Zazhimy_ISOK200_M10_razem_8sht_03", "Zazhimy_ISOK200_M10_razem_8sht_04", "Zazhimy_ISOK200_M10_razem_8sht_05", "Zazhimy_ISOK200_M10_razem_8sht_06", "Zazhimy_ISOK200_M10_razem_8sht_07", "Zazhimy_ISOK200_M10_razem_8sht_08", "Zazhimy_ISOK200_M10_verkh_8sht_01", "Zazhimy_ISOK200_M10_verkh_8sht_02", "Zazhimy_ISOK200_M10_verkh_8sht_03", "Zazhimy_ISOK200_M10_verkh_8sht_04", "Zazhimy_ISOK200_M10_verkh_8sht_05", "Zazhimy_ISOK200_M10_verkh_8sht_06", "Zazhimy_ISOK200_M10_verkh_8sht_07", "Zazhimy_ISOK200_M10_verkh_8sht_08"],
     totalVolumeMm3 := 9866960,
@@ -53,7 +60,7 @@ def evidence : EvidencePackage := {
       mode := "vacuum_1bar",
       solver := "CalculiX",
       unitSystem := .SI_m_kg_s,
-      bundleSha256 := "5b4291c7a3b905e349681817482cf5214e0601564bd808b2284d6ac45553c34a",
+      bundleSha256 := "4d61b8880a64c55141ca8bc73b7ad5c5f9719efbfee918c7e9885698f29e8f84",
       cadHash := "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
       runCompleted := true,
       solverErrors := 0,

@@ -1,9 +1,7 @@
 {
   "revision": "open-cryostat-demo (raw *RADIATE)",
   "geometry": {
-    "stepPath": "/home/vladimir/projects/femis-skill/open-cryostat-demo/cad/cryostat_open.step",
-    "volTolMm3": 0.001,
-    "contactTolMm": 0.2
+    "stepPath": "/home/vladimir/projects/femis-skill/open-cryostat-demo/cad/cryostat_open.step"
   },
   "runs": [
     {
@@ -29,7 +27,9 @@
       "finePath": "/home/vladimir/projects/femis-skill/open-cryostat-demo/runs/fine_al/fine_al_raw.dat",
       "medPath": "/home/vladimir/projects/femis-skill/open-cryostat-demo/runs/medium_al/medium_al_raw.dat",
       "coarsePath": "/home/vladimir/projects/femis-skill/open-cryostat-demo/runs/coarse_al/coarse_al_raw.dat",
-      "provenanceManifestPath": "provenance/fine_al_raw_provenance.json"
+      "provenanceManifestPath": "provenance/fine_al_raw_provenance.json",
+      "medProvenanceManifestPath": "provenance/medium_al_raw_provenance.json",
+      "coarseProvenanceManifestPath": "provenance/coarse_al_raw_provenance.json"
     }
   ],
   "rkdPackages": [],

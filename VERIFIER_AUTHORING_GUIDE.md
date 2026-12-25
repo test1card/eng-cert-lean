@@ -26,18 +26,19 @@ Before writing a single line of Lean 4, answer one question brutally: **what is 
 Every hole found during our v3.1 Red-Team audit violated one of these four laws:
 
 ### Law 1: Physical Separation of Charter vs Manifest
-- **`charter.json`** is frozen **before** looking at final solver/RKD outputs (ideally committed in git or signed; its SHA-256 is embedded in every generated `.lean` certificate).
-- **`manifest.json`** points only to candidate artifacts on disk (`.step`, `.dat/.out`, `ssot_package.json`, provenance manifests).
+- **`charter.json`** is frozen **before** looking at final solver/RKD outputs (ideally committed in git or pinned in CI via `--expected-charter-sha256`; its SHA-256 is embedded in every generated `.lean` certificate). It owns ALL thresholds, `geometryPolicy` (`volTolMm3`, `contactTolMm`), `artifactPolicies` (`extractMetrics`), `runAuditPolicies` (`singleLayerAuditKey`), and typed `requiredModes` (`physics | rkd | artifact`).
+- **`manifest.json`** points ONLY to candidate artifact paths on disk (`.step`, `.dat/.out`, `ssot_package.json`, provenance manifests).
 - **Never** embed `_observed` solver numbers inside a draft Charter (`eng-cert init` writes 3 separate files: `charter.draft.json`, `manifest.draft.json`, and `scan_report.json`).
-- **Never** allow `manifest.json` to suppress defects (`allowedCollisionPairs`, `precomputedCad`, `extraMetrics`, `cadHashOverride`, `includeSiblings=false`, `modeIndex` are all hard `ValueError` rejections). All exceptions (`allowedDetachedParts`, `allowedCollisions` with volume cap) live **strictly** in frozen `charter.json`.
+- **Never** allow `manifest.json` to suppress defects or reinterpret numbers (`volTolMm3`, `contactTolMm`, `extractMetrics`, `singleLayerAuditKey`, `allowedCollisionPairs`, `precomputedCad`, `extraMetrics`, `cadHashOverride`, `includeSiblings`, `modeIndex` are all hard `ValueError` rejections). All exceptions (`allowedDetachedParts`, `allowedCollisions` with volume cap) live **strictly** in frozen `charter.json`.
 
 ### Law 2: Zero Auto-Stamped Provenance
 - Never default an artifact's `cadHash` to the STEP file's hash (`default_cad_hash` auto-stamping destroys revision tracking).
 - Every artifact must prove its own link to the live STEP SHA-256:
-  - **Live meshed FEM run:** `mesh_manifest.json` emitted by the mesher, recording `step_sha256` AND `inp_sha256`. The extractor re-hashes the live `.inp` on disk; a 1-byte edit to `.inp` breaks `inp_sha256` and fails closed (`cadHash = ""`).
-  - **Historical/external solver or DFM report:** explicit `provenance_manifest.json` verifying live `solver_sha256` / `artifact_sha256` against `step_sha256`.
-  - **RKD/ESKD package:** `source_artifacts.cad_step.sha256` inside `ssot_package.json`, re-hashed live against the STEP file on disk.
-- Solver runs are identified by a **whole-bundle SHA-256** (`dat + inp + sta + log` for CalculiX; `out + err` for MAPDL), never `.dat` alone. Missing `.log` on CalculiX forces `runCompleted = false`.
+  - **Live meshed FEM run:** `mesh_manifest.json` emitted by the mesher+solver run, recording `step_sha256`, `inp_sha256` (plus `include_sha256s` for `*INCLUDE` files), AND `dat_sha256`. The extractor re-hashes live `.inp`, `*INCLUDE`s, AND `.dat` on disk; mixing a 700 N `.inp` with a 500 N `.dat` fails closed (`cadHash = ""`).
+  - **Historical/external solver or DFM report:** explicit `provenance_manifest.json` verifying live `solver_sha256` (and `inp_sha256` for CCX) / `artifact_sha256` against `step_sha256`.
+  - **RKD/ESKD package:** `source_artifacts.cad_step.sha256` inside `ssot_package.json`, re-hashed live against the STEP file on disk and validated by strict 64-hex `isValidSha256Hex` (missing files emit `""`, never a sentinel string like `"FILE_MISSING"`).
+- Solver runs are identified by a **whole-bundle SHA-256** (`dat + inp + all *INCLUDEs + sta + log` for CalculiX; `out + err` for MAPDL). Missing `.inp`, `.sta`, or `.log` on CalculiX forces `runCompleted = false`.
+- **3-Mesh GCI studies** must verify `cadHash`, completion, `0` errors, and matching `unitSystem` across **all three grids** (`fine`, `med`, `coarse`).
 
 ### Law 3: Consistent Unit Systems, Zero Free-Floating Multipliers
 - Freeze `unitSystem` as a closed inductive enum (`SI_m_kg_s | MM_N_tonne_s | MM_N_kg_ms`) in `EngCert/Core/Units.lean` and lock each run with `Requirement.runUnitSystem`.
@@ -94,17 +95,17 @@ A naive Lean checker doing nested `∀ b ∈ bom, ∃ c ∈ cad, ...` is `O(n²)
 
 Use the **untrusted sort + certified linear scan** pattern implemented in [`EngCert/Core/RkdSsot.lean`](EngCert/Core/RkdSsot.lean):
 1. **Python (`engcert/rkd_extractor.py`)** sorts `cad_parts` and `bom_items` by `part_number`, aligns `drawing_callouts` to `bom_items` by `balloon` (appending any unmatched/ghost callouts at the tail so Lean catches them!), and sorts `schematic_designators` & `bom_designators` by `designator`. Python also **live-rehashes every file** in `source_artifacts` on disk (`FILE_MISSING` if absent).
-2. **Lean 4 (`rkdCheckBool`)** verifies in **strict `O(n)` structural recursion** (zero `List.mergeSort`, zero `ofReduceBool`):
-   - `isStrictlySorted` on `bomItems.map partNumber` (proves both sortedness AND uniqueness in `O(n)`!),
-   - `hasNoDupStrings` on `bomItems.map balloon`,
+2. **Lean 4 (`rkdCheckBool`)** verifies in **certified `O(n · L)` structural recursion** via a character-prefix trie (`StrTrie`, zero `List.mergeSort`, zero `ofReduceBool`):
+   - `isStrictlySorted` on `bomItems.map partNumber` (proves both sortedness AND uniqueness in `O(n)`),
+   - `StrTrie.allUnique` on `bomItems.map balloon` (`O(n · L)` regardless of order — scales cleanly to 500+ BOM rows without quadratic `whnf` timeouts),
    - `cadMatchesModeledBom`: pairwise equality of `cadParts` against `bomItems.filter (cadStatus == .modeled)` on `(partNumber, qty, massEachMg, material)`,
    - `calloutsMatchBom`: exact 1:1 pairwise equality of `bomItems` and `drawingCallouts` on `(balloon, partNumber, qty)` (+ `material` if `requireMaterialOnDraws`),
-   - `desigsMatch` + `desigsInBom`: exact 1:1 bijection of `schematicDesigs ↔ bomDesigs` AND every referenced `partNumber` exists in `bomItems`,
+   - `desigsMatch` + `allDesigsInBom` (`StrTrie.ofList bomPns`): exact 1:1 bijection of `schematicDesigs ↔ bomDesigs` AND every referenced `partNumber` exists in `bomItems`,
    - Exact integer mg mass rollup (`∑ qty * massEachMg` vs `declaredTotalMassMg` and `modeledBomMassMg` vs `cadTotalMassMg` within `massRollupTolPermille`),
-   - Every `sourceDigests` row satisfies `expectedSha256 != "" && expectedSha256 == actualSha256`,
-   - Every `citedStandards` entry belongs to `RkdCharter.allowedStandards` (when non-empty).
+   - Every `sourceDigests` row satisfies `isValidSha256Hex expectedSha256 && expectedSha256 == actualSha256`,
+   - Every `citedStandards` entry (union of top-level `cited_standards` and `bom_items[].standard_ref`) belongs to `RkdCharter.allowedStandards` (when non-empty).
 3. **Lean 4 Performance & Axiom Discipline:**
-   - Use `set_option maxRecDepth 4096` (a pure resource bound, **not** an axiom) for 100–300 row BOMs. On KTI2 Rev 3.4 (125 rows, 17 live file digests), `decide` proves `QualifiedPackage` in **~6.7s** using only standard `[propext, Classical.choice, Quot.sound]`.
+   - Use `set_option maxRecDepth 8192` and `set_option maxHeartbeats 400000` (pure resource bounds, **not** axioms) with an external subprocess timeout (`--lean-timeout`, returning `INDETERMINATE` exit `3` on expiry). On KTI2 Rev 3.4 (125 rows, 17 live digests), `decide` proves `QualifiedPackage` in **~4.2s** using only standard `[propext, Classical.choice, Quot.sound]`.
    - **Never** use `native_decide` (introduces `Lean.ofReduceBool` / `Lean.trustCompiler`, expanding the TCB to the compiler).
    - Always run `#print axioms certificate` and fail closed if `sorryAx`, `ofReduceBool`, or `trustCompiler` appears.
 

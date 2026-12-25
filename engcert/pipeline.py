@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Hardened engineering & RKD audit pipeline (v4).
+"""Hardened engineering & RKD audit pipeline (v4.1).
 
-Strictly enforces:
-  - Physical separation of frozen `charter.json` vs `manifest.json` (records charter SHA-256).
-  - ZERO backdoors: no `default_cad_hash` auto-stamping, no `precomputedCad`, no hidden
-    `allowedCollisionPairs`, no `extraMetrics`, no fileless `artifacts`.
-  - Feeds `EngCert.Spec` v4 + `EngCert.Core.{Units, Physics, RkdSsot}` inside the Lean 4 kernel.
+Closes all P0 & P1 pipeline TCB findings from independent GPT-6.3-Astra Red-Team audit:
+  - Strict JSON parsing: rejects duplicate keys, NaN/Inf, string booleans ("false"), and unknown top-level keys.
+  - Charter owns ALL tolerances & extraction policies: `geometryPolicy` (`volTolMm3`, `contactTolMm`),
+    `artifactPolicies` (`extractMetrics`), and `runAuditPolicies` (`singleLayerAuditKey`).
+    `manifest.json` contains ONLY typed file paths and is forbidden from setting tolerances/scales.
+  - Optional `--expected-charter-sha256` lock for trusted CI enforcement.
+  - Unlinks stale `out_cert` whenever verdict is not `PROVED` (prevents stale green Cert.lean reuse).
+  - External subprocess timeout on Lean 4 (`INDETERMINATE` vs `PROVED` vs `REFUTED`).
+  - `verify_package` accepts both raw `evidence.json` and `--out-evidence` bundle envelopes.
 """
 from __future__ import annotations
 
@@ -27,7 +31,52 @@ from engcert.step_extractor import extract_step_evidence, sha256_file
 ROOT = Path(__file__).resolve().parent.parent
 VALID_GCI_STATUSES = {"pass", "marginal", "warn", "inconclusive", "reject"}
 VALID_CAD_STATUSES = {"modeled", "consumable", "reference"}
+VALID_MODE_KINDS = {"physics", "rkd", "artifact"}
 _ALLOWED_STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+_CHARTER_ALLOWED_KEYS = {
+    "projectName",
+    "geometryPolicy",
+    "requiredModes",
+    "allowedDetachedParts",
+    "allowedCollisions",
+    "artifactPolicies",
+    "runAuditPolicies",
+    "requirements",
+}
+_MANIFEST_ALLOWED_KEYS = {
+    "revision",
+    "geometry",
+    "runs",
+    "gciStudies",
+    "rkdPackages",
+    "artifacts",
+}
+
+
+def load_strict_json(path: Path) -> Any:
+    """Parse JSON fail-closed: reject duplicate keys and NaN/Infinity constants."""
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r} in {path}")
+            out[k] = v
+        return out
+
+    def _reject_const(tok: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant {tok!r} forbidden in {path}")
+
+    return json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=_no_dup_pairs,
+        parse_constant=_reject_const,
+    )
+
+
+def _strict_bool(v: Any, field: str) -> bool:
+    if not isinstance(v, bool):
+        raise ValueError(f"Expected strict JSON boolean for {field}, got {v!r}")
+    return v
 
 
 def _env_with_elan() -> dict[str, str]:
@@ -57,7 +106,7 @@ def _lean_nat(v: int) -> str:
 
 def _lean_bool(v: bool) -> str:
     if not isinstance(v, bool):
-        raise ValueError(f"Expected bool, got {v!r}")
+        raise ValueError(f"Expected strict bool, got {v!r}")
     return "true" if v else "false"
 
 
@@ -65,6 +114,15 @@ def _lean_unit_system(u: str) -> str:
     if u not in UNIT_SCALES:
         raise ValueError(f"Invalid UnitSystem {u!r}")
     return f".{u}"
+
+
+def _lean_mode_spec(m: Any) -> str:
+    if not isinstance(m, dict) or "name" not in m or "kind" not in m:
+        raise ValueError(f"requiredModes entry must be {{'name': str, 'kind': 'physics'|'rkd'|'artifact'}}, got {m!r}")
+    kind = str(m["kind"])
+    if kind not in VALID_MODE_KINDS:
+        raise ValueError(f"Invalid ModeKind {kind!r}; expected one of {sorted(VALID_MODE_KINDS)}")
+    return f"{{ name := {_lean_str(str(m['name']))}, kind := .{kind} }}"
 
 
 def _lean_metrics(ms: list[dict[str, Any]]) -> str:
@@ -82,11 +140,13 @@ def _lean_part_materials(parts: list[dict[str, Any]]) -> str:
 
 def _lean_rkd_charter(rc: dict[str, Any]) -> str:
     stds = ", ".join(_lean_str(str(s)) for s in rc.get("allowedStandards", []))
+    req_mat = _strict_bool(rc.get("requireMaterialOnDraws", True), "rkdCharter.requireMaterialOnDraws")
+    req_e4 = _strict_bool(rc.get("requireE4Schematic", False), "rkdCharter.requireE4Schematic")
     return (
         "{ "
         f"massRollupTolPermille := {_lean_nat(rc.get('massRollupTolPermille', 5))}, "
-        f"requireMaterialOnDraws := {_lean_bool(bool(rc.get('requireMaterialOnDraws', True)))}, "
-        f"requireE4Schematic := {_lean_bool(bool(rc.get('requireE4Schematic', False)))}, "
+        f"requireMaterialOnDraws := {_lean_bool(req_mat)}, "
+        f"requireE4Schematic := {_lean_bool(req_e4)}, "
         f"allowedStandards := [{stds}] "
         "}"
     )
@@ -126,11 +186,12 @@ def _lean_requirement(req: dict[str, Any]) -> str:
             f"{_lean_str(req['metric'])} {_lean_nat(req.get('absTol', 0))} {_lean_nat(req.get('relTolPermille', 0))}"
         )
     if t == "gciConverged":
+        am = _strict_bool(req.get("allowMarginal", False), f"requirements[{req['reqId']}].allowMarginal")
         return (
             f".gciConverged {rid} {_lean_str(req['mode'])} {_lean_str(req['studyId'])} "
             f"{_lean_str(req['targetRunId'])} {_lean_str(req['qoiKey'])} "
             f"{_lean_nat(req['formalOrderMilli'])} {_lean_nat(req['maxGciPermille'])} "
-            f"{_lean_bool(bool(req.get('allowMarginal', False)))}"
+            f"{_lean_bool(am)}"
         )
     if t == "cadLowerBound":
         return f".cadLowerBound {rid} {_lean_str(req['metric'])} {_lean_int(req['minVal'])}"
@@ -193,8 +254,16 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
     )
 
 
+def _geom_policy_ints(charter: dict[str, Any]) -> tuple[int, int]:
+    gp = charter.get("geometryPolicy") or {}
+    vol_mm3 = float(gp.get("volTolMm3", 0.001))
+    contact_mm = float(gp.get("contactTolMm", 0.20))
+    return int(round(vol_mm3 * 1000.0)), int(round(contact_mm * 1000.0))
+
+
 def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sha256: str = "") -> str:
-    modes_lean = ", ".join(_lean_str(str(m)) for m in charter.get("requiredModes", []))
+    max_vol_milli, max_contact_um = _geom_policy_ints(charter)
+    modes_lean = ", ".join(_lean_mode_spec(m) for m in charter.get("requiredModes", []))
     allowed_det_lean = ", ".join(_lean_str(str(x)) for x in charter.get("allowedDetachedParts", []))
     allowed_col_lean = ", ".join(
         f"{{ partA := {_lean_str(a['partA'])}, partB := {_lean_str(a['partB'])}, maxVolumeMilliMm3 := {_lean_nat(a['maxVolumeMilliMm3'])} }}"
@@ -217,7 +286,7 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         f"      unitSystem := {_lean_unit_system(r['unitSystem'])},\n"
         f"      bundleSha256 := {_lean_str(r['bundleSha256'])},\n"
         f"      cadHash := {_lean_str(r['cadHash'])},\n"
-        f"      runCompleted := {_lean_bool(r['runCompleted'])},\n"
+        f"      runCompleted := {_lean_bool(_strict_bool(r['runCompleted'], 'runCompleted'))},\n"
         f"      solverErrors := {_lean_nat(r['solverErrors'])},\n"
         f"      metrics := {_lean_metrics(r.get('metrics', []))}\n"
         "    }"
@@ -234,10 +303,17 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
             f"      studyId := {_lean_str(g['studyId'])},\n"
             f"      mode := {_lean_str(g['mode'])},\n"
             f"      qoiKey := {_lean_str(g['qoiKey'])},\n"
+            f"      unitSystem := {_lean_unit_system(g['unitSystem'])},\n"
             f"      cadHash := {_lean_str(g['cadHash'])},\n"
+            f"      medCadHash := {_lean_str(g['medCadHash'])},\n"
+            f"      coarseCadHash := {_lean_str(g['coarseCadHash'])},\n"
             f"      fineBundleSha256 := {_lean_str(g['fineBundleSha256'])},\n"
             f"      medBundleSha256 := {_lean_str(g['medBundleSha256'])},\n"
             f"      coarseBundleSha256 := {_lean_str(g['coarseBundleSha256'])},\n"
+            f"      medCompleted := {_lean_bool(_strict_bool(g['medCompleted'], 'medCompleted'))},\n"
+            f"      medErrors := {_lean_nat(g['medErrors'])},\n"
+            f"      coarseCompleted := {_lean_bool(_strict_bool(g['coarseCompleted'], 'coarseCompleted'))},\n"
+            f"      coarseErrors := {_lean_nat(g['coarseErrors'])},\n"
             f"      h1Um := {_lean_nat(g['h1Um'])},\n"
             f"      h2Um := {_lean_nat(g['h2Um'])},\n"
             f"      h3Um := {_lean_nat(g['h3Um'])},\n"
@@ -269,10 +345,13 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
 
 open EngCert EngCert.Core
 
-set_option maxRecDepth 4096
+set_option maxRecDepth 8192
+set_option maxHeartbeats 400000
 
 def charter : Charter := {{
   projectName := {_lean_str(charter['projectName'])},
+  maxVolTolMilliMm3 := {_lean_nat(max_vol_milli)},
+  maxContactTolUm := {_lean_nat(max_contact_um)},
   requiredModes := [{modes_lean}],
   allowedDetachedParts := [{allowed_det_lean}],
   allowedCollisions := [{allowed_col_lean}],
@@ -284,8 +363,12 @@ def charter : Charter := {{
 def evidence : EvidencePackage := {{
   cad := {{
     cadHash := {_lean_str(cad['cadHash'])},
+    volTolMilliMm3 := {_lean_nat(cad['volTolMilliMm3'])},
+    contactTolUm := {_lean_nat(cad['contactTolUm'])},
     totalSolids := {_lean_nat(cad['totalSolids'])},
     invalidSolids := {_lean_nat(cad['invalidSolids'])},
+    booleanErrors := {_lean_nat(cad['booleanErrors'])},
+    reportedCollisionCount := {_lean_nat(cad['reportedCollisionCount'])},
     collisions := [{col_lean}],
     detachedParts := [{det_parts_lean}],
     totalVolumeMm3 := {_lean_nat(cad['totalVolumeMm3'])},
@@ -320,7 +403,7 @@ def _ensure_spec_built(env: dict[str, str]) -> None:
         subprocess.run(["lake", "build"], cwd=ROOT, env=env, check=True, capture_output=True)
 
 
-def _run_lean_file(lean_src: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_lean_file(lean_src: str, env: dict[str, str], *, timeout_s: int = 120) -> subprocess.CompletedProcess[str] | None:
     with tempfile.NamedTemporaryFile("w", suffix=".lean", encoding="utf-8", delete=False) as tf:
         tf.write(lean_src)
         tmp_path = Path(tf.name)
@@ -331,8 +414,11 @@ def _run_lean_file(lean_src: str, env: dict[str, str]) -> subprocess.CompletedPr
             env=env,
             capture_output=True,
             text=True,
+            timeout=timeout_s,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return None
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -363,6 +449,7 @@ def verify_package(
     *,
     out_cert: Path | None = None,
     charter_sha256: str = "",
+    lean_timeout_s: int = 120,
 ) -> dict[str, Any]:
     env = _env_with_elan()
     if shutil.which("lake", path=env.get("PATH")) is None:
@@ -377,8 +464,25 @@ def verify_package(
         + "\ntheorem certificate : QualifiedPackage charter evidence := by\n  decide\n\n"
         + "#print axioms certificate\n"
     )
-    res = _run_lean_file(cert_src, env)
+    res = _run_lean_file(cert_src, env, timeout_s=lean_timeout_s)
     elapsed_s = time.perf_counter() - t0
+
+    if res is None:
+        if out_cert is not None:
+            out_cert.unlink(missing_ok=True)
+        return {
+            "status": "INDETERMINATE",
+            "outcome": "INDETERMINATE",
+            "verdict": "NO-GO",
+            "kernel_verified": False,
+            "axioms": [],
+            "charter_sha256": charter_sha256 or None,
+            "lean_elapsed_s": round(elapsed_s, 3),
+            "project": charter["projectName"],
+            "revision": pkg.get("revision", "unknown"),
+            "open_obligations": [f"[LEAN/TIMEOUT] Lean 4 verification exceeded {lean_timeout_s}s timeout."],
+            "cert_path": None,
+        }
 
     ax_ok, axioms = _audit_theorem_axioms(res.stdout, "certificate")
     no_sorry = "sorry" not in res.stderr.lower()
@@ -389,6 +493,7 @@ def verify_package(
             out_cert.write_text(cert_src, encoding="utf-8")
         return {
             "status": "QUALIFIED",
+            "outcome": "PROVED",
             "verdict": "GO",
             "kernel_verified": True,
             "axioms": axioms,
@@ -400,6 +505,10 @@ def verify_package(
             "cert_path": str(out_cert) if out_cert else None,
         }
 
+    # P1 fix: remove any stale green Cert.lean from a previous run!
+    if out_cert is not None:
+        out_cert.unlink(missing_ok=True)
+
     refute_src = (
         defs
         + "\ntheorem refuted : ¬ QualifiedPackage charter evidence := by\n  decide\n\n"
@@ -407,8 +516,23 @@ def verify_package(
         + "#eval diagnosePackage charter evidence\n"
     )
     t1 = time.perf_counter()
-    res_ref = _run_lean_file(refute_src, env)
+    res_ref = _run_lean_file(refute_src, env, timeout_s=lean_timeout_s)
     elapsed_s += time.perf_counter() - t1
+
+    if res_ref is None:
+        return {
+            "status": "INDETERMINATE",
+            "outcome": "INDETERMINATE",
+            "verdict": "NO-GO",
+            "kernel_verified": False,
+            "axioms": [],
+            "charter_sha256": charter_sha256 or None,
+            "lean_elapsed_s": round(elapsed_s, 3),
+            "project": charter["projectName"],
+            "revision": pkg.get("revision", "unknown"),
+            "open_obligations": [f"[LEAN/TIMEOUT] Lean 4 refutation exceeded {lean_timeout_s}s timeout."],
+            "cert_path": None,
+        }
 
     ref_ax_ok, ref_axioms = _audit_theorem_axioms(res_ref.stdout, "refuted")
     eval_lines = [
@@ -419,10 +543,12 @@ def verify_package(
     if not obligations and res.stderr.strip():
         obligations = [res.stderr.strip()]
 
+    kernel_refuted = bool(res_ref.returncode == 0 and ref_ax_ok)
     return {
-        "status": "WITHHELD",
+        "status": "WITHHELD" if kernel_refuted else "INDETERMINATE",
+        "outcome": "REFUTED" if kernel_refuted else "INDETERMINATE",
         "verdict": "NO-GO",
-        "kernel_verified": bool(res_ref.returncode == 0 and ref_ax_ok),
+        "kernel_verified": kernel_refuted,
         "axioms": ref_axioms,
         "charter_sha256": charter_sha256 or None,
         "lean_elapsed_s": round(elapsed_s, 3),
@@ -464,13 +590,14 @@ def _extract_artifact_record(
     spec: dict[str, Any],
     *,
     base_dir: Path,
+    charter_extract_metrics: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    # Red-Team hardened: fileless artifacts and extraMetrics overrides are FORBIDDEN!
-    for forbidden in ("extraMetrics", "metrics", "cadHashOverride"):
+    # P0-1 fix: forbid extractMetrics/scale/round overrides in manifest.json — they MUST come from frozen Charter!
+    for forbidden in ("extraMetrics", "metrics", "cadHashOverride", "extractMetrics", "extractMatches"):
         if forbidden in spec:
             raise ValueError(
-                f"Forbidden unverified field '{forbidden}' in artifact '{spec.get('artifactId')}'. "
-                "Artifacts MUST come from a real hashed `jsonPath` with verified CAD provenance."
+                f"Forbidden unverified field '{forbidden}' in manifest artifact '{spec.get('artifactId')}'. "
+                "Extraction rules (`extractMetrics`) MUST be frozen in Charter `artifactPolicies[artifactId]`."
             )
     if not spec.get("jsonPath"):
         raise ValueError(f"Artifact '{spec.get('artifactId')}' MUST specify a real `jsonPath` on disk.")
@@ -479,9 +606,8 @@ def _extract_artifact_record(
     if not apath.is_file():
         raise FileNotFoundError(f"Artifact JSON not found: {apath}")
     art_sha = sha256_file(apath)
-    payload = json.loads(apath.read_text(encoding="utf-8"))
+    payload = load_strict_json(apath)
 
-    # Resolve cadHash ONLY from verified embedded keys or verified provenanceManifestPath (ZERO default_cad_hash!)
     cad_hash = ""
     if spec.get("cadStepShaKeys"):
         try:
@@ -491,12 +617,12 @@ def _extract_artifact_record(
     elif spec.get("provenanceManifestPath"):
         ppath = _resolve_path(spec["provenanceManifestPath"], base_dir)
         if ppath.is_file():
-            pm = json.loads(ppath.read_text(encoding="utf-8"))
+            pm = load_strict_json(ppath)
             if str(pm.get("artifact_sha256", "")) == art_sha:
                 cad_hash = str(pm.get("step_sha256", ""))
 
     metrics: dict[str, int] = {}
-    for metric_key, spec_val in spec.get("extractMetrics", {}).items():
+    for metric_key, spec_val in (charter_extract_metrics or {}).items():
         if isinstance(spec_val, dict):
             json_keys = list(spec_val["keys"])
             scale = float(spec_val.get("scale", 1.0))
@@ -512,6 +638,8 @@ def _extract_artifact_record(
             raise ValueError(f"Artifact metric '{metric_key}' is string {raw_v!r}; use numeric raw fields.")
         else:
             scaled = float(raw_v) * scale
+            if not math.isfinite(scaled):
+                raise ValueError(f"Non-finite artifact metric '{metric_key}': {scaled!r}")
             if rmode == "floor":
                 metrics[metric_key] = int(math.floor(scaled))
             elif rmode == "ceil":
@@ -545,8 +673,10 @@ def audit_project(
     out_cert: Path | None = None,
     out_evidence: Path | None = None,
     cache_dir: Path | None = None,
+    expected_charter_sha256: str | None = None,
+    lean_timeout_s: int = 120,
 ) -> dict[str, Any]:
-    """Run hardened v4 audit over physically separated frozen `charter.json` and `manifest.json`."""
+    """Run hardened v4.1 audit over physically separated frozen `charter.json` and `manifest.json`."""
     t_start = time.perf_counter()
     cpath = Path(charter_path).resolve()
     mpath = Path(manifest_path).resolve()
@@ -556,27 +686,49 @@ def audit_project(
         raise FileNotFoundError(f"Manifest file not found: {mpath}")
 
     charter_sha = sha256_file(cpath)
-    raw_charter = json.loads(cpath.read_text(encoding="utf-8"))
-    raw_manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    if expected_charter_sha256 and charter_sha.lower() != expected_charter_sha256.strip().lower():
+        raise ValueError(
+            f"Charter SHA-256 mismatch! Expected {expected_charter_sha256}, got {charter_sha} ({cpath})."
+        )
+
+    raw_charter = load_strict_json(cpath)
+    raw_manifest = load_strict_json(mpath)
+    if not isinstance(raw_charter, dict) or not isinstance(raw_manifest, dict):
+        raise ValueError("Charter and manifest must be JSON objects.")
+
+    unknown_ch = sorted(k for k in raw_charter if k not in _CHARTER_ALLOWED_KEYS and not k.startswith("_"))
+    if unknown_ch:
+        raise ValueError(f"Unknown top-level keys in charter {cpath}: {unknown_ch}")
+    unknown_mf = sorted(k for k in raw_manifest if k not in _MANIFEST_ALLOWED_KEYS and not k.startswith("_"))
+    if unknown_mf:
+        raise ValueError(f"Unknown top-level keys in manifest {mpath}: {unknown_mf}")
+
     _reject_unconfirmed(raw_charter, "charter")
     _reject_unconfirmed(raw_manifest, "manifest")
 
+    geom_policy = raw_charter.get("geometryPolicy") or {"volTolMm3": 0.001, "contactTolMm": 0.20}
+    vol_tol_mm3 = float(geom_policy.get("volTolMm3", 0.001))
+    contact_tol_mm = float(geom_policy.get("contactTolMm", 0.20))
+
     charter = {
         "projectName": str(raw_charter["projectName"]),
+        "geometryPolicy": {"volTolMm3": vol_tol_mm3, "contactTolMm": contact_tol_mm},
         "requiredModes": list(raw_charter.get("requiredModes", [])),
         "allowedDetachedParts": [str(x) for x in raw_charter.get("allowedDetachedParts", [])],
         "allowedCollisions": list(raw_charter.get("allowedCollisions", [])),
+        "artifactPolicies": dict(raw_charter.get("artifactPolicies") or {}),
+        "runAuditPolicies": dict(raw_charter.get("runAuditPolicies") or {}),
         "requirements": list(raw_charter.get("requirements", [])),
     }
 
     base_dir = mpath.parent
     geom_cfg = raw_manifest["geometry"]
-    # Red-Team hardened: forbid precomputedCad, allowedCollisionPairs, and hand-typed measurements!
-    for forbidden in ("precomputedCad", "allowedCollisionPairs", "measurements"):
-        if forbidden in geom_cfg and geom_cfg[forbidden]:
+    # P0-1 & P0-4 fix: manifest.geometry CANNOT override tolerances or inject precomputed/measurements!
+    for forbidden in ("precomputedCad", "allowedCollisionPairs", "measurements", "volTolMm3", "contactTolMm"):
+        if forbidden in geom_cfg and geom_cfg[forbidden] is not None:
             raise ValueError(
-                f"Forbidden unverified geometry field '{forbidden}' in manifest {mpath}. "
-                "Real STEP audit is mandatory; collision exceptions belong strictly in frozen Charter.allowedCollisions."
+                f"Forbidden geometry field '{forbidden}' in manifest {mpath}. "
+                "Geometry tolerances (`geometryPolicy`) and collision exceptions belong strictly in frozen Charter."
             )
     if not geom_cfg.get("stepPath"):
         raise ValueError(f"Manifest {mpath} MUST provide a real `geometry.stepPath`.")
@@ -584,11 +736,11 @@ def audit_project(
     step_file = _resolve_path(geom_cfg["stepPath"], base_dir)
     step_report = extract_step_evidence(
         step_file,
-        vol_tol_mm3=float(geom_cfg.get("volTolMm3", 1e-3)),
-        contact_tol_mm=float(geom_cfg.get("contactTolMm", 0.20)),
+        vol_tol_mm3=vol_tol_mm3,
+        contact_tol_mm=contact_tol_mm,
         cache_dir=cache_dir,
     )
-    # Populate OCCT-computed metrics + live part volumes for any named parts requested by Charter.submodelMassParity
+
     cad_metrics_map: dict[str, int] = {
         str(k): int(v) for k, v in step_report.get("occt_metrics", {}).items()
     }
@@ -600,17 +752,22 @@ def audit_project(
                 if pname != "*" and pname in part_vols:
                     cad_metrics_map[f"part_vol_mm3:{pname}"] = int(round(float(part_vols[pname])))
 
+    raw_collisions = step_report.get("collisions", [])
     cad_evidence = {
         "cadHash": step_report["sha256"],
+        "volTolMilliMm3": int(round(vol_tol_mm3 * 1000.0)),
+        "contactTolUm": int(round(contact_tol_mm * 1000.0)),
         "totalSolids": int(step_report["total_solids"]),
         "invalidSolids": int(step_report["invalid_solids"]),
+        "booleanErrors": int(step_report.get("boolean_errors", 0)),
+        "reportedCollisionCount": int(step_report["static_collisions"]),
         "collisions": [
             {
                 "partA": str(col["part_i"]),
                 "partB": str(col["part_j"]),
                 "volumeMilliMm3": int(col["volume_milli_mm3"]),
             }
-            for col in step_report.get("collisions", [])
+            for col in raw_collisions
         ],
         "detachedParts": [str(x) for x in step_report["detached_part_names"]],
         "totalVolumeMm3": int(round(float(step_report["total_volume_mm3"]))),
@@ -621,8 +778,11 @@ def audit_project(
     }
 
     runs, run_prov = [], []
+    run_policies = charter["runAuditPolicies"]
     for run_spec in raw_manifest.get("runs", []):
-        rec, prov = extract_solver_run(run_spec, base_dir=base_dir)
+        rid = str(run_spec["runId"])
+        sl_key = (run_policies.get(rid) or {}).get("singleLayerAuditKey")
+        rec, prov = extract_solver_run(run_spec, base_dir=base_dir, charter_single_layer_key=sl_key)
         runs.append(rec)
         run_prov.append(prov)
 
@@ -639,8 +799,11 @@ def audit_project(
         rkd_prov.append(prov)
 
     artifacts, art_prov = [], []
+    art_policies = charter["artifactPolicies"]
     for art_spec in raw_manifest.get("artifacts", []):
-        rec, prov = _extract_artifact_record(art_spec, base_dir=base_dir)
+        aid = str(art_spec["artifactId"])
+        pol_metrics = (art_policies.get(aid) or {}).get("extractMetrics")
+        rec, prov = _extract_artifact_record(art_spec, base_dir=base_dir, charter_extract_metrics=pol_metrics)
         artifacts.append(rec)
         art_prov.append(prov)
 
@@ -660,7 +823,13 @@ def audit_project(
             encoding="utf-8",
         )
 
-    report = verify_package(charter, evidence_pkg, out_cert=out_cert, charter_sha256=charter_sha)
+    report = verify_package(
+        charter,
+        evidence_pkg,
+        out_cert=out_cert,
+        charter_sha256=charter_sha,
+        lean_timeout_s=lean_timeout_s,
+    )
     report["total_elapsed_s"] = round(time.perf_counter() - t_start, 3)
     report["charter_path"] = str(cpath)
     report["manifest_path"] = str(mpath)

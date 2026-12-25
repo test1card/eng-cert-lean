@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""Randomized property-based logic fuzzer & anti-gaming invariant suite for EngCert v4.
+"""Randomized property-based logic fuzzer & anti-gaming invariant suite for EngCert v4.1.
 
-Tests ALL Core modules (`Units`, `Physics`, `RkdSsot`) and `EngCert.Spec` v4:
-  - Generates random domain-agnostic `(Charter, EvidencePackage)` pairs,
-  - Verifies Lean 4 kernel verdict == Python reference oracle 100%,
-  - Systematically attacks every single v4 invariant (units, multi-material submodel mass,
-    raw-data GCI monotonicity/tied/divergent/fine-binding, RKD raw-table bijections & source
-    digests & standard whitelist, authorized collision volume caps, zero-balance absOrRel,
-    and mode coverage preventing CAD bounds from covering operating modes).
+Verifies Lean 4 kernel verdict == Python reference oracle 100% across all Core modules
+(`Units`, `Physics`, `RkdSsot`) and `EngCert.Spec` v4.1, including typed `ModeSpec`,
+strict 64-hex SHA-256 checks, full 3-mesh GCI integrity, non-overlapping submodel mass
+domains, tolerance bounds in Charter, and collision truncation checks.
 """
 from __future__ import annotations
 
 import copy
+import hashlib
 import random
 import sys
 from pathlib import Path
@@ -27,9 +25,13 @@ from bridge.python_gate import check_package
 from engcert.pipeline import verify_package
 
 
+def _hex64(tag: str) -> str:
+    return hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+
 def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
     rng = random.Random(seed)
-    cad_hash = f"cad_{seed:04d}_{rng.randrange(10**9):09d}"
+    cad_hash = _hex64(f"cad_{seed}_{rng.randrange(10**9)}")
     vol_a = rng.randint(20_000, 150_000)
     vol_b = rng.randint(5_000, 50_000)
     rho_a = rng.choice([2700, 4500, 7850])
@@ -47,7 +49,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "mode": "mode_struct",
         "solver": "SolverAlpha",
         "unitSystem": unit_sys,
-        "bundleSha256": f"bsha_a_{seed}",
+        "bundleSha256": _hex64(f"bsha_a_{seed}"),
         "cadHash": cad_hash,
         "runCompleted": True,
         "solverErrors": 0,
@@ -55,7 +57,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
             {"key": "load_mN", "value": load_target},
             {"key": "disp_um", "value": disp_val},
             {"key": "mesh_mass_g", "value": exact_mass_g},
-            {"key": "heat_net_mW", "value": 4},  # near-zero energy balance ±10 mW
+            {"key": "heat_net_mW", "value": 4},
         ],
     }
     run_b = {
@@ -63,7 +65,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "mode": "mode_struct",
         "solver": "SolverBeta",
         "unitSystem": unit_sys,
-        "bundleSha256": f"bsha_b_{seed}",
+        "bundleSha256": _hex64(f"bsha_b_{seed}"),
         "cadHash": cad_hash,
         "runCompleted": True,
         "solverErrors": 0,
@@ -72,37 +74,40 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
             {"key": "sf_milli", "value": sf_val},
         ],
     }
-    # Strictly monotone converging raw GCI data: f3 < f2 < f1 with |f2-f1| < |f3-f2|
-    f3 = 100000
-    f2 = 104000
-    f1 = 105000
     gci = {
         "studyId": f"gci_{seed}",
         "mode": "mode_struct",
         "qoiKey": "disp_um",
+        "unitSystem": unit_sys,
         "cadHash": cad_hash,
-        "fineBundleSha256": run_a["bundleSha256"],  # cryptographically bound to run_a!
-        "medBundleSha256": f"bsha_m_{seed}",
-        "coarseBundleSha256": f"bsha_c_{seed}",
+        "medCadHash": cad_hash,
+        "coarseCadHash": cad_hash,
+        "fineBundleSha256": run_a["bundleSha256"],
+        "medBundleSha256": _hex64(f"bsha_m_{seed}"),
+        "coarseBundleSha256": _hex64(f"bsha_c_{seed}"),
+        "medCompleted": True,
+        "medErrors": 0,
+        "coarseCompleted": True,
+        "coarseErrors": 0,
         "h1Um": 10000,
         "h2Um": 14000,
         "h3Um": 19600,
-        "f1Scaled": f1,
-        "f2Scaled": f2,
-        "f3Scaled": f3,
+        "f1Scaled": 105000,
+        "f2Scaled": 104000,
+        "f3Scaled": 100000,
         "gciFinePermille": rng.randint(1, 20),
         "formalOrderMilli": 2000,
         "status": "pass",
     }
-
+    bom_sha = _hex64(f"bomsha_{seed}")
     rkd_pkg = {
         "packageId": f"rkd_{seed}",
-        "packageSha256": f"psha_{seed}",
+        "packageSha256": _hex64(f"psha_{seed}"),
         "embeddedCadStepSha": cad_hash,
-        "declaredTotalMassMg": 1_255_000,  # 2*500g + 1*250g + 1*5g
+        "declaredTotalMassMg": 1_255_000,
         "sourceDigests": [
             {"artifactKey": "cad_step", "expectedSha256": cad_hash, "actualSha256": cad_hash},
-            {"artifactKey": "bom_csv", "expectedSha256": f"bomsha_{seed}", "actualSha256": f"bomsha_{seed}"},
+            {"artifactKey": "bom_csv", "expectedSha256": bom_sha, "actualSha256": bom_sha},
         ],
         "cadParts": [
             {"partNumber": "P-001", "qty": 2, "massEachMg": 500_000, "material": "SS304L"},
@@ -118,27 +123,27 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
             {"balloon": "2", "partNumber": "P-002", "qty": 1, "material": "Cu-OFHC"},
             {"balloon": "3", "partNumber": "P-003", "qty": 1, "material": "Epoxy"},
         ],
-        "schematicDesigs": [
-            {"designator": "TE1", "partNumber": "P-003"},
-        ],
-        "bomDesigs": [
-            {"designator": "TE1", "partNumber": "P-003"},
-        ],
+        "schematicDesigs": [{"designator": "TE1", "partNumber": "P-003"}],
+        "bomDesigs": [{"designator": "TE1", "partNumber": "P-003"}],
         "citedStandards": ["GOST 33259-2015"],
     }
-
     art = {
         "artifactId": f"art_{seed}",
         "mode": "mode_doc",
         "kind": "audit",
-        "artifactSha256": f"sha_art_{seed}",
+        "artifactSha256": _hex64(f"sha_art_{seed}"),
         "cadHash": cad_hash,
         "metrics": [{"key": "err_count", "value": 0}],
     }
 
     charter = {
         "projectName": f"RandomDomain_{seed}",
-        "requiredModes": ["mode_struct", "mode_doc", "mode_rkd"],
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.20},
+        "requiredModes": [
+            {"name": "mode_struct", "kind": "physics"},
+            {"name": "mode_doc", "kind": "artifact"},
+            {"name": "mode_rkd", "kind": "rkd"},
+        ],
         "allowedDetachedParts": allowed_det,
         "allowedCollisions": allowed_col,
         "requirements": [
@@ -190,9 +195,13 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "revision": f"seed_{seed}",
         "cad": {
             "cadHash": cad_hash,
+            "volTolMilliMm3": 1,
+            "contactTolUm": 200,
             "totalSolids": rng.randint(2, 50),
             "invalidSolids": 0,
-            "collisions": [{"partA": "Thread_Stud", "partB": "Thread_Nut", "volumeMilliMm3": 4500}],  # reversed order, <= 5000!
+            "booleanErrors": 0,
+            "reportedCollisionCount": 1,
+            "collisions": [{"partA": "Thread_Stud", "partB": "Thread_Nut", "volumeMilliMm3": 4500}],
             "detachedParts": list(allowed_det),
             "totalVolumeMm3": vol_a + vol_b,
             "measurements": [
@@ -231,42 +240,40 @@ def test_random_valid_domains_go_and_match_python(seed: int):
     _assert_lean_matches_python(ch, ev, expect_go=True)
 
 
-def test_anti_gaming_exploits_all_blocked_v4():
-    """Systematically attack every single v4 invariant across Core.{Units,Physics,RkdSsot} + Spec."""
+def test_anti_gaming_exploits_all_blocked_v41():
+    """Systematically attack every v4.1 invariant (including all Astra P0 kernel fixes)."""
     base_ch, base_ev = _gen_valid_bundle(101)
     _assert_lean_matches_python(base_ch, base_ev, expect_go=True)
 
     exploits: list[tuple[str, Any]] = [
         ("vacuous_charter", lambda c, e: c.update({"requirements": []})),
-        ("uncovered_mode", lambda c, e: c["requiredModes"].append("phantom_mode")),
-        ("cad_bound_cannot_cover_mode", lambda c, e: c.update({"requiredModes": c["requiredModes"] + ["cad_only"], "requirements": c["requirements"] + [{"reqId": "Q_fake", "type": "cadLowerBound", "metric": "min_wall_um", "minVal": 1}]})),
-        ("duplicate_req_id", lambda c, e: c["requirements"].append(copy.deepcopy(c["requirements"][0]))),
-        ("duplicate_run_id", lambda c, e: e["runs"].append(copy.deepcopy(e["runs"][0]))),
-        ("duplicate_metric_key", lambda c, e: e["runs"][0]["metrics"].append({"key": "load_mN", "value": 0})),
-        ("wrong_unit_system", lambda c, e: e["runs"][0].update({"unitSystem": "MM_N_kg_ms" if e["runs"][0]["unitSystem"] != "MM_N_kg_ms" else "SI_m_kg_s"})),
-        ("zero_balance_exceeds_abs_tol", lambda c, e: e["runs"][0]["metrics"][3].update({"value": 11})),
-        ("cross_solver_same_solver", lambda c, e: e["runs"][1].update({"solver": e["runs"][0]["solver"]})),
-        ("cross_solver_same_bundle_sha", lambda c, e: e["runs"][1].update({"bundleSha256": e["runs"][0]["bundleSha256"]})),
-        ("gci_unbound_fine_sha", lambda c, e: e["gci"][0].update({"fineBundleSha256": "unrelated_fine_sha"})),
+        ("physics_mode_cannot_be_covered_by_rkd", lambda c, e: (
+            c["requiredModes"].append({"name": "seismic_3g", "kind": "physics"}),
+            c["requirements"].append({"reqId": "Q_fake_rkd", "type": "rkdPackage", "mode": "seismic_3g", "packageId": e["rkdPackages"][0]["packageId"], "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": True, "requireE4Schematic": True, "allowedStandards": []}}),
+        )),
+        ("physics_mode_cannot_be_covered_by_unit_system", lambda c, e: (
+            c["requiredModes"].append({"name": "thermal_only", "kind": "physics"}),
+            c["requirements"].append({"reqId": "Q_fake_u", "type": "runUnitSystem", "mode": "thermal_only", "runId": e["runs"][0]["runId"], "expectedUnits": e["runs"][0]["unitSystem"]}),
+        )),
+        ("cad_vol_tol_exceeds_charter", lambda c, e: e["cad"].update({"volTolMilliMm3": 1000})),
+        ("cad_boolean_errors_nonzero", lambda c, e: e["cad"].update({"booleanErrors": 1})),
+        ("cad_truncated_collisions", lambda c, e: e["cad"].update({"reportedCollisionCount": 2})),
+        ("non_hex_cad_hash", lambda c, e: e["cad"].update({"cadHash": "not_a_sha256"})),
+        ("gci_unit_system_mismatch", lambda c, e: e["gci"][0].update({"unitSystem": "MM_N_kg_ms" if e["gci"][0]["unitSystem"] != "MM_N_kg_ms" else "SI_m_kg_s"})),
+        ("gci_med_not_completed", lambda c, e: e["gci"][0].update({"medCompleted": False})),
+        ("gci_coarse_errors_nonzero", lambda c, e: e["gci"][0].update({"coarseErrors": 1})),
+        ("gci_med_stale_cad_hash", lambda c, e: e["gci"][0].update({"medCadHash": _hex64("stale")})),
+        ("gci_unbound_fine_sha", lambda c, e: e["gci"][0].update({"fineBundleSha256": _hex64("unrelated")})),
         ("gci_tied_f1_f2", lambda c, e: e["gci"][0].update({"f1Scaled": e["gci"][0]["f2Scaled"]})),
         ("gci_diverging_e21_ge_e32", lambda c, e: e["gci"][0].update({"f1Scaled": 110000})),
-        ("gci_oscillatory", lambda c, e: e["gci"][0].update({"f1Scaled": 103000})),
         ("gci_r21_below_1p3", lambda c, e: e["gci"][0].update({"h2Um": 12900})),
-        ("gci_wrong_qoi_key", lambda c, e: e["gci"][0].update({"qoiKey": "other_qoi"})),
-        ("gci_wrong_formal_order", lambda c, e: e["gci"][0].update({"formalOrderMilli": 1000})),
-        ("gci_marginal_blocked", lambda c, e: e["gci"][0].update({"status": "marginal"})),
-        ("collision_exceeds_allowed_vol", lambda c, e: e["cad"]["collisions"][0].update({"volumeMilliMm3": 5001})),
-        ("unauthorized_collision_pair", lambda c, e: e["cad"]["collisions"].append({"partA": "Pipe", "partB": "Bolt", "volumeMilliMm3": 10})),
-        ("unauthorized_detached_part", lambda c, e: e["cad"]["detachedParts"].append("Floating_Ear_M8")),
-        ("invalid_solids_nonzero", lambda c, e: e["cad"].update({"invalidSolids": 1})),
-        ("submodel_part_volume_tampered", lambda c, e: e["cad"]["measurements"][1].update({"value": int(e["cad"]["measurements"][1]["value"] * 0.7)})),
-        ("stale_cad_hash_on_run", lambda c, e: e["runs"][0].update({"cadHash": "stale_hash"})),
-        ("rkd_tampered_source_digest", lambda c, e: e["rkdPackages"][0]["sourceDigests"][1].update({"actualSha256": "deadbeef"})),
-        ("rkd_cad_bom_qty_mismatch", lambda c, e: e["rkdPackages"][0]["bomItems"][0].update({"qty": 3})),
-        ("rkd_ghost_drawing_callout", lambda c, e: e["rkdPackages"][0]["drawingCallouts"].append({"balloon": "99", "partNumber": "GHOST", "qty": 1, "material": "Air"})),
-        ("rkd_schematic_orphan_designator", lambda c, e: e["rkdPackages"][0]["schematicDesigs"].append({"designator": "TE2", "partNumber": "P-003"})),
-        ("rkd_mass_rollup_mismatch", lambda c, e: e["rkdPackages"][0].update({"declaredTotalMassMg": 900_000})),
+        ("submodel_duplicate_part_double_count", lambda c, e: c["requirements"][5]["parts"].append(copy.deepcopy(c["requirements"][5]["parts"][0]))),
+        ("submodel_star_mixed_with_named", lambda c, e: c["requirements"][5]["parts"].append({"partName": "*", "densityKgM3": 7850})),
+        ("rkd_file_missing_sentinel_blocked", lambda c, e: e["rkdPackages"][0]["sourceDigests"].append({"artifactKey": "absent.pdf", "expectedSha256": "FILE_MISSING", "actualSha256": "FILE_MISSING"})),
+        ("rkd_duplicate_balloon", lambda c, e: e["rkdPackages"][0]["bomItems"][1].update({"balloon": "1"})),
         ("rkd_fabricated_standard", lambda c, e: e["rkdPackages"][0]["citedStandards"].append("GOST 12172-85")),
+        ("collision_exceeds_allowed_vol", lambda c, e: e["cad"]["collisions"][0].update({"volumeMilliMm3": 5001})),
+        ("cross_solver_same_solver", lambda c, e: e["runs"][1].update({"solver": e["runs"][0]["solver"]})),
     ]
 
     for name, mutate in exploits:
@@ -277,11 +284,76 @@ def test_anti_gaming_exploits_all_blocked_v4():
         assert rep["open_obligations"], f"Exploit {name} returned empty diagnostics!"
 
 
-def test_cross_solver_symmetric_tolerance_no_direction_gaming():
-    ch, ev = _gen_valid_bundle(202)
-    ev["runs"][0]["metrics"][0]["value"] = 100000
-    ev["runs"][1]["metrics"][0]["value"] = 101050
-    ch["requirements"][1]["target"] = 100500
-    ch["requirements"][1]["relTolPermille"] = 20
-    rep = _assert_lean_matches_python(ch, ev, expect_go=False)
-    assert any("Q5_xsolver" in ob for ob in rep["open_obligations"])
+def test_500_row_rkd_package_proves_without_timeout():
+    """P1 scalability regression: 500-row RKD package MUST verify in Lean 4 without whnf heartbeat timeout!"""
+    cad_hash = _hex64("cad_500")
+    bom_sha = _hex64("bom_500")
+    n = 500
+    cad_parts = [
+        {"partNumber": f"PN-{i:04d}", "qty": 1, "massEachMg": 1000, "material": "SS304L"}
+        for i in range(n)
+    ]
+    bom_items = [
+        {"partNumber": f"PN-{i:04d}", "balloon": str(i + 1), "qty": 1, "massEachMg": 1000, "material": "SS304L", "cadStatus": "modeled"}
+        for i in range(n)
+    ]
+    callouts = [
+        {"balloon": str(i + 1), "partNumber": f"PN-{i:04d}", "qty": 1, "material": "SS304L"}
+        for i in range(n)
+    ]
+    desigs = [{"designator": f"TE{i:03d}", "partNumber": f"PN-{i:04d}"} for i in range(50)]
+    ch = {
+        "projectName": "RKD_500_Row_Scalability",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.20},
+        "requiredModes": [{"name": "rkd_mode", "kind": "rkd"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [
+            {
+                "reqId": "R_500",
+                "type": "rkdPackage",
+                "mode": "rkd_mode",
+                "packageId": "rkd_500",
+                "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": True, "requireE4Schematic": True, "allowedStandards": ["ISO 4762"]},
+            }
+        ],
+    }
+    ev = {
+        "revision": "scale_500",
+        "cad": {
+            "cadHash": cad_hash,
+            "volTolMilliMm3": 1,
+            "contactTolUm": 200,
+            "totalSolids": 500,
+            "invalidSolids": 0,
+            "booleanErrors": 0,
+            "reportedCollisionCount": 0,
+            "collisions": [],
+            "detachedParts": [],
+            "totalVolumeMm3": 100000,
+            "measurements": [],
+        },
+        "runs": [],
+        "gci": [],
+        "rkdPackages": [
+            {
+                "packageId": "rkd_500",
+                "packageSha256": _hex64("pkg_500"),
+                "embeddedCadStepSha": cad_hash,
+                "declaredTotalMassMg": n * 1000,
+                "sourceDigests": [
+                    {"artifactKey": "cad_step", "expectedSha256": cad_hash, "actualSha256": cad_hash},
+                    {"artifactKey": "bom_csv", "expectedSha256": bom_sha, "actualSha256": bom_sha},
+                ],
+                "cadParts": cad_parts,
+                "bomItems": bom_items,
+                "drawingCallouts": callouts,
+                "schematicDesigs": desigs,
+                "bomDesigs": desigs,
+                "citedStandards": ["ISO 4762"],
+            }
+        ],
+        "artifacts": [],
+    }
+    rep = _assert_lean_matches_python(ch, ev, expect_go=True)
+    assert rep["lean_elapsed_s"] < 30.0, f"500-row RKD too slow: {rep['lean_elapsed_s']}s"

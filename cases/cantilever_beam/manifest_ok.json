@@ -1,9 +1,7 @@
 {
   "revision": "Rev A (500 N nominal, live gmsh+ccx)",
   "geometry": {
-    "stepPath": "../../examples/cantilever_beam/beam_200x20x10.step",
-    "volTolMm3": 0.001,
-    "contactTolMm": 0.2
+    "stepPath": "../../examples/cantilever_beam/beam_200x20x10.step"
   },
   "runs": [
     {
@@ -31,7 +29,9 @@
       "finePath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
       "medPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
       "coarsePath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
-      "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json"
+      "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json",
+      "medMeshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium_mesh_manifest.json",
+      "coarseMeshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse_mesh_manifest.json"
     }
   ],
   "rkdPackages": [],

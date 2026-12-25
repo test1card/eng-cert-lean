@@ -1,17 +1,24 @@
 /-
-  EngCert.Core.Physics — Non-trivial physical & numerical verification predicates in Lean 4.
+  EngCert.Core.Physics — Physical & numerical verification predicates + strict digest validation in Lean 4.
 
-  Moves real engineering math INTO the Lean kernel (replacing Python "trust-me" booleans):
-    1. Combined absolute + relative parity (`absOrRelWithin`) — safe for zero-balance equations (sum Q = 0).
-    2. Multi-material submodel mass rollup (`∑ V_i * rho_i` in exact integer micro-grams vs solver mesh mass).
-    3. Raw-data ASME V&V 20 / Roache-Celik GCI verification on `(h1, h2, h3, f1, f2, f3)`:
-       - Proves refinement ratios r21 >= 1.3 and r32 >= 1.3 directly from raw `h_i`,
-       - Proves strict monotonic convergence `(f2-f1)*(f3-f2) > 0 ∧ |f2-f1| < |f3-f2|` directly from raw `f_i`,
-       - Binds `fineBundleSha256` to the qualified `SolverRun.bundleSha256` and freezes `qoiKey` in Charter.
+  Includes:
+    1. Strict 64-hex SHA-256 format validation (`isValidSha256Hex`) — blocks sentinel strings like "FILE_MISSING".
+    2. Combined absolute + relative parity (`absOrRelWithin`) — safe for zero-balance equations (sum Q = 0).
+    3. Multi-material submodel mass rollup (`∑ V_i * rho_i` in exact integer micro-grams vs solver mesh mass).
+    4. Raw-data ASME V&V 20 / Roache-Celik GCI verification on `(h1, h2, h3, f1, f2, f3)` with
+       full 3-grid health (`med`/`coarse` completion, errors, CAD hash) and `unitSystem` lock.
 -/
 import EngCert.Core.Units
 
 namespace EngCert.Core
+
+/-- Check whether a single character is an ASCII hexadecimal digit. -/
+def isHexChar (c : Char) : Bool :=
+  ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+
+/-- Strict 64-character hexadecimal SHA-256 validator (rejects empty strings and sentinels like "FILE_MISSING"). -/
+def isValidSha256Hex (s : String) : Bool :=
+  s.length == 64 && s.toList.all isHexChar
 
 /-- Exact integer relative tolerance: |measured - target| / |target| <= tolPermille / 1000. -/
 def relWithinPermille (measured target : Int) (tolPermille : Nat) : Prop :=
@@ -62,24 +69,31 @@ inductive GciStatus where
   | reject
   deriving Repr, DecidableEq
 
-/-- Raw 3-mesh GCI data extracted directly from 3 distinct solver run bundles. -/
+/-- Raw 3-mesh GCI data extracted from 3 distinct, independently verified solver run bundles. -/
 structure GciRawStudy where
-  studyId          : String
-  mode             : String
-  qoiKey           : String
-  cadHash          : String
-  fineBundleSha256 : String
-  medBundleSha256  : String
+  studyId            : String
+  mode               : String
+  qoiKey             : String
+  unitSystem         : UnitSystem
+  cadHash            : String    -- fine mesh verified STEP SHA-256
+  medCadHash         : String    -- medium mesh verified STEP SHA-256
+  coarseCadHash      : String    -- coarse mesh verified STEP SHA-256
+  fineBundleSha256   : String
+  medBundleSha256    : String
   coarseBundleSha256 : String
-  h1Um             : Nat    -- finest mesh characteristic size (um, > 0)
-  h2Um             : Nat    -- medium mesh characteristic size (um, >= 1.3 * h1)
-  h3Um             : Nat    -- coarse mesh characteristic size (um, >= 1.3 * h2)
-  f1Scaled         : Int    -- finest QoI in fixed-point integer units
-  f2Scaled         : Int    -- medium QoI in same units
-  f3Scaled         : Int    -- coarse QoI in same units
-  gciFinePermille  : Nat    -- conservative ceiling of GCI_fine in permille (10 = 1.0%)
-  formalOrderMilli : Nat    -- formal order used for corroboration (e.g. 2000 = 2.0, 3000 = 3.0)
-  status           : GciStatus
+  medCompleted       : Bool
+  medErrors          : Nat
+  coarseCompleted    : Bool
+  coarseErrors       : Nat
+  h1Um               : Nat       -- finest mesh characteristic size (um, > 0)
+  h2Um               : Nat       -- medium mesh characteristic size (um, >= 1.3 * h1)
+  h3Um               : Nat       -- coarse mesh characteristic size (um, >= 1.3 * h2)
+  f1Scaled           : Int       -- finest QoI in fixed-point integer units
+  f2Scaled           : Int       -- medium QoI in same units
+  f3Scaled           : Int       -- coarse QoI in same units
+  gciFinePermille    : Nat       -- conservative ceiling of GCI_fine in permille (10 = 1.0%)
+  formalOrderMilli   : Nat       -- formal order used for corroboration (e.g. 2000 = 2.0, 3000 = 3.0)
+  status             : GciStatus
   deriving Repr, DecidableEq
 
 def GciStatusAllowed (allowMarginal : Bool) (st : GciStatus) : Prop :=

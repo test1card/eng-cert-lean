@@ -1,11 +1,16 @@
 {
-  "schema": "engcert.mesh_manifest.v1",
+  "schema": "engcert.run_manifest.v4.1",
   "mesher": "gmsh",
+  "solver": "CalculiX",
   "lc_mm": 3.4,
   "nodes": 10706,
   "elements_c3d10": 5921,
   "step_file": "beam_200x20x10.step",
-  "step_sha256": "e8a03f4bb5c310caa3acfc8670a1791621eddafec714db2cb67d63b313969731",
+  "step_sha256": "aefad9f3eb236eb23641d4090cc6cd828a838f2d7b3efeb516f306cf394fa055",
   "inp_file": "beam_static_overloaded.inp",
-  "inp_sha256": "bd38ab6a5f5fa6fcc0e16812741083fb2731cd6c41374c640c8d1858f0a2e7fb"
+  "inp_sha256": "bd38ab6a5f5fa6fcc0e16812741083fb2731cd6c41374c640c8d1858f0a2e7fb",
+  "dat_file": "beam_static_overloaded.dat",
+  "dat_sha256": "946882713fa4768eacd2b2ef7846902cbd180d400b8e24ab39ff27a080bda3fd",
+  "sta_sha256": "01e324ec0ea28f4d1fd7f5e2da1277af53812b873e218be1604c17a4c8e4990d",
+  "log_sha256": "5b8ef2591d5cb9ec3e12f1a6e571d9dfd59a06e3bf0ca5904a5d8312af2bc0bb"
 }

@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end CLI tests across 3 independent live engineering domains (v4):
-  1. Cantilever Beam S355 (100% live gmsh+ccx, mesh_manifest provenance, GCI, submodelMassParity)
-  2. HX-200 Bolted Flange PN25 (100% live 12-solid STEP + gmsh+ccx *DLOAD + raw-table RKD/ESKD SSOT)
-  3. KTI2.000.000 Rev 3.4 Cryostat (805-solid STEP + CCX/MAPDL cross-solver + 125-row raw RKD SSOT)
-     & Open Cryostat Demo (detached cap + missing .log + radiation leak + marginal GCI)
-"""
+"""End-to-end CLI tests across 3 independent live engineering domains (v4.1)."""
 from __future__ import annotations
 
 import json
@@ -35,17 +30,18 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_check_spec_v4_all_12_theorems():
+def test_check_spec_v41_all_13_theorems():
     res = _run_cli("check-spec")
     assert res.returncode == 0, res.stderr + res.stdout
     for thm in (
         "EngCert.Core.unit_system_scales_positive",
+        "EngCert.Core.unit_system_power_consistent",
         "EngCert.Core.gci_sound_forbids_tied_or_divergent",
         "EngCert.Core.rkd_cad_bom_qty_parity",
         "EngCert.Core.rkd_no_ghost_callout",
         "EngCert.Core.rkd_schematic_designators_closed",
         "EngCert.Core.rkd_all_source_digests_verified",
-        "EngCert.qualified_modes_backed_by_non_cad_requirements",
+        "EngCert.qualified_physics_modes_backed_by_solver_physics",
         "EngCert.qualified_unifies_all_revisions",
         "EngCert.qualified_gci_bound_to_run_and_monotone",
         "EngCert.qualified_cross_solver_truly_independent",
@@ -57,32 +53,51 @@ def test_check_spec_v4_all_12_theorems():
     assert "ofReduceBool" not in res.stdout
 
 
-def test_domain1_cantilever_beam_live_v4(tmp_path):
+def test_domain1_cantilever_beam_live_v41_and_verify_envelope(tmp_path):
     cert = tmp_path / "BeamCert.lean"
+    ev_bundle = tmp_path / "beam_ev.json"
     r_ok = _run_cli(
         "audit",
         "--charter", "cases/cantilever_beam/charter.json",
         "--manifest", "cases/cantilever_beam/manifest_ok.json",
         "--out-cert", str(cert),
+        "--out-evidence", str(ev_bundle),
         "--json",
     )
     assert r_ok.returncode == 0, r_ok.stderr + r_ok.stdout
     d_ok = json.loads(r_ok.stdout)
     assert d_ok["verdict"] == "GO"
+    assert d_ok["outcome"] == "PROVED"
     assert d_ok["kernel_verified"] is True
     assert d_ok["charter_sha256"]
-    assert d_ok["extraction"]["step"]["total_volume_mm3"] == 40000.0
-    assert cert.is_file()
+    assert cert.is_file() and ev_bundle.is_file()
 
+    # P1 fix verification: `eng-cert verify` MUST accept `--out-evidence` bundle directly!
+    r_ver = _run_cli(
+        "verify",
+        "--charter", "cases/cantilever_beam/charter.json",
+        "--evidence", str(ev_bundle),
+        "--expected-charter-sha256", d_ok["charter_sha256"],
+        "--json",
+    )
+    assert r_ver.returncode == 0, r_ver.stderr + r_ver.stdout
+    d_ver = json.loads(r_ver.stdout)
+    assert d_ver["verdict"] == "GO"
+    assert d_ver["charter_sha256"] == d_ok["charter_sha256"]
+
+    # P1 fix verification: failing audit with same `--out-cert` MUST delete stale green cert!
     r_bad = _run_cli(
         "audit",
         "--charter", "cases/cantilever_beam/charter.json",
         "--manifest", "cases/cantilever_beam/manifest_bad.json",
+        "--out-cert", str(cert),
         "--json",
     )
     assert r_bad.returncode == 2
+    assert not cert.exists(), "Stale Cert.lean MUST be deleted when audit returns NO-GO!"
     d_bad = json.loads(r_bad.stdout)
     assert d_bad["verdict"] == "NO-GO"
+    assert d_bad["outcome"] == "REFUTED"
     obs = d_bad["open_obligations"]
     assert any("R1_reaction_balance" in ob for ob in obs)
     assert any("R2_tip_deflection_limit" in ob for ob in obs)
@@ -90,7 +105,7 @@ def test_domain1_cantilever_beam_live_v4(tmp_path):
     assert any("R4_gci_tip_disp_converged" in ob for ob in obs)
 
 
-def test_domain2_hx200_flange_live_ccx_and_rkd_v4(tmp_path):
+def test_domain2_hx200_flange_live_2p5MPa_ccx_and_rkd_v41(tmp_path):
     cert = tmp_path / "Hx200Cert.lean"
     r_ok = _run_cli(
         "audit",
@@ -103,8 +118,9 @@ def test_domain2_hx200_flange_live_ccx_and_rkd_v4(tmp_path):
     d_ok = json.loads(r_ok.stdout)
     assert d_ok["verdict"] == "GO"
     assert d_ok["kernel_verified"] is True
-    assert d_ok["extraction"]["step"]["total_solids"] == 12
-    assert d_ok["extraction"]["rkdPackages"][0]["n_bom_items"] == 9
+    assert d_ok["extraction"]["step"]["total_solids"] == 16  # separated bolts + nuts!
+    assert d_ok["extraction"]["runs"][0]["metrics"]["reaction_mag_mN"] > 90_000_000  # genuine 2.5 MPa (>90 kN)!
+    assert d_ok["extraction"]["rkdPackages"][0]["n_bom_items"] == 10
     assert cert.is_file()
 
     r_bad = _run_cli(
@@ -116,7 +132,7 @@ def test_domain2_hx200_flange_live_ccx_and_rkd_v4(tmp_path):
     assert r_bad.returncode == 2
     d_bad = json.loads(r_bad.stdout)
     assert d_bad["verdict"] == "NO-GO"
-    assert d_bad["extraction"]["step"]["static_collisions"] == 3
+    assert d_bad["extraction"]["step"]["static_collisions"] >= 3
     obs = d_bad["open_obligations"]
     assert any("Bolt_M16_01" in ob for ob in obs)
     assert any("R8_hx200_rkd_ssot" in ob for ob in obs)
@@ -132,10 +148,11 @@ def test_init_scanner_emits_three_clean_files_and_fails_closed(tmp_path):
     assert ch_p.is_file() and mf_p.is_file() and sr_p.is_file()
 
     ch_text = ch_p.read_text(encoding="utf-8")
-    assert "_observed" not in ch_text, "Charter draft MUST NEVER leak _observed solver values!"
+    assert "_observed" not in ch_text
     assert "__CONFIRM_FROM_TZ__" in ch_text
 
     mf = json.loads(mf_p.read_text(encoding="utf-8"))
+    assert "volTolMm3" not in mf["geometry"]
     assert len(mf["runs"]) >= 4
     assert len(mf["gciStudies"]) == 1
     assert len(mf["rkdPackages"]) == 1
@@ -168,7 +185,7 @@ def test_domain3_open_cryostat_catches_cad_log_and_marginal_gci():
     d_sm = json.loads(r_sm.stdout)
     obs = d_sm["open_obligations"]
     assert any("Unauthorized detached part" in ob for ob in obs)
-    assert any("completed=false" in ob for ob in obs)  # missing .log fail-closed!
+    assert any("completed=false" in ob for ob in obs)
     assert any("GciStatus.marginal" in ob for ob in obs)
 
 

@@ -1,8 +1,10 @@
 {
-  "schema": "engcert.provenance_manifest.v1",
+  "schema": "engcert.provenance_manifest.v4.1",
   "runId": "s1_flange_thermal",
   "step_file": "kti2_full_assembly.step",
   "step_sha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
   "solver_file": "s1_45k_worst_aged_17p0W.dat",
-  "solver_sha256": "530c124892a4d5b4002e22f2b778f29aceeca652de99bb6487aa5e4be197cfdd"
+  "solver_sha256": "530c124892a4d5b4002e22f2b778f29aceeca652de99bb6487aa5e4be197cfdd",
+  "inp_file": "s1_45k_worst_aged_17p0W.inp",
+  "inp_sha256": "374e80c7bd61a8e3568ef15dd2b2b220d7bad4e4d5153a0caf0d275ff084a47a"
 }

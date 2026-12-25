@@ -1,9 +1,7 @@
 {
   "revision": "HX-200 Draft A (bolt collision + stale STEP hash across FEM & RKD)",
   "geometry": {
-    "stepPath": "../../examples/hx200_flange/hx200_draft_a.step",
-    "volTolMm3": 0.001,
-    "contactTolMm": 0.2
+    "stepPath": "../../examples/hx200_flange/hx200_draft_a.step"
   },
   "runs": [
     {
@@ -31,7 +29,9 @@
       "finePath": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine.dat",
       "medPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_medium.dat",
       "coarsePath": "../../examples/hx200_flange/raw_ccx/hx200_cover_coarse.dat",
-      "meshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine_mesh_manifest.json"
+      "meshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine_mesh_manifest.json",
+      "medMeshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_medium_mesh_manifest.json",
+      "coarseMeshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_coarse_mesh_manifest.json"
     }
   ],
   "rkdPackages": [

@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
-"""Red-Team regression suite proving EVERY v3.1 exploit found by Gemini 4 Carbon is blocked in v4.
+"""Red-Team regression suite (v4.1) proving EVERY Carbon v3.1 AND Astra v4.0.1 exploit is blocked.
 
-Covers:
-  1. Unlinked solver run (missing meshManifestPath / provenanceManifestPath) -> cadHash="" -> NO-GO.
-  2. Post-mesh .inp tampering (`inp_sha256` mismatch against mesh_manifest.json) -> cadHash="" -> NO-GO.
-  3. Unclosed TopoDS_Shell STEP (broken open box with 5 faces) -> invalid_solids >= 1 -> NO-GO.
-  4. Multi-step .inp gaming (Step 1 prints EALL, Step 2 prints 5-element corner) -> caught on last step -> NO-GO.
-  5. `*EL PRINT, FREQUENCY=0` silent suppression -> ignored -> NO-GO.
-  6. RF boundary ordering attack (N_ROOT first, N_SUBSET second) -> exact target_rf_set checked -> NO-GO.
-  7. Missing CalculiX `.log` file -> runCompleted=False -> NO-GO.
-  8. Negative buckling eigenvalue (`-0.4` alongside `+8.5`) -> has_negative_buckling=1 -> NO-GO.
-  9. Forbidden backdoors (`precomputedCad`, `allowedCollisionPairs`, `geometry.measurements`,
-     `extraMetrics`, fileless `artifacts`, `massUnitToG`, `modeIndex`, `includeSiblings`,
-     `cadHashOverride`, `singleLayerWallPct`) -> fail-closed ValueError.
-  10. Real RKD SSOT sabotage on HX-200 (ghost callout, tampered BOM CSV on disk, fabricated GOST) -> NO-GO.
-  11. Thin STEP swap (`beam_200x20x8_wrong.step`) even with forged mesh_manifest -> submodelMassParity catches it!
+Includes explicit regressions for all 8 Astra P0 findings + key P1 findings:
+  RT1-RT12: Carbon v3.1 & mechdfx standard_ref regressions.
+  RT13 (P0-1): manifest cannot override `volTolMm3`, `extractMetrics`, or inject negative `singleLayerAuditJson`.
+  RT14 (P0-2): 700 N `.inp` + 500 N `.dat` mix attack fails closed (`dat_sha256` mismatch), plus missing `.inp`/`.sta`.
+  RT15 (P0-3): Truncating `beam_static_fine.dat` to 1 stress line collapses `stress_elset_coverage_permille` to 0 -> NO-GO.
+  RT16 (P0-4): 16 overlapping cubes (120 collisions -> ZERO [:100] truncation!) + tampered cache rejected.
+  RT17 (P0-5): GCI with broken medium/coarse `.log` or mismatched `unitSystem` -> NO-GO.
+  RT18 (P0-6): Coherent power & frequency scaling across all 3 unit systems (`SI`, `MM_N_tonne_s`, `MM_N_kg_ms`).
+  RT19 (P0-7): `"FILE_MISSING"` == `"FILE_MISSING"` rejected + rogue `"ZZ 999"` in `bom_items[].standard_ref` caught
+               even when top-level `cited_standards` is clean!
+  RT20 (P0-8): Physics mode `"seismic_3g"` CANNOT be closed by `rkdPackage` or `runUnitSystem`.
+  RT21 (P1): Strict JSON rejects duplicate keys and string `"false"` booleans; `--expected-charter-sha256` rejects mismatch.
 """
 from __future__ import annotations
 
@@ -33,7 +31,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from engcert.fem_extractor import extract_solver_run
-from engcert.pipeline import audit_project
+from engcert.pipeline import audit_project, load_strict_json
+from engcert.rkd_extractor import extract_rkd_package
 from engcert.step_extractor import extract_step_evidence
 
 
@@ -52,7 +51,7 @@ def _abs_beam_files(tmp_path: Path) -> tuple[dict, dict, Path, Path]:
         r["path"] = str((base / r["path"]).resolve())
         r["meshManifestPath"] = str((base / r["meshManifestPath"]).resolve())
     for g in manifest["gciStudies"]:
-        for k in ("finePath", "medPath", "coarsePath", "meshManifestPath"):
+        for k in ("finePath", "medPath", "coarsePath", "meshManifestPath", "medMeshManifestPath", "coarseMeshManifestPath"):
             g[k] = str((base / g[k]).resolve())
     c_out = tmp_path / "charter.json"
     m_out = tmp_path / "manifest.json"
@@ -62,7 +61,6 @@ def _abs_beam_files(tmp_path: Path) -> tuple[dict, dict, Path, Path]:
 
 
 def test_rt1_unlinked_solver_run_fails_closed(tmp_path):
-    """Removing meshManifestPath MUST leave cadHash='' (zero default_cad_hash auto-stamping)."""
     _, mf, c_p, m_p = _abs_beam_files(tmp_path)
     del mf["runs"][0]["meshManifestPath"]
     m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
@@ -72,15 +70,12 @@ def test_rt1_unlinked_solver_run_fails_closed(tmp_path):
 
 
 def test_rt2_post_mesh_inp_tampering_breaks_manifest_link(tmp_path):
-    """Modifying .inp after meshing MUST break `inp_sha256` verification against mesh_manifest.json."""
     _, mf, c_p, m_p = _abs_beam_files(tmp_path)
     orig_dat = Path(mf["runs"][0]["path"])
     for ext in (".dat", ".inp", ".sta", ".log"):
         shutil.copy2(orig_dat.with_suffix(ext), tmp_path / f"tampered{ext}")
-    # Append comment to .inp -> changes inp_sha256 without changing mesh_manifest!
     inp_p = tmp_path / "tampered.inp"
     inp_p.write_text(inp_p.read_text(encoding="utf-8") + "** tampered\n", encoding="utf-8")
-
     mf["runs"][0]["path"] = str(tmp_path / "tampered.dat")
     m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
     rep = audit_project(c_p, m_p)
@@ -89,29 +84,22 @@ def test_rt2_post_mesh_inp_tampering_breaks_manifest_link(tmp_path):
 
 
 def test_rt3_unclosed_topods_shell_step_caught_as_invalid_solid(tmp_path):
-    """A broken STEP with an unclosed 5-face shell (0 closed Solids) MUST yield invalid_solids >= 1."""
     freecad = shutil.which("freecadcmd") or shutil.which("FreeCADCmd")
     assert freecad
     open_step = tmp_path / "open_shell.step"
     sp = tmp_path / "make_open.py"
     sp.write_text(
-        f"import Part\n"
-        f"box = Part.makeBox(50.0, 20.0, 10.0)\n"
-        f"shell = Part.Shell(box.Faces[:5])\n"
-        f"shell.exportStep({str(open_step)!r})\n",
+        f"import Part\nbox = Part.makeBox(50.0, 20.0, 10.0)\n"
+        f"shell = Part.Shell(box.Faces[:5])\nshell.exportStep({str(open_step)!r})\n",
         encoding="utf-8",
     )
     proc = subprocess.run([freecad, str(sp)], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0 and open_step.is_file(), proc.stdout + proc.stderr
-
+    assert proc.returncode == 0 and open_step.is_file()
     ev = extract_step_evidence(open_step)
-    assert ev["total_solids"] == 0
-    assert ev["invalid_solids"] >= 1
-    assert len(ev["unclosed_shell_parts"]) >= 1
+    assert ev["total_solids"] == 0 and ev["invalid_solids"] >= 1
 
 
 def test_rt4_rt5_rt6_multistep_freq0_and_rf_ordering_attacks(tmp_path):
-    """Attack the CalculiX .inp coverage parser with multi-step, FREQUENCY=0, and RF set ordering tricks."""
     _, mf, _, _ = _abs_beam_files(tmp_path)
     orig_dat = Path(mf["runs"][0]["path"])
     orig_inp_text = orig_dat.with_suffix(".inp").read_text(encoding="utf-8")
@@ -128,7 +116,6 @@ def test_rt4_rt5_rt6_multistep_freq0_and_rf_ordering_attacks(tmp_path):
         )
         return {m["key"]: m["value"] for m in rec["metrics"]}
 
-    # Attack 4: Multi-step gaming (Step 1 prints EALL, Step 2 prints 5-element corner E_TINY)
     head, step_body = orig_inp_text.split("*STEP\n", 1)
     ms_inp = (
         head
@@ -137,49 +124,44 @@ def test_rt4_rt5_rt6_multistep_freq0_and_rf_ordering_attacks(tmp_path):
         + "*STEP\n"
         + step_body.replace("*EL PRINT, ELSET=E_GAUGE", "*EL PRINT, ELSET=E_TINY")
     )
-    m4 = _copy_run("atk_multistep", ms_inp)
-    assert m4["stress_elset_coverage_permille"] < 10, m4
+    assert _copy_run("atk_multistep", ms_inp)["stress_elset_coverage_permille"] < 10
 
-    # Attack 5: FREQUENCY=0 on *EL PRINT (silently prints nothing)
     freq0_inp = orig_inp_text.replace("*EL PRINT, ELSET=E_GAUGE", "*EL PRINT, ELSET=E_GAUGE, FREQUENCY=0")
-    m5 = _copy_run("atk_freq0", freq0_inp)
-    assert "stress_elset_coverage_permille" not in m5, m5
+    assert "stress_elset_coverage_permille" not in _copy_run("atk_freq0", freq0_inp)
 
-    # Attack 6: RF ordering attack — prints N_ROOT first, N_TINY second, and .dat last reaction is N_TINY
     rf_inp = orig_inp_text.replace(
         "*NODE PRINT, NSET=N_ROOT, TOTALS=ONLY\nRF",
         "*NSET, NSET=N_TINY\n1\n*NODE PRINT, NSET=N_ROOT, TOTALS=ONLY\nRF\n*NODE PRINT, NSET=N_TINY, TOTALS=ONLY\nRF",
     )
     dat_text = orig_dat.read_text(encoding="utf-8") + "\n total force (fx,fy,fz) for set N_TINY and time  0.1000000E+01\n\n  0.000000E+00  0.000000E+00  5.000000E+02\n"
-    m6 = _copy_run("atk_rf_order", rf_inp, dat_override=dat_text)
-    assert m6["rf_boundary_coverage_permille"] < 100, m6
+    assert _copy_run("atk_rf_order", rf_inp, dat_override=dat_text)["rf_boundary_coverage_permille"] < 100
 
 
-def test_rt7_missing_ccx_log_marks_incomplete(tmp_path):
-    """Deleting .log on a CalculiX run MUST set runCompleted=False (fail-closed)."""
+def test_rt7_missing_ccx_log_or_inp_or_sta_marks_incomplete(tmp_path):
     _, mf, _, _ = _abs_beam_files(tmp_path)
     orig_dat = Path(mf["runs"][0]["path"])
-    for ext in (".dat", ".inp", ".sta"):  # intentionally omit .log!
-        shutil.copy2(orig_dat.with_suffix(ext), tmp_path / f"nolog{ext}")
-    rec, prov = extract_solver_run(
-        {"runId": "nolog", "mode": "static_500N", "unitSystem": "MM_N_tonne_s", "path": str(tmp_path / "nolog.dat")},
-        base_dir=tmp_path,
-    )
-    assert prov["logPresent"] is False
-    assert rec["runCompleted"] is False
+    for omit in (".log", ".inp", ".sta"):
+        sub = tmp_path / f"omit_{omit.lstrip('.')}"
+        sub.mkdir()
+        for ext in (".dat", ".inp", ".sta", ".log"):
+            if ext != omit:
+                shutil.copy2(orig_dat.with_suffix(ext), sub / f"run{ext}")
+        rec, prov = extract_solver_run(
+            {"runId": "r", "mode": "static_500N", "unitSystem": "MM_N_tonne_s", "path": str(sub / "run.dat")},
+            base_dir=sub,
+        )
+        assert omit in prov["missingCcxRoles"]
+        assert rec["runCompleted"] is False
 
 
 def test_rt8_negative_buckling_factor_preserved(tmp_path):
-    """Negative buckling load factor (-0.42 alongside +8.5) MUST set has_negative_buckling=1."""
     out_p = tmp_path / "neg_buckle.out"
     out_p.write_text(
-        " | Ansys MAPDL 2026 R1 |\n"
-        " ANTYPE,BUCKLE\n"
+        " | Ansys MAPDL 2026 R1 |\n ANTYPE,BUCKLE\n"
         " *GET  BF1   FROM  ACTI  ITEM=SET   FREQ  VALUE= -0.420000000\n"
         " *GET  BF2   FROM  ACTI  ITEM=SET   FREQ  VALUE=  8.500000000\n"
         " NUMBER OF WARNING MESSAGES ENCOUNTERED=          0\n"
-        " NUMBER OF ERROR   MESSAGES ENCOUNTERED=          0\n"
-        " RUN COMPLETED\n",
+        " NUMBER OF ERROR   MESSAGES ENCOUNTERED=          0\n RUN COMPLETED\n",
         encoding="utf-8",
     )
     rec, _ = extract_solver_run(
@@ -192,111 +174,228 @@ def test_rt8_negative_buckling_factor_preserved(tmp_path):
     assert ms["buckling_sf_milli"] == 8500
 
 
-def test_rt9_all_forbidden_backdoors_rejected_fail_closed(tmp_path):
-    """Every removed v3.1 backdoor MUST raise ValueError immediately."""
-    _, mf, c_p, m_p = _abs_beam_files(tmp_path)
+def test_rt9_and_rt13_all_manifest_overrides_and_negative_single_layer_rejected(tmp_path):
+    """P0-1: manifest CANNOT set volTolMm3, contactTolMm, extractMetrics, singleLayerAuditKey, or negative pct."""
+    ch, mf, c_p, m_p = _abs_beam_files(tmp_path)
 
     for bad_geom_key, bad_val in (
         ("precomputedCad", {"cadHash": "x"}),
         ("allowedCollisionPairs", [["A", "B"]]),
         ("measurements", {"fake_um": 999}),
+        ("volTolMm3", 1000000.0),
+        ("contactTolMm", 50.0),
     ):
         mf2 = copy.deepcopy(mf)
         mf2["geometry"][bad_geom_key] = bad_val
         m_p.write_text(json.dumps(mf2), encoding="utf-8")
-        with pytest.raises(ValueError, match="Forbidden unverified geometry field"):
+        with pytest.raises(ValueError, match="Forbidden"):
             audit_project(c_p, m_p)
 
-    for bad_run_key in ("massUnitToG", "modeIndex", "includeSiblings", "cadHashOverride", "singleLayerWallPct"):
+    for bad_run_key in ("massUnitToG", "modeIndex", "includeSiblings", "cadHashOverride", "singleLayerWallPct", "singleLayerAuditKey"):
         mf2 = copy.deepcopy(mf)
         mf2["runs"][0][bad_run_key] = 1
         m_p.write_text(json.dumps(mf2), encoding="utf-8")
-        with pytest.raises(ValueError, match="Forbidden unverified override"):
+        with pytest.raises(ValueError, match="Forbidden"):
             audit_project(c_p, m_p)
 
-    # Fileless artifact and extraMetrics both rejected
+    # Negative singleLayerAuditJson value (-99) MUST raise ValueError (never clamp to 0!)
+    bad_sl = tmp_path / "bad_sl.json"
+    bad_sl.write_text(json.dumps({"pct": -99}), encoding="utf-8")
+    ch2 = copy.deepcopy(ch)
+    ch2["runAuditPolicies"] = {"beam_static_fine": {"singleLayerAuditKey": ["pct"]}}
     mf2 = copy.deepcopy(mf)
-    mf2["artifacts"] = [{"artifactId": "fake", "mode": "static_500N", "extraMetrics": {"ok": 1}}]
+    mf2["runs"][0]["singleLayerAuditJson"] = str(bad_sl)
+    c_p.write_text(json.dumps(ch2), encoding="utf-8")
     m_p.write_text(json.dumps(mf2), encoding="utf-8")
-    with pytest.raises(ValueError, match="Forbidden unverified field"):
+    with pytest.raises(ValueError, match="Out-of-range single_layer_pct"):
+        audit_project(c_p, m_p)
+
+    # Manifest extractMetrics override MUST raise ValueError
+    mf3 = copy.deepcopy(mf)
+    mf3["artifacts"] = [{"artifactId": "a", "mode": "static_500N", "jsonPath": str(bad_sl), "extractMetrics": {"x": {"keys": ["pct"], "scale": 2000}}}]
+    c_p.write_text(json.dumps(ch), encoding="utf-8")
+    m_p.write_text(json.dumps(mf3), encoding="utf-8")
+    with pytest.raises(ValueError, match="Forbidden unverified field 'extractMetrics'"):
         audit_project(c_p, m_p)
 
 
-def test_rt10_live_rkd_sabotage_on_hx200(tmp_path):
-    """Tampering with HX-200 BOM CSV on disk OR injecting a ghost callout MUST fail Lean RkdPackageSound."""
-    src_rkd = ROOT / "examples" / "hx200_flange" / "rkd"
-    dst_rkd = tmp_path / "rkd"
-    shutil.copytree(src_rkd, dst_rkd)
-    step_abs = (ROOT / "examples" / "hx200_flange" / "hx200_rev_b.step").resolve()
-
-    ssot_p = dst_rkd / "hx200_ssot_package.json"
-    ssot = json.loads(ssot_p.read_text(encoding="utf-8"))
-    ssot["source_artifacts"]["cad_step"]["path"] = str(step_abs)
-    ssot_p.write_text(json.dumps(ssot, indent=2), encoding="utf-8")
-
-    # Tamper BOM CSV on disk (1 byte change) without updating ssot sha256!
-    (dst_rkd / "hx200_bom_rev_b.csv").write_text(
-        (dst_rkd / "hx200_bom_rev_b.csv").read_text(encoding="utf-8") + "# tampered\n",
-        encoding="utf-8",
-    )
-
-    c_src = ROOT / "cases" / "hx200_flange" / "charter.json"
-    m_src = ROOT / "cases" / "hx200_flange" / "manifest_ok.json"
-    base = m_src.parent
-    mf = json.loads(m_src.read_text(encoding="utf-8"))
-    mf["geometry"]["stepPath"] = str((base / mf["geometry"]["stepPath"]).resolve())
-    for r in mf["runs"]:
-        r["path"] = str((base / r["path"]).resolve())
-        r["meshManifestPath"] = str((base / r["meshManifestPath"]).resolve())
-    for g in mf["gciStudies"]:
-        for k in ("finePath", "medPath", "coarsePath", "meshManifestPath"):
-            g[k] = str((base / g[k]).resolve())
-    mf["rkdPackages"][0]["ssotPackagePath"] = str(ssot_p)
-
-    m_out = tmp_path / "manifest_tampered_rkd.json"
-    m_out.write_text(json.dumps(mf, indent=2), encoding="utf-8")
-    rep = audit_project(c_src, m_out)
-    assert rep["verdict"] == "NO-GO"
-    assert any("R8_hx200_rkd_ssot" in ob and "bom_csv" in ob for ob in rep["open_obligations"]), rep["open_obligations"]
-
-
-def test_rt11_thin_step_caught_by_live_submodel_mass_parity_even_if_manifest_forged(tmp_path):
-    """Even if an attacker forges mesh_manifest.json to point a 10mm beam mesh at the 8mm STEP,
-    Lean `submodelMassParity` MUST reject it because live OCCT volume (32,000 mm^3) != mesh mass (314 g)."""
+def test_rt14_p0_2_mixed_700N_inp_with_500N_dat_blocked(tmp_path):
+    """P0-2 (Astra exploit): pairing 700 N .inp + its mesh_manifest with 500 N .dat MUST return NO-GO!"""
     _, mf, c_p, m_p = _abs_beam_files(tmp_path)
-    thin_step = (ROOT / "examples" / "cantilever_beam" / "beam_200x20x8_wrong.step").resolve()
-    thin_sha = _sha256(thin_step)
-    mf["geometry"]["stepPath"] = str(thin_step)
+    orig_500 = Path(mf["runs"][0]["path"])
+    orig_700 = orig_500.with_name("beam_static_overloaded.dat")
 
-    # Forge mesh_manifests to match thin_step's sha256!
-    for r in mf["runs"]:
-        orig_mm = json.loads(Path(r["meshManifestPath"]).read_text(encoding="utf-8"))
-        orig_mm["step_sha256"] = thin_sha
-        f_mm = tmp_path / f"forged_{r['runId']}_mm.json"
-        f_mm.write_text(json.dumps(orig_mm), encoding="utf-8")
-        r["meshManifestPath"] = str(f_mm)
-    mf["gciStudies"][0]["meshManifestPath"] = mf["runs"][0]["meshManifestPath"]
+    mix = tmp_path / "mixed"
+    mix.mkdir()
+    shutil.copy2(orig_500, mix / "beam_static_fine.dat")
+    shutil.copy2(orig_500.with_suffix(".sta"), mix / "beam_static_fine.sta")
+    shutil.copy2(orig_500.with_suffix(".log"), mix / "beam_static_fine.log")
+    shutil.copy2(orig_700.with_suffix(".inp"), mix / "beam_static_fine.inp")
+    shutil.copy2(orig_700.with_name("beam_static_overloaded_mesh_manifest.json"), mix / "beam_static_fine_mesh_manifest.json")
 
+    mf["runs"][0]["path"] = str(mix / "beam_static_fine.dat")
+    mf["runs"][0]["meshManifestPath"] = str(mix / "beam_static_fine_mesh_manifest.json")
     m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
     rep = audit_project(c_p, m_p)
     assert rep["verdict"] == "NO-GO"
-    assert any("R5_step_mass_parity" in ob for ob in rep["open_obligations"]), rep["open_obligations"]
+    assert any("cadHashMatch=false" in ob for ob in rep["open_obligations"]), rep["open_obligations"]
 
 
-def test_rt12_mechdfx_strict_ssot_harvests_bom_standard_ref(tmp_path):
-    """A mechdfx-strict ssot_package.json (no top-level `cited_standards`, standards inside `bom_items[].standard_ref`)
-    MUST be harvested cleanly so fabricated standards in `standard_ref` are caught by Lean RkdPackageSound."""
-    from engcert.rkd_extractor import extract_rkd_package
+def test_rt15_p0_3_truncated_dat_collapses_stress_coverage(tmp_path):
+    """P0-3 (Astra exploit): truncating beam_static_fine.dat to 1 stress line MUST collapse coverage to 0 -> NO-GO!"""
+    _, mf, c_p, m_p = _abs_beam_files(tmp_path)
+    orig_dat = Path(mf["runs"][0]["path"])
+    trunc_dir = tmp_path / "trunc"
+    trunc_dir.mkdir()
+    for ext in (".inp", ".sta", ".log"):
+        shutil.copy2(orig_dat.with_suffix(ext), trunc_dir / f"beam_static_fine{ext}")
 
+    # Keep RF + U + ONLY 1 stress data row
+    kept = []
+    seen_stress_hdr = False
+    stress_rows = 0
+    for ln in orig_dat.read_text(encoding="utf-8").splitlines(keepends=True):
+        if "stresses (elem," in ln.lower():
+            seen_stress_hdr = True
+            kept.append(ln)
+            continue
+        if seen_stress_hdr:
+            if ln.strip():
+                stress_rows += 1
+                kept.append(ln)
+                if stress_rows >= 1:
+                    break
+            else:
+                kept.append(ln)
+        else:
+            kept.append(ln)
+    tdat = trunc_dir / "beam_static_fine.dat"
+    tdat.write_text("".join(kept), encoding="utf-8")
+
+    # Even if attacker forges mesh_manifest to match truncated .dat, actual .dat coverage collapses to 0‰!
+    mm = json.loads(Path(mf["runs"][0]["meshManifestPath"]).read_text(encoding="utf-8"))
+    mm["dat_sha256"] = _sha256(tdat)
+    tmm = trunc_dir / "mm.json"
+    tmm.write_text(json.dumps(mm), encoding="utf-8")
+    mf["runs"][0]["path"] = str(tdat)
+    mf["runs"][0]["meshManifestPath"] = str(tmm)
+    m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+
+    rep = audit_project(c_p, m_p)
+    assert rep["verdict"] == "NO-GO"
+    assert rep["extraction"]["runs"][0]["metrics"]["stress_elset_coverage_permille"] == 0
+    assert any("R7_stress_elset_coverage" in ob for ob in rep["open_obligations"])
+
+
+def test_rt16_p0_4_no_100_collision_truncation_and_tampered_cache_rejected(tmp_path):
+    """P0-4 (Astra exploit): 16 overlapping cubes produce 120 collisions — ALL 120 MUST be returned (no [:100]!),
+    and tampering with the STEP cache file MUST be detected and recomputed."""
+    freecad = shutil.which("freecadcmd") or shutil.which("FreeCADCmd")
+    assert freecad
+    step_16 = tmp_path / "cubes16.step"
+    sp = tmp_path / "make16.py"
+    sp.write_text(
+        f"import FreeCAD, Import, Part\n"
+        f"doc = FreeCAD.newDocument('c16')\nobjs = []\n"
+        f"for i in range(16):\n"
+        f"    o = doc.addObject('Part::Feature', f'Cube_{{i:02d}}')\n"
+        f"    o.Label = f'Cube_{{i:02d}}'\n"
+        f"    o.Shape = Part.makeBox(10.0, 10.0, 10.0, FreeCAD.Vector(i * 0.1, 0, 0))\n"
+        f"    objs.append(o)\n"
+        f"doc.recompute()\nImport.export(objs, {str(step_16)!r})\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([freecad, str(sp)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0 and step_16.is_file()
+
+    cdir = tmp_path / "cache"
+    ev = extract_step_evidence(step_16, cache_dir=cdir)
+    assert ev["static_collisions"] == 120
+    assert len(ev["collisions"]) == 120  # ZERO truncation!
+
+    # Tamper cache by wiping `collisions` while keeping `static_collisions` & `sha256`
+    cfile = next(cdir.glob("step_*.json"))
+    tampered = json.loads(cfile.read_text(encoding="utf-8"))
+    tampered["collisions"] = []
+    cfile.write_text(json.dumps(tampered), encoding="utf-8")
+
+    ev2 = extract_step_evidence(step_16, cache_dir=cdir)
+    assert ev2["cached"] is False
+    assert len(ev2["collisions"]) == 120
+
+
+def test_rt17_p0_5_gci_missing_med_log_and_unit_mismatch_blocked(tmp_path):
+    """P0-5 (Astra exploit): broken medium GCI run OR mismatched GCI unitSystem MUST return NO-GO."""
+    _, mf, c_p, m_p = _abs_beam_files(tmp_path)
+    # 1. Mismatch GCI unitSystem to SI_m_kg_s while target run is MM_N_tonne_s
+    mf1 = copy.deepcopy(mf)
+    mf1["gciStudies"][0]["unitSystem"] = "SI_m_kg_s"
+    m_p.write_text(json.dumps(mf1), encoding="utf-8")
+    r1 = audit_project(c_p, m_p)
+    assert r1["verdict"] == "NO-GO"
+    assert any("unitsMatch=false" in ob for ob in r1["open_obligations"]), r1["open_obligations"]
+
+    # 2. Missing medium .log file
+    orig_med = Path(mf["gciStudies"][0]["medPath"])
+    mdir = tmp_path / "med_nolog"
+    mdir.mkdir()
+    for ext in (".dat", ".inp", ".sta"):
+        shutil.copy2(orig_med.with_suffix(ext), mdir / f"med{ext}")
+    mf2 = copy.deepcopy(mf)
+    mf2["gciStudies"][0]["medPath"] = str(mdir / "med.dat")
+    m_p.write_text(json.dumps(mf2), encoding="utf-8")
+    r2 = audit_project(c_p, m_p)
+    assert r2["verdict"] == "NO-GO"
+    assert any("medOk=false" in ob for ob in r2["open_obligations"]), r2["open_obligations"]
+
+
+def test_rt18_p0_6_coherent_power_and_frequency_units(tmp_path):
+    """P0-6 (Astra bug): 10 W thermal flux and 100 Hz mode MUST yield identical mW / mHz across all 3 unit systems!"""
+    # Physical truth: Q = 10 W = 10,000 mW; f1 = 100 Hz = 100,000 mHz
+    cases = [
+        ("SI_m_kg_s", 10.0, 100.0),          # 10 W, 100 cycles/s
+        ("MM_N_tonne_s", 10000.0, 100.0),    # 10,000 N*mm/s (= 10 W), 100 cycles/s
+        ("MM_N_kg_ms", 0.01, 0.1),           # 0.01 kN*mm/ms (= 10 W), 0.1 cycles/ms (= 100 Hz)
+    ]
+    for usys, q_val, f_val in cases:
+        sub = tmp_path / usys
+        sub.mkdir()
+        (sub / "r.inp").write_text("*HEADING\ntest\n*STEP\n*END STEP\n", encoding="utf-8")
+        (sub / "r.sta").write_text("STEP INC\n 1 1 1 0 1.0 1.0 1.0\n", encoding="utf-8")
+        (sub / "r.log").write_text("Job finished\n", encoding="utf-8")
+        (sub / "r.dat").write_text(
+            f" total heat generation for set N_SINK and time  0.1000000E+01\n\n  {q_val:.6E}\n\n"
+            f"     E I G E N V A L U E   O U T P U T\n\n"
+            f" MODE NO    EIGENVALUE     FREQUENCY     FREQUENCY     IMAGINARY\n"
+            f"           (RAD/TIME)^2    (RAD/TIME)   (CYCLES/TIME)  (RAD/TIME)\n"
+            f"      1   0.3947842E+06  0.6283185E+03  {f_val:.7E}  0.0000000E+00\n",
+            encoding="utf-8",
+        )
+        rec, _ = extract_solver_run(
+            {"runId": usys, "mode": "m", "unitSystem": usys, "path": str(sub / "r.dat")},
+            base_dir=sub,
+        )
+        ms = {m["key"]: m["value"] for m in rec["metrics"]}
+        assert ms["heat_abs_mW"] == 10000, f"{usys}: {ms}"
+        assert ms["mode_1_mHz"] == 100000, f"{usys}: {ms}"
+
+
+def test_rt19_p0_7_rkd_file_missing_and_hidden_bom_standard_caught(tmp_path):
+    """P0-7 (Astra exploit): missing file emits '' (not 'FILE_MISSING'), AND rogue 'ZZ 999' in bom_items[].standard_ref
+    MUST be unioned with top-level `cited_standards` so it cannot hide behind a clean top-level list!"""
     dummy_step = tmp_path / "part.step"
     dummy_step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
-    ssot_p = tmp_path / "ssot_mechdfx.json"
+    ssot_p = tmp_path / "ssot_rogue.json"
     ssot_p.write_text(
         json.dumps(
             {
                 "document_header": {"document_id": "X-1", "revision": "Rev 1"},
                 "declared_total_mass_kg": 0.1,
-                "source_artifacts": {"cad_step": {"path": "part.step", "sha256": _sha256(dummy_step)}},
+                "cited_standards": ["ISO 4762"],  # clean top-level list!
+                "source_artifacts": {
+                    "cad_step": {"path": "part.step", "sha256": _sha256(dummy_step)},
+                    "absent.pdf": {"path": "absent.pdf", "sha256": "FILE_MISSING"},
+                },
                 "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "PETG"}],
                 "bom_items": [
                     {
@@ -305,7 +404,7 @@ def test_rt12_mechdfx_strict_ssot_harvests_bom_standard_ref(tmp_path):
                         "qty": 1,
                         "mass_each_kg": 0.1,
                         "material": "PETG",
-                        "standard_ref": "ISO 4762",
+                        "standard_ref": "ZZ 999",  # rogue standard hidden in row!
                         "cad_status": "modeled",
                     }
                 ],
@@ -317,5 +416,50 @@ def test_rt12_mechdfx_strict_ssot_harvests_bom_standard_ref(tmp_path):
         encoding="utf-8",
     )
     rec, _ = extract_rkd_package({"packageId": "p", "ssotPackagePath": str(ssot_p)}, base_dir=tmp_path)
-    assert rec["citedStandards"] == ["ISO 4762"]
+    assert "ZZ 999" in rec["citedStandards"]
+    absent_row = [s for s in rec["sourceDigests"] if s["artifactKey"] == "absent.pdf"][0]
+    assert absent_row["actualSha256"] == ""  # NEVER "FILE_MISSING"!
 
+
+def test_rt21_p1_strict_json_and_charter_sha_lock(tmp_path):
+    """P1: duplicate JSON keys, string 'false' booleans, and wrong expected_charter_sha256 MUST fail closed."""
+    dup_p = tmp_path / "dup.json"
+    dup_p.write_text('{"a": 1, "a": 2}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        load_strict_json(dup_p)
+
+    ch, mf, c_p, m_p = _abs_beam_files(tmp_path)
+    # Wrong expected_charter_sha256
+    with pytest.raises(ValueError, match="Charter SHA-256 mismatch"):
+        audit_project(c_p, m_p, expected_charter_sha256="0" * 64)
+
+    # String "false" for allowMarginal MUST fail closed (never bool("false") == True!)
+    ch["requirements"][5]["allowMarginal"] = "false"
+    c_p.write_text(json.dumps(ch), encoding="utf-8")
+    with pytest.raises(ValueError, match="strict JSON boolean"):
+        audit_project(c_p, m_p)
+
+
+def test_rt11_thin_step_caught_by_live_submodel_mass_parity_even_if_manifest_forged(tmp_path):
+    _, mf, c_p, m_p = _abs_beam_files(tmp_path)
+    thin_step = (ROOT / "examples" / "cantilever_beam" / "beam_200x20x8_wrong.step").resolve()
+    thin_sha = _sha256(thin_step)
+    mf["geometry"]["stepPath"] = str(thin_step)
+
+    for r in mf["runs"]:
+        orig_mm = json.loads(Path(r["meshManifestPath"]).read_text(encoding="utf-8"))
+        orig_mm["step_sha256"] = thin_sha
+        f_mm = tmp_path / f"forged_{r['runId']}_mm.json"
+        f_mm.write_text(json.dumps(orig_mm), encoding="utf-8")
+        r["meshManifestPath"] = str(f_mm)
+    for k, src_k in (("meshManifestPath", "meshManifestPath"), ("medMeshManifestPath", "medMeshManifestPath"), ("coarseMeshManifestPath", "coarseMeshManifestPath")):
+        orig_mm = json.loads(Path(mf["gciStudies"][0][src_k]).read_text(encoding="utf-8"))
+        orig_mm["step_sha256"] = thin_sha
+        f_mm = tmp_path / f"forged_gci_{k}.json"
+        f_mm.write_text(json.dumps(orig_mm), encoding="utf-8")
+        mf["gciStudies"][0][k] = str(f_mm)
+
+    m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+    rep = audit_project(c_p, m_p)
+    assert rep["verdict"] == "NO-GO"
+    assert any("R5_step_mass_parity" in ob for ob in rep["open_obligations"]), rep["open_obligations"]

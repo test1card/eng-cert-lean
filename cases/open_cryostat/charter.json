@@ -1,10 +1,19 @@
 {
   "projectName": "Open 3D Optical Cryostat (PRIDE KDE420SA class)",
+  "geometryPolicy": {
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
   "requiredModes": [
-    "cryo_4K_50K_steady"
+    {
+      "name": "cryo_4K_50K_steady",
+      "kind": "physics"
+    }
   ],
   "allowedDetachedParts": [],
   "allowedCollisions": [],
+  "artifactPolicies": {},
+  "runAuditPolicies": {},
   "requirements": [
     {
       "reqId": "R1_global_heat_balance",

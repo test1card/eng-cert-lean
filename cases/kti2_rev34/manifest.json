@@ -1,9 +1,7 @@
 {
   "revision": "Rev 3.4 (7/7 GO + 125-row raw RKD SSOT)",
   "geometry": {
-    "stepPath": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/cad/kti2_full_assembly.step",
-    "volTolMm3": 0.001,
-    "contactTolMm": 0.2
+    "stepPath": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/cad/kti2_full_assembly.step"
   },
   "runs": [
     {
@@ -12,12 +10,7 @@
       "unitSystem": "SI_m_kg_s",
       "path": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/vessel/ccx_fine/vessel_rev3_fine_static.dat",
       "provenanceManifestPath": "provenance/vessel_ccx_provenance.json",
-      "singleLayerAuditJson": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/vessel/o1_vessel_summary.json",
-      "singleLayerAuditKey": [
-        "ccx_fine",
-        "wall_layers_audit",
-        "single_elem_pct"
-      ]
+      "singleLayerAuditJson": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/fem/litera_o_mech/vessel/o1_vessel_summary.json"
     },
     {
       "runId": "vessel_mapdl",
@@ -68,62 +61,7 @@
       "mode": "assembly_eskd",
       "kind": "tolerance_dfm",
       "jsonPath": "/home/vladimir/projects/femis-skill/cryo-k-meter-v2/cad/mechdfx_tol_dfm_report.json",
-      "provenanceManifestPath": "provenance/kti2_tol_dfm_provenance.json",
-      "extractMetrics": {
-        "all_pass": [
-          "all_pass"
-        ],
-        "m3_bearing_land_um": {
-          "keys": [
-            "checks",
-            "1_M3_head_on_000_015_OD8p2_ID3p2",
-            "result",
-            "effective_bearing_land_mm"
-          ],
-          "scale": 1000,
-          "round": "floor"
-        },
-        "m4_bearing_land_um": {
-          "keys": [
-            "checks",
-            "2_M4_head_on_000_014_OD10p4_ID4p3",
-            "result",
-            "effective_bearing_land_mm"
-          ],
-          "scale": 1000,
-          "round": "floor"
-        },
-        "a10_outer_rim_land_um": {
-          "keys": [
-            "checks",
-            "3_000_014_OD10p4_on_A10_OD10p0_outer_rim",
-            "result",
-            "effective_bearing_land_mm"
-          ],
-          "scale": 1000,
-          "round": "floor"
-        },
-        "top_lid_rem_wall_um": {
-          "keys": [
-            "checks",
-            "7_top_lid_001_001_18mm_6xM6_blind_tap",
-            "result",
-            "remaining_wall_mm"
-          ],
-          "scale": 1000,
-          "round": "floor"
-        },
-        "s2_lab_rem_wall_um": {
-          "keys": [
-            "checks",
-            "8_s2_lab_002_003_EG_M2p5x8_depth7p0_blind_tap_vented",
-            "result",
-            "remaining_wall_mm"
-          ],
-          "scale": 1000,
-          "round": "floor"
-        }
-      }
+      "provenanceManifestPath": "provenance/kti2_tol_dfm_provenance.json"
     }
   ]
 }

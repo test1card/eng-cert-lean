@@ -1,8 +1,10 @@
 {
-  "schema": "engcert.provenance_manifest.v1",
+  "schema": "engcert.provenance_manifest.v4.1",
   "runId": "s1_modal_ccx",
   "step_file": "kti2_full_assembly.step",
   "step_sha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
   "solver_file": "stage1_shield_rev3_fine_modal6.dat",
-  "solver_sha256": "ccbdad7fbca8dee4558a0f1dc648cbb13547b1bf0fad7f95a77702ee3a26957d"
+  "solver_sha256": "ccbdad7fbca8dee4558a0f1dc648cbb13547b1bf0fad7f95a77702ee3a26957d",
+  "inp_file": "stage1_shield_rev3_fine_modal6.inp",
+  "inp_sha256": "89ff517be58f315489df61412a4e9601f7b9137c0c79e4cbe07a1675ee1f0499"
 }

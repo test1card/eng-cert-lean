@@ -1,8 +1,10 @@
 {
-  "schema": "engcert.provenance_manifest.v1",
+  "schema": "engcert.provenance_manifest.v4.1",
   "runId": "vessel_ccx",
   "step_file": "kti2_full_assembly.step",
   "step_sha256": "8ed4e8a4487cb4363055a2be5d134e8081fc9d1722bc63d69a4891e71eb458fb",
   "solver_file": "vessel_rev3_fine_static.dat",
-  "solver_sha256": "0c5e31104aef1e27ba865b75a093e9217b1d78e656cd86ce6ee992a70d5ef301"
+  "solver_sha256": "0c5e31104aef1e27ba865b75a093e9217b1d78e656cd86ce6ee992a70d5ef301",
+  "inp_file": "vessel_rev3_fine_static.inp",
+  "inp_sha256": "2e6add948538dab7287c067df8d6483b509fd167ca0425d8811e25a3706f4d9d"
 }

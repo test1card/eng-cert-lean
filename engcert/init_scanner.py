@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Hardened artifact-first project scanner (`eng-cert init <project_dir> --out-dir <dir>`).
+"""Hardened artifact-first project scanner (`eng-cert init <project_dir> --out-dir <dir>`) (v4.1).
 
-Emits THREE physically separated files (eliminating the "copy _observed into TZ" bias):
-  1. `charter.draft.json`  — pure frozen-format Charter with `__CONFIRM_FROM_TZ__` sentinels and ZERO observed solver numbers!
-  2. `manifest.draft.json` — discovered STEP, solver runs, GCI triplets, and RKD SSOT JSONs.
-  3. `scan_report.json`    — separate diagnostic report showing observed solver values & STEP audit findings.
+Emits THREE physically separated files:
+  1. `charter.draft.json`  — pure frozen-format Charter (with `geometryPolicy`, typed `requiredModes`,
+     `__CONFIRM_FROM_TZ__` sentinels, and ZERO observed solver values).
+  2. `manifest.draft.json` — discovered STEP, solver runs, 3-mesh GCI triplets (with per-mesh manifests),
+     and RKD SSOT JSONs (ZERO tolerance overrides).
+  3. `scan_report.json`    — complete registry of found, skipped, and failed files + observed solver values.
 """
 from __future__ import annotations
 
@@ -95,16 +97,18 @@ def scan_project_dir(
     all_files = _walk_files(root)
     step_files = [p for p in all_files if p.suffix.lower() in (".step", ".stp")]
     selected_step = Path(step_override).resolve() if step_override else (max(step_files, key=lambda p: p.stat().st_size) if step_files else None)
-
     step_report = extract_step_evidence(selected_step, cache_dir=cache_dir) if (selected_step and not skip_step_audit) else None
 
     solver_candidates = [p for p in all_files if _is_candidate_solver_file(p)]
     manifest_runs: list[dict[str, Any]] = []
     observed_runs: dict[str, Any] = {}
-    run_solver_map: dict[str, str] = {}
+    skipped_solver_files: list[dict[str, str]] = []
     used_ids: set[str] = set()
 
-    for sp in solver_candidates[:max_runs]:
+    for idx_s, sp in enumerate(solver_candidates):
+        if idx_s >= max_runs:
+            skipped_solver_files.append({"path": _rel_str(sp, odir), "reason": f"exceeded max_runs={max_runs}"})
+            continue
         rel = sp.relative_to(root).as_posix()
         base_id = _sanitize_id(rel)
         run_id = base_id
@@ -118,23 +122,22 @@ def scan_project_dir(
                 {"runId": run_id, "mode": "operating_default", "unitSystem": unit_system, "path": str(sp)},
                 base_dir=root,
             )
-        except Exception:
+        except Exception as exc:
+            skipped_solver_files.append({"path": _rel_str(sp, odir), "reason": f"extraction_error: {exc}"})
             continue
         if not prov["metrics"] and not rec["runCompleted"]:
+            skipped_solver_files.append({"path": _rel_str(sp, odir), "reason": "no_metrics_and_incomplete"})
             continue
 
-        # Auto-discover sibling mesh_manifest.json if present
         mm_cand = sp.with_name(f"{sp.stem}_mesh_manifest.json")
-        run_entry: dict[str, Any] = {
+        manifest_runs.append({
             "runId": run_id,
             "mode": "operating_default",
             "unitSystem": unit_system,
             "path": _rel_str(sp, odir),
             "meshManifestPath": _rel_str(mm_cand, odir) if mm_cand.is_file() else CONFIRM_SENTINEL,
-        }
-        manifest_runs.append(run_entry)
+        })
         observed_runs[run_id] = {"solver": rec["solver"], "runCompleted": rec["runCompleted"], "metrics": prov["metrics"]}
-        run_solver_map[run_id] = rec["solver"]
 
     triplets = _detect_gci_triplets(solver_candidates, root)
     manifest_gcis: list[dict[str, Any]] = []
@@ -142,20 +145,23 @@ def scan_project_dir(
         fine_id = _sanitize_id(tr["fine"].relative_to(root).as_posix())
         m = observed_runs.get(fine_id, {}).get("metrics", {})
         qoi = "max_disp_um" if "max_disp_um" in m else ("heat_net_mW" if "heat_net_mW" in m else "mode_1_mHz")
-        mm_cand = tr["fine"].with_name(f"{tr['fine'].stem}_mesh_manifest.json")
+        mm_f = tr["fine"].with_name(f"{tr['fine'].stem}_mesh_manifest.json")
+        mm_m = tr["medium"].with_name(f"{tr['medium'].stem}_mesh_manifest.json")
+        mm_c = tr["coarse"].with_name(f"{tr['coarse'].stem}_mesh_manifest.json")
         manifest_gcis.append({
             "studyId": tr["studyId"],
             "mode": "operating_default",
             "unitSystem": unit_system,
             "qoiKey": qoi,
-            "formalOrder": 2.0,
+            "formalOrder": CONFIRM_SENTINEL,
             "finePath": _rel_str(tr["fine"], odir),
             "medPath": _rel_str(tr["medium"], odir),
             "coarsePath": _rel_str(tr["coarse"], odir),
-            "meshManifestPath": _rel_str(mm_cand, odir) if mm_cand.is_file() else CONFIRM_SENTINEL,
+            "meshManifestPath": _rel_str(mm_f, odir) if mm_f.is_file() else CONFIRM_SENTINEL,
+            "medMeshManifestPath": _rel_str(mm_m, odir) if mm_m.is_file() else CONFIRM_SENTINEL,
+            "coarseMeshManifestPath": _rel_str(mm_c, odir) if mm_c.is_file() else CONFIRM_SENTINEL,
         })
 
-    # Auto-detect raw-table RKD SSOT JSON packages
     manifest_rkd: list[dict[str, Any]] = []
     for jf in all_files:
         if jf.suffix.lower() == ".json" and "ssot_package" in jf.name.lower():
@@ -164,7 +170,6 @@ def scan_project_dir(
                 "ssotPackagePath": _rel_str(jf, odir),
             })
 
-    # Build CLEAN charter.draft.json with ZERO _observed numbers!
     reqs: list[dict[str, Any]] = []
     req_idx = 1
 
@@ -197,7 +202,6 @@ def scan_project_dir(
             reqs.append({"reqId": _next_req(f"{rid}_heat"), "type": "runParity", "mode": "operating_default", "runId": rid, "metric": "heat_net_mW", "target": CONFIRM_SENTINEL, "absTol": 50, "relTolPermille": 10})
 
     for g in manifest_gcis:
-        fine_id = _sanitize_id(Path(g["finePath"]).name)
         reqs.append({
             "reqId": _next_req(g["studyId"]),
             "type": "gciConverged",
@@ -205,8 +209,8 @@ def scan_project_dir(
             "studyId": g["studyId"],
             "targetRunId": CONFIRM_SENTINEL,
             "qoiKey": g["qoiKey"],
-            "formalOrderMilli": int(round(g["formalOrder"] * 1000)),
-            "maxGciPermille": 30,
+            "formalOrderMilli": CONFIRM_SENTINEL,
+            "maxGciPermille": CONFIRM_SENTINEL,
             "allowMarginal": False,
         })
 
@@ -216,37 +220,56 @@ def scan_project_dir(
             "type": "rkdPackage",
             "mode": "rkd_eskd",
             "packageId": rkd["packageId"],
-            "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": True, "requireE4Schematic": True, "allowedStandards": []},
+            "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": True, "requireE4Schematic": CONFIRM_SENTINEL, "allowedStandards": []},
         })
 
-    req_modes = sorted({r["mode"] for r in reqs}) or ["operating_default"]
+    req_modes: list[dict[str, str]] = []
+    if manifest_runs:
+        req_modes.append({"name": "operating_default", "kind": "physics"})
+    if manifest_rkd:
+        req_modes.append({"name": "rkd_eskd", "kind": "rkd"})
+    if not req_modes:
+        req_modes.append({"name": "operating_default", "kind": "physics"})
+
     charter_draft = {
         "projectName": root.name,
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.20},
         "requiredModes": req_modes,
         "allowedDetachedParts": [],
         "allowedCollisions": [],
+        "artifactPolicies": {},
+        "runAuditPolicies": {},
         "requirements": reqs,
     }
     manifest_draft = {
         "revision": f"{root.name} (draft)",
         "geometry": {
             "stepPath": _rel_str(selected_step, odir) if selected_step else CONFIRM_SENTINEL,
-            "volTolMm3": 0.001,
-            "contactTolMm": 0.20,
         },
         "runs": manifest_runs,
         "gciStudies": manifest_gcis,
         "rkdPackages": manifest_rkd,
         "artifacts": [],
     }
+
+    def _count_sentinels(obj: Any) -> int:
+        if obj == CONFIRM_SENTINEL:
+            return 1
+        if isinstance(obj, dict):
+            return sum(_count_sentinels(v) for v in obj.values())
+        if isinstance(obj, list):
+            return sum(_count_sentinels(v) for v in obj)
+        return 0
+
     scan_report = {
         "project_dir": str(root),
         "step_candidates": [_rel_str(p, odir) for p in step_files],
+        "selected_step": _rel_str(selected_step, odir) if selected_step else None,
         "step_audit": step_report,
         "observed_runs": observed_runs,
-        "unconfirmed_charter_fields": sum(
-            1 for r in reqs if CONFIRM_SENTINEL in r.values()
-        ),
+        "skipped_solver_files": skipped_solver_files,
+        "unconfirmed_charter_fields": _count_sentinels(charter_draft),
+        "unconfirmed_manifest_fields": _count_sentinels(manifest_draft),
     }
 
     charter_file = odir / "charter.draft.json"
@@ -263,5 +286,7 @@ def scan_project_dir(
         "runs_found": len(manifest_runs),
         "gci_triplets_found": len(manifest_gcis),
         "rkd_packages_found": len(manifest_rkd),
+        "skipped_solver_files_count": len(skipped_solver_files),
         "unconfirmed_charter_fields": scan_report["unconfirmed_charter_fields"],
+        "unconfirmed_manifest_fields": scan_report["unconfirmed_manifest_fields"],
     }

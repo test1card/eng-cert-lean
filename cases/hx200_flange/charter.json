@@ -1,12 +1,27 @@
 {
-  "projectName": "HX-200 Bolted Pressure Flange Assembly (PN25, Live CCX + RKD)",
+  "projectName": "HX-200 Bolted Pressure Flange Assembly (PN25 @ 2.5 MPa, Live CCX + RKD)",
+  "geometryPolicy": {
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
   "requiredModes": [
-    "pressure_2p5MPa",
-    "modal_cover",
-    "rkd_eskd"
+    {
+      "name": "pressure_2p5MPa",
+      "kind": "physics"
+    },
+    {
+      "name": "modal_cover",
+      "kind": "physics"
+    },
+    {
+      "name": "rkd_eskd",
+      "kind": "rkd"
+    }
   ],
   "allowedDetachedParts": [],
   "allowedCollisions": [],
+  "artifactPolicies": {},
+  "runAuditPolicies": {},
   "requirements": [
     {
       "reqId": "R0_pressure_units",
@@ -21,7 +36,7 @@
       "mode": "pressure_2p5MPa",
       "runId": "cover_static_fine",
       "metric": "reaction_mag_mN",
-      "target": 36995395,
+      "target": 92488488,
       "absTol": 0,
       "relTolPermille": 10
     },
@@ -93,7 +108,8 @@
         "allowedStandards": [
           "GOST 33259-2015",
           "GOST 7798-70",
-          "GOST 11371-78"
+          "GOST 11371-78",
+          "GOST 5915-70"
         ]
       }
     }

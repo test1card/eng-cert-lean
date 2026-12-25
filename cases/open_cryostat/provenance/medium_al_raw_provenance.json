@@ -1,0 +1,7 @@
+{
+  "schema": "engcert.provenance_manifest.v4.1",
+  "step_file": "cryostat_open.step",
+  "step_sha256": "4d231398633ed6f86f8a11fcd5624b13738d4b6a3a29e5a49140cbf54d814efa",
+  "solver_file": "medium_al_raw.dat",
+  "solver_sha256": "3bcaf9d0522b109e10f5b4253e8452cec0ac70e325a16b3a89f2afd5e27e8afe"
+}

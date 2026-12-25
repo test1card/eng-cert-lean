@@ -38,10 +38,10 @@ E_MPA = 200000.0
 NU = 0.30
 RHO_STEEL_KG_M3 = 7850
 RHO_STEEL_TONNE_MM3 = 7.85e-9
-PRESSURE_MPA = 1.0
-# Exact area of bottom face z=147 mm (R=110 mm minus 4 bolt holes of r=9 mm)
+PRESSURE_MPA = 2.5
+# Exact uniform 2.5 MPa (PN25) over bottom face z=147 mm (R=110 mm minus 4 bolt holes of r=9 mm)
 BOTTOM_AREA_MM2 = math.pi * (110.0 ** 2 - 4.0 * (9.0 ** 2))
-EXPECTED_FORCE_N = BOTTOM_AREA_MM2 * PRESSURE_MPA  # ~36995.39 N
+EXPECTED_FORCE_N = BOTTOM_AREA_MM2 * PRESSURE_MPA  # ~92488.49 N
 
 
 def _sha256(path: Path) -> str:
@@ -108,8 +108,11 @@ def build_asm(out_path, collide_bolt, export_cover_path=None):
         add_part(f"Washer_{{k+1:02d}}", washer)
         shank = Part.makeCylinder(8.0, 63.0, Vector(bx, by, 112.0))
         head = Part.makeCylinder(13.0, 12.0, Vector(bx, by, 175.0))
-        nut = Part.makeCylinder(13.0, 12.0, Vector(bx, by, 108.0))
-        add_part(f"Bolt_M16_{{k+1:02d}}", shank.fuse(head).fuse(nut))
+        add_part(f"Bolt_M16_{{k+1:02d}}", shank.fuse(head))
+        nut = Part.makeCylinder(13.0, 12.0, Vector(bx, by, 108.0)).cut(
+            Part.makeCylinder(8.0, 12.0, Vector(bx, by, 108.0))
+        )
+        add_part(f"Nut_M16_{{k+1:02d}}", nut)
 
     doc.recompute()
     Import.export(objs, out_path)
@@ -293,12 +296,16 @@ def _run_cover_ccx(
     if res.returncode != 0 or "Job finished" not in res.stdout:
         raise RuntimeError(f"CalculiX failed on {stem}:\n{res.stdout[-800:]}\n{res.stderr[-800:]}")
 
+    dat_path = RAW_DIR / f"{stem}.dat"
+    sta_path = RAW_DIR / f"{stem}.sta"
+    log_path = RAW_DIR / f"{stem}.log"
     mm_path = RAW_DIR / f"{stem}_mesh_manifest.json"
     mm_path.write_text(
         json.dumps(
             {
-                "schema": "engcert.mesh_manifest.v1",
+                "schema": "engcert.run_manifest.v4.1",
                 "mesher": "gmsh",
+                "solver": "CalculiX",
                 "submodel_part": "Blind_Cover",
                 "lc_mm": lc_mm,
                 "nodes": len(nodes),
@@ -307,13 +314,17 @@ def _run_cover_ccx(
                 "step_sha256": _sha256(asm_step_path),
                 "inp_file": inp_path.name,
                 "inp_sha256": _sha256(inp_path),
+                "dat_file": dat_path.name,
+                "dat_sha256": _sha256(dat_path),
+                "sta_sha256": _sha256(sta_path) if sta_path.is_file() else "",
+                "log_sha256": _sha256(log_path) if log_path.is_file() else "",
             },
             indent=2,
         )
         + "\n",
         encoding="utf-8",
     )
-    return RAW_DIR / f"{stem}.dat", mm_path
+    return dat_path, mm_path
 
 
 def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
@@ -334,17 +345,18 @@ def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
     callouts = []
 
     specs = [
-        ("HX200.001", "Pipe_Neck", 1, "1", "12Kh18N10T", 7900),
-        ("HX200.002", "Main_Flange", 1, "2", "12Kh18N10T", 7900),
-        ("HX200.003", "Gasket", 1, "3", "Cu-OFHC", 8960),
-        ("HX200.004", "Blind_Cover", 1, "4", "12Kh18N10T", 7850),
-        ("GOST 11371-78 M16", "Washer_01", 4, "5", "A2-70", 7900),
-        ("GOST 7798-70 M16x65", "Bolt_M16_01", 4, "6", "A2-70", 7900),
+        ("HX200.001", "Pipe_Neck", 1, "1", "SS304L", 7850, None),
+        ("HX200.002", "Main_Flange", 1, "2", "SS304L", 7850, "GOST 33259-2015"),
+        ("HX200.003", "Gasket", 1, "3", "Cu-OFHC", 8960, None),
+        ("HX200.004", "Blind_Cover", 1, "4", "SS304L", 7850, "GOST 33259-2015"),
+        ("GOST 11371-78 M16", "Washer_01", 4, "5", "A2-70", 7900, "GOST 11371-78"),
+        ("GOST 7798-70 M16x65", "Bolt_M16_01", 4, "6", "A2-70", 7900, "GOST 7798-70"),
+        ("GOST 5915-70 M16", "Nut_M16_01", 4, "7", "A2-70", 7900, "GOST 5915-70"),
     ]
 
     csv_lines = ["balloon,part_number,qty,mass_each_kg,material,cad_status"]
     total_mass_kg = 0.0
-    for pn, sample_part, qty, bal, mat, rho in specs:
+    for pn, sample_part, qty, bal, mat, rho, std_ref in specs:
         mass_each = round(part_vols[sample_part] * rho * 1e-9, 6)
         total_mass_kg += qty * mass_each
         cad_parts.append({"part_number": pn, "qty": qty, "mass_each_kg": mass_each, "material": mat})
@@ -354,16 +366,17 @@ def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
             "qty": qty,
             "mass_each_kg": mass_each,
             "material": mat,
+            "standard_ref": std_ref,
             "cad_status": "modeled",
         })
         callouts.append({"balloon": bal, "part_number": pn, "qty": qty, "material": mat})
         csv_lines.append(f"{bal},{pn},{qty},{mass_each:.6f},{mat},modeled")
 
-    # Add 1 real non-modeled consumable (Loctite threadlocker) + 2 E4 sensors (modeled as consumables/kit)
+    # Add 1 real non-modeled consumable (Loctite threadlocker) + 2 E4 sensors (kit)
     consumables = [
-        ("HX200-PE1-PT100", 1, "7", 0.045, "SS316L", "consumable"),
-        ("HX200-TE1-PT100", 1, "8", 0.032, "SS316L", "consumable"),
-        ("LOCTITE-243", 1, "9", 0.005, "Methacrylate", "consumable"),
+        ("HX200-PE1-PT100", 1, "8", 0.045, "SS316L", "unmodeled_discrete"),
+        ("HX200-TE1-PT100", 1, "9", 0.032, "SS316L", "unmodeled_discrete"),
+        ("LOCTITE-243", 1, "10", 0.005, "Methacrylate", "bulk_consumable"),
     ]
     for pn, qty, bal, mass_each, mat, st in consumables:
         total_mass_kg += qty * mass_each
@@ -373,6 +386,7 @@ def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
             "qty": qty,
             "mass_each_kg": mass_each,
             "material": mat,
+            "standard_ref": None,
             "cad_status": st,
         })
         callouts.append({"balloon": bal, "part_number": pn, "qty": qty, "material": mat})
@@ -387,14 +401,12 @@ def _emit_rkd_package(asm_step: Path, part_vols: dict[str, float]) -> Path:
     ]
 
     ssot_pkg = {
-        "schema": "engcert.rkd_ssot_package.v1",
         "document_header": {
             "designation": "HX200.000.000",
             "title": "Bolted Pressure Flange Assembly PN25",
             "revision": "Rev B",
         },
         "declared_total_mass_kg": round(total_mass_kg, 6),
-        "cited_standards": ["GOST 33259-2015", "GOST 7798-70", "GOST 11371-78"],
         "source_artifacts": {
             "cad_step": {"path": "../hx200_rev_b.step", "sha256": _sha256(asm_step)},
             "bom_csv": {"path": "hx200_bom_rev_b.csv", "sha256": _sha256(bom_csv)},
@@ -439,10 +451,17 @@ def main() -> int:
     print("Emitted real raw-table RKD package rkd/hx200_ssot_package.json")
 
     charter = {
-        "projectName": "HX-200 Bolted Pressure Flange Assembly (PN25, Live CCX + RKD)",
-        "requiredModes": ["pressure_2p5MPa", "modal_cover", "rkd_eskd"],
+        "projectName": "HX-200 Bolted Pressure Flange Assembly (PN25 @ 2.5 MPa, Live CCX + RKD)",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.20},
+        "requiredModes": [
+            {"name": "pressure_2p5MPa", "kind": "physics"},
+            {"name": "modal_cover", "kind": "physics"},
+            {"name": "rkd_eskd", "kind": "rkd"},
+        ],
         "allowedDetachedParts": [],
         "allowedCollisions": [],
+        "artifactPolicies": {},
+        "runAuditPolicies": {},
         "requirements": [
             {
                 "reqId": "R0_pressure_units",
@@ -521,18 +540,16 @@ def main() -> int:
                     "massRollupTolPermille": 5,
                     "requireMaterialOnDraws": True,
                     "requireE4Schematic": True,
-                    "allowedStandards": ["GOST 33259-2015", "GOST 7798-70", "GOST 11371-78"],
+                    "allowedStandards": ["GOST 33259-2015", "GOST 7798-70", "GOST 11371-78", "GOST 5915-70"],
                 },
             },
         ],
     }
 
     manifest_ok = {
-        "revision": "HX-200 Rev B (100% live gmsh+ccx + raw RKD SSOT)",
+        "revision": "HX-200 Rev B (2.5 MPa live gmsh+ccx + raw RKD SSOT)",
         "geometry": {
             "stepPath": "../../examples/hx200_flange/hx200_rev_b.step",
-            "volTolMm3": 0.001,
-            "contactTolMm": 0.20,
         },
         "runs": [
             {
@@ -561,6 +578,8 @@ def main() -> int:
                 "medPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_medium.dat",
                 "coarsePath": "../../examples/hx200_flange/raw_ccx/hx200_cover_coarse.dat",
                 "meshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_fine_mesh_manifest.json",
+                "medMeshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_medium_mesh_manifest.json",
+                "coarseMeshManifestPath": "../../examples/hx200_flange/raw_ccx/hx200_cover_coarse_mesh_manifest.json",
             }
         ],
         "rkdPackages": [
@@ -576,8 +595,6 @@ def main() -> int:
         "revision": "HX-200 Draft A (bolt collision + stale STEP hash across FEM & RKD)",
         "geometry": {
             "stepPath": "../../examples/hx200_flange/hx200_draft_a.step",
-            "volTolMm3": 0.001,
-            "contactTolMm": 0.20,
         },
         "runs": manifest_ok["runs"],
         "gciStudies": manifest_ok["gciStudies"],

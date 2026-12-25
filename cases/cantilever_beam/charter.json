@@ -1,11 +1,23 @@
 {
   "projectName": "Cantilever Beam S355 (200x20x10 mm, F=500 N)",
+  "geometryPolicy": {
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
   "requiredModes": [
-    "static_500N",
-    "modal_free"
+    {
+      "name": "static_500N",
+      "kind": "physics"
+    },
+    {
+      "name": "modal_free",
+      "kind": "physics"
+    }
   ],
   "allowedDetachedParts": [],
   "allowedCollisions": [],
+  "artifactPolicies": {},
+  "runAuditPolicies": {},
   "requirements": [
     {
       "reqId": "R0_static_units",

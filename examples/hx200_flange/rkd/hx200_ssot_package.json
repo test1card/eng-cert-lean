@@ -1,24 +1,18 @@
 {
-  "schema": "engcert.rkd_ssot_package.v1",
   "document_header": {
     "designation": "HX200.000.000",
     "title": "Bolted Pressure Flange Assembly PN25",
     "revision": "Rev B"
   },
-  "declared_total_mass_kg": 16.913256,
-  "cited_standards": [
-    "GOST 33259-2015",
-    "GOST 7798-70",
-    "GOST 11371-78"
-  ],
+  "declared_total_mass_kg": 16.832169,
   "source_artifacts": {
     "cad_step": {
       "path": "../hx200_rev_b.step",
-      "sha256": "2576f55e669da21185a513d905776416b978e9ad8ae66eb809f724277bb1e94a"
+      "sha256": "0e5e5d48de0a516aabdfe1abf6e9de11c6c6d99bf0102e8598c79bc2d51df95e"
     },
     "bom_csv": {
       "path": "hx200_bom_rev_b.csv",
-      "sha256": "f6b48fb86730cf52c4ced599e615367f9c565569b5f1333b5ac0e74711b29327"
+      "sha256": "468971fa6887441cfc14b469f0c59398c4ad5a8107654f24c5509534fa858841"
     },
     "e4_csv": {
       "path": "hx200_e4_sensors.csv",
@@ -29,14 +23,14 @@
     {
       "part_number": "HX200.001",
       "qty": 1,
-      "mass_each_kg": 3.097359,
-      "material": "12Kh18N10T"
+      "mass_each_kg": 3.077755,
+      "material": "SS304L"
     },
     {
       "part_number": "HX200.002",
       "qty": 1,
-      "mass_each_kg": 5.698545,
-      "material": "12Kh18N10T"
+      "mass_each_kg": 5.662478,
+      "material": "SS304L"
     },
     {
       "part_number": "HX200.003",
@@ -48,7 +42,7 @@
       "part_number": "HX200.004",
       "qty": 1,
       "mass_each_kg": 6.969932,
-      "material": "12Kh18N10T"
+      "material": "SS304L"
     },
     {
       "part_number": "GOST 11371-78 M16",
@@ -59,7 +53,13 @@
     {
       "part_number": "GOST 7798-70 M16x65",
       "qty": 4,
-      "mass_each_kg": 0.188026,
+      "mass_each_kg": 0.150401,
+      "material": "A2-70"
+    },
+    {
+      "part_number": "GOST 5915-70 M16",
+      "qty": 4,
+      "mass_each_kg": 0.031271,
       "material": "A2-70"
     }
   ],
@@ -68,16 +68,18 @@
       "part_number": "HX200.001",
       "balloon": "1",
       "qty": 1,
-      "mass_each_kg": 3.097359,
-      "material": "12Kh18N10T",
+      "mass_each_kg": 3.077755,
+      "material": "SS304L",
+      "standard_ref": null,
       "cad_status": "modeled"
     },
     {
       "part_number": "HX200.002",
       "balloon": "2",
       "qty": 1,
-      "mass_each_kg": 5.698545,
-      "material": "12Kh18N10T",
+      "mass_each_kg": 5.662478,
+      "material": "SS304L",
+      "standard_ref": "GOST 33259-2015",
       "cad_status": "modeled"
     },
     {
@@ -86,6 +88,7 @@
       "qty": 1,
       "mass_each_kg": 0.227244,
       "material": "Cu-OFHC",
+      "standard_ref": null,
       "cad_status": "modeled"
     },
     {
@@ -93,7 +96,8 @@
       "balloon": "4",
       "qty": 1,
       "mass_each_kg": 6.969932,
-      "material": "12Kh18N10T",
+      "material": "SS304L",
+      "standard_ref": "GOST 33259-2015",
       "cad_status": "modeled"
     },
     {
@@ -102,39 +106,53 @@
       "qty": 4,
       "mass_each_kg": 0.021518,
       "material": "A2-70",
+      "standard_ref": "GOST 11371-78",
       "cad_status": "modeled"
     },
     {
       "part_number": "GOST 7798-70 M16x65",
       "balloon": "6",
       "qty": 4,
-      "mass_each_kg": 0.188026,
+      "mass_each_kg": 0.150401,
       "material": "A2-70",
+      "standard_ref": "GOST 7798-70",
+      "cad_status": "modeled"
+    },
+    {
+      "part_number": "GOST 5915-70 M16",
+      "balloon": "7",
+      "qty": 4,
+      "mass_each_kg": 0.031271,
+      "material": "A2-70",
+      "standard_ref": "GOST 5915-70",
       "cad_status": "modeled"
     },
     {
       "part_number": "HX200-PE1-PT100",
-      "balloon": "7",
+      "balloon": "8",
       "qty": 1,
       "mass_each_kg": 0.045,
       "material": "SS316L",
-      "cad_status": "consumable"
+      "standard_ref": null,
+      "cad_status": "unmodeled_discrete"
     },
     {
       "part_number": "HX200-TE1-PT100",
-      "balloon": "8",
+      "balloon": "9",
       "qty": 1,
       "mass_each_kg": 0.032,
       "material": "SS316L",
-      "cad_status": "consumable"
+      "standard_ref": null,
+      "cad_status": "unmodeled_discrete"
     },
     {
       "part_number": "LOCTITE-243",
-      "balloon": "9",
+      "balloon": "10",
       "qty": 1,
       "mass_each_kg": 0.005,
       "material": "Methacrylate",
-      "cad_status": "consumable"
+      "standard_ref": null,
+      "cad_status": "bulk_consumable"
     }
   ],
   "drawing_callouts": [
@@ -142,13 +160,13 @@
       "balloon": "1",
       "part_number": "HX200.001",
       "qty": 1,
-      "material": "12Kh18N10T"
+      "material": "SS304L"
     },
     {
       "balloon": "2",
       "part_number": "HX200.002",
       "qty": 1,
-      "material": "12Kh18N10T"
+      "material": "SS304L"
     },
     {
       "balloon": "3",
@@ -160,7 +178,7 @@
       "balloon": "4",
       "part_number": "HX200.004",
       "qty": 1,
-      "material": "12Kh18N10T"
+      "material": "SS304L"
     },
     {
       "balloon": "5",
@@ -176,18 +194,24 @@
     },
     {
       "balloon": "7",
+      "part_number": "GOST 5915-70 M16",
+      "qty": 4,
+      "material": "A2-70"
+    },
+    {
+      "balloon": "8",
       "part_number": "HX200-PE1-PT100",
       "qty": 1,
       "material": "SS316L"
     },
     {
-      "balloon": "8",
+      "balloon": "9",
       "part_number": "HX200-TE1-PT100",
       "qty": 1,
       "material": "SS316L"
     },
     {
-      "balloon": "9",
+      "balloon": "10",
       "part_number": "LOCTITE-243",
       "qty": 1,
       "material": "Methacrylate"

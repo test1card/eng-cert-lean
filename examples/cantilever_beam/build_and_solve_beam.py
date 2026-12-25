@@ -195,13 +195,17 @@ def _run_ccx_case(
     if res.returncode != 0 or "Job finished" not in res.stdout:
         raise RuntimeError(f"CalculiX failed on {stem}:\n{res.stdout[-800:]}\n{res.stderr[-800:]}")
 
-    # Emit cryptographic mesh provenance manifest binding STEP -> INP
+    # Emit full run provenance manifest binding STEP -> INP -> DAT/STA/LOG (closes P0-2!)
+    dat_path = RAW_DIR / f"{stem}.dat"
+    sta_path = RAW_DIR / f"{stem}.sta"
+    log_path = RAW_DIR / f"{stem}.log"
     mm_path = RAW_DIR / f"{stem}_mesh_manifest.json"
     mm_path.write_text(
         json.dumps(
             {
-                "schema": "engcert.mesh_manifest.v1",
+                "schema": "engcert.run_manifest.v4.1",
                 "mesher": "gmsh",
+                "solver": "CalculiX",
                 "lc_mm": lc_mm,
                 "nodes": len(nodes),
                 "elements_c3d10": len(elems),
@@ -209,13 +213,17 @@ def _run_ccx_case(
                 "step_sha256": _sha256(step_path),
                 "inp_file": inp_path.name,
                 "inp_sha256": _sha256(inp_path),
+                "dat_file": dat_path.name,
+                "dat_sha256": _sha256(dat_path),
+                "sta_sha256": _sha256(sta_path) if sta_path.is_file() else "",
+                "log_sha256": _sha256(log_path) if log_path.is_file() else "",
             },
             indent=2,
         )
         + "\n",
         encoding="utf-8",
     )
-    return RAW_DIR / f"{stem}.dat", mm_path
+    return dat_path, mm_path
 
 
 def main() -> int:
@@ -245,9 +253,15 @@ def main() -> int:
 
     charter = {
         "projectName": "Cantilever Beam S355 (200x20x10 mm, F=500 N)",
-        "requiredModes": ["static_500N", "modal_free"],
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.20},
+        "requiredModes": [
+            {"name": "static_500N", "kind": "physics"},
+            {"name": "modal_free", "kind": "physics"},
+        ],
         "allowedDetachedParts": [],
         "allowedCollisions": [],
+        "artifactPolicies": {},
+        "runAuditPolicies": {},
         "requirements": [
             {
                 "reqId": "R0_static_units",
@@ -351,8 +365,6 @@ def main() -> int:
         "revision": "Rev A (500 N nominal, live gmsh+ccx)",
         "geometry": {
             "stepPath": "../../examples/cantilever_beam/beam_200x20x10.step",
-            "volTolMm3": 0.001,
-            "contactTolMm": 0.20,
         },
         "runs": [
             {
@@ -381,6 +393,8 @@ def main() -> int:
                 "medPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
                 "coarsePath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
                 "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json",
+                "medMeshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium_mesh_manifest.json",
+                "coarseMeshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse_mesh_manifest.json",
             }
         ],
         "rkdPackages": [],
@@ -391,8 +405,6 @@ def main() -> int:
         "revision": "Rev B (overloaded 700 N + stale GCI fine run)",
         "geometry": {
             "stepPath": "../../examples/cantilever_beam/beam_200x20x10.step",
-            "volTolMm3": 0.001,
-            "contactTolMm": 0.20,
         },
         "runs": [
             {
@@ -421,6 +433,8 @@ def main() -> int:
                 "medPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
                 "coarsePath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
                 "meshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_fine_mesh_manifest.json",
+                "medMeshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_medium_mesh_manifest.json",
+                "coarseMeshManifestPath": "../../examples/cantilever_beam/raw_ccx/beam_static_coarse_mesh_manifest.json",
             }
         ],
         "rkdPackages": [],

@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Pure-Python reference oracle matching EngCert.Spec v4 + EngCert.Core 1:1.
+"""Pure-Python reference oracle matching EngCert.Spec v4.1 + EngCert.Core 1:1.
 
 Used by the randomized logic fuzzer to cross-check Lean 4 kernel verdicts.
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
+
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def is_valid_sha256_hex(s: Any) -> bool:
+    return isinstance(s, str) and bool(_HEX64_RE.match(s))
 
 
 def rel_within_permille(measured: int, target: int, tol_permille: int) -> bool:
@@ -41,11 +48,26 @@ def _is_strictly_sorted(xs: list[str]) -> bool:
     return all(xs[i] < xs[i + 1] for i in range(len(xs) - 1))
 
 
+def _req_covers_mode(req: dict[str, Any], ms: dict[str, str]) -> bool:
+    t = req["type"]
+    name = ms["name"]
+    kind = ms["kind"]
+    if t in ("runParity", "runLowerBound", "runUpperBound", "submodelMassParity", "crossSolver", "gciConverged"):
+        return req.get("mode") == name and kind == "physics"
+    if t == "rkdPackage":
+        return req.get("mode") == name and kind in ("rkd", "artifact")
+    if t == "artifactBound":
+        return req.get("mode") == name and kind == "artifact"
+    return False
+
+
 def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) -> bool:
-    if not pkg.get("packageSha256") or pkg.get("embeddedCadStepSha") != cad_hash:
+    if not is_valid_sha256_hex(pkg.get("packageSha256")):
+        return False
+    if not is_valid_sha256_hex(pkg.get("embeddedCadStepSha")) or pkg.get("embeddedCadStepSha") != cad_hash:
         return False
     srcs = pkg.get("sourceDigests", [])
-    if not srcs or any(not s["expectedSha256"] or s["expectedSha256"] != s["actualSha256"] for s in srcs):
+    if not srcs or any(not is_valid_sha256_hex(s["expectedSha256"]) or s["expectedSha256"] != s["actualSha256"] for s in srcs):
         return False
     boms = pkg.get("bomItems", [])
     cads = pkg.get("cadParts", [])
@@ -101,19 +123,30 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         errs.append("[CHARTER] Empty requirements")
     if not _all_distinct([r["reqId"] for r in reqs]):
         errs.append("[CHARTER] Duplicate reqId")
-    covered_modes = {r["mode"] for r in reqs if r["type"] not in ("cadLowerBound", "cadUpperBound")}
-    for m in charter.get("requiredModes", []):
-        if m not in covered_modes:
-            errs.append(f"[CHARTER/MODE] Uncovered mode: {m}")
+    for ms in charter.get("requiredModes", []):
+        if not any(_req_covers_mode(r, ms) for r in reqs):
+            errs.append(f"[CHARTER/MODE] Uncovered {ms['kind']} mode: {ms['name']}")
+
+    gp = charter.get("geometryPolicy") or {"volTolMm3": 0.001, "contactTolMm": 0.20}
+    max_vol_milli = int(round(float(gp.get("volTolMm3", 0.001)) * 1000.0))
+    max_contact_um = int(round(float(gp.get("contactTolMm", 0.20)) * 1000.0))
 
     cad = pkg["cad"]
     cad_hash = cad["cadHash"]
-    if not cad_hash:
-        errs.append("[CAD] Missing cadHash")
+    if not is_valid_sha256_hex(cad_hash):
+        errs.append("[CAD] Invalid cadHash")
+    if cad["volTolMilliMm3"] > max_vol_milli:
+        errs.append("[CAD] volTolMilliMm3 exceeds charter")
+    if cad["contactTolUm"] > max_contact_um:
+        errs.append("[CAD] contactTolUm exceeds charter")
     if cad["totalSolids"] <= 0:
         errs.append("[CAD] totalSolids <= 0")
     if cad["invalidSolids"] != 0:
         errs.append("[CAD] invalidSolids != 0")
+    if cad["booleanErrors"] != 0:
+        errs.append("[CAD] booleanErrors != 0")
+    if len(cad.get("collisions", [])) != cad["reportedCollisionCount"]:
+        errs.append("[CAD] Truncated collision list")
     allowed_cols = charter.get("allowedCollisions", [])
     for col in cad.get("collisions", []):
         ok = any(
@@ -134,7 +167,13 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     if not _all_distinct([r["runId"] for r in runs]):
         errs.append("[FEM] Duplicate runId")
     for r in runs:
-        if not (r["cadHash"] == cad_hash and bool(r["bundleSha256"]) and r["runCompleted"] is True and r["solverErrors"] == 0 and _all_distinct([m["key"] for m in r.get("metrics", [])])):
+        if not (
+            r["cadHash"] == cad_hash
+            and is_valid_sha256_hex(r["bundleSha256"])
+            and r["runCompleted"] is True
+            and r["solverErrors"] == 0
+            and _all_distinct([m["key"] for m in r.get("metrics", [])])
+        ):
             errs.append(f"[FEM/INTEGRITY] {r['runId']}")
 
     gcis = pkg.get("gci", [])
@@ -142,7 +181,17 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         errs.append("[GCI] Duplicate studyId")
     for g in gcis:
         hs = [g["fineBundleSha256"], g["medBundleSha256"], g["coarseBundleSha256"]]
-        if not (g["cadHash"] == cad_hash and all(bool(h) for h in hs) and len(set(hs)) == 3):
+        if not (
+            g["cadHash"] == cad_hash
+            and g["medCadHash"] == cad_hash
+            and g["coarseCadHash"] == cad_hash
+            and g["medCompleted"] is True
+            and g["medErrors"] == 0
+            and g["coarseCompleted"] is True
+            and g["coarseErrors"] == 0
+            and all(is_valid_sha256_hex(h) for h in hs)
+            and len(set(hs)) == 3
+        ):
             errs.append(f"[GCI/INTEGRITY] {g['studyId']}")
 
     rkds = pkg.get("rkdPackages", [])
@@ -153,7 +202,11 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     if not _all_distinct([a["artifactId"] for a in arts]):
         errs.append("[ARTIFACT] Duplicate artifactId")
     for a in arts:
-        if not (a["cadHash"] == cad_hash and bool(a["artifactSha256"]) and _all_distinct([m["key"] for m in a.get("metrics", [])])):
+        if not (
+            a["cadHash"] == cad_hash
+            and is_valid_sha256_hex(a["artifactSha256"])
+            and _all_distinct([m["key"] for m in a.get("metrics", [])])
+        ):
             errs.append(f"[ARTIFACT/INTEGRITY] {a['artifactId']}")
 
     for req in reqs:
@@ -179,12 +232,20 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
             r = _lookup_by_id(runs, "runId", req["runId"])
             ok = r is not None and r["mode"] == req["mode"] and r["unitSystem"] == req["expectedUnits"]
         elif t == "submodelMassParity":
+            parts = req["parts"]
+            pnames = [p["partName"] for p in parts]
+            dom_ok = (
+                bool(parts)
+                and _all_distinct(pnames)
+                and all(int(p["densityKgM3"]) > 0 for p in parts)
+                and (("*" not in pnames) or len(parts) == 1)
+            )
             r = _lookup_by_id(runs, "runId", req["runId"])
-            if r and r["mode"] == req["mode"]:
+            if dom_ok and r and r["mode"] == req["mode"]:
                 v = _lookup_metric(r["metrics"], "mesh_mass_g")
                 exp_ug = 0
                 vols_ok = True
-                for pm in req["parts"]:
+                for pm in parts:
                     pname = pm["partName"]
                     if pname == "*":
                         pvol = int(cad["totalVolumeMm3"])
@@ -207,7 +268,7 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         elif t == "gciConverged":
             g = _lookup_by_id(gcis, "studyId", req["studyId"])
             tr = _lookup_by_id(runs, "runId", req["targetRunId"])
-            if g and tr and g["mode"] == req["mode"] and tr["mode"] == req["mode"] and g["fineBundleSha256"] == tr["bundleSha256"]:
+            if g and tr and g["mode"] == req["mode"] and tr["mode"] == req["mode"] and g["unitSystem"] == tr["unitSystem"] and g["fineBundleSha256"] == tr["bundleSha256"]:
                 e21 = g["f2Scaled"] - g["f1Scaled"]
                 e32 = g["f3Scaled"] - g["f2Scaled"]
                 st = g["status"].lower()

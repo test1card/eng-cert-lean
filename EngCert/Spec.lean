@@ -1,19 +1,14 @@
 /-
-  EngCert.Spec (v4) — Hardened, modular engineering & RKD qualification kernel in Lean 4.
+  EngCert.Spec (v4.1) — Hardened, modular engineering & RKD qualification kernel in Lean 4.
 
-  Closes every Red-Team vulnerability identified in v3.1:
-    1. Separate `Charter` (frozen before audit) vs `EvidencePackage` (pure raw extracted facts).
-    2. Real formal math inside Lean via `EngCert.Core.{Units, Physics, RkdSsot}`:
-       - `UnitSystem` enum frozen in Charter (no free-floating JSON unit multipliers),
-       - Multi-material `submodelMassParity` (`∑ V_i * rho_i`),
-       - Combined `absOrRelWithin` tolerance (safe at zero balance `sum Q = 0 ± absTol`),
-       - Raw-data `GciMathSound` on `(h1..h3, f1..f3)` bound to `targetRun.bundleSha256` & frozen `qoiKey`,
-       - Full raw-table `RkdPackageSound` (CAD <-> BOM <-> Drawing Callouts <-> E4 Schematic <-> Mass Rollup <-> Source SHA-256).
-    3. No hidden collision suppression: every OCCT collision `(partA, partB, volumeUm3)` enters Lean
-       and must be explicitly authorized in `Charter.allowedCollisions` with a volume cap.
-    4. `cadLowerBound` / `cadUpperBound` CANNOT cover physical operating modes in `Charter.requiredModes`.
-    5. Every `SolverRun` carries a whole-bundle SHA-256 (`dat + inp + sta + log`), non-empty `cadHash`
-       sourced from verified mesh/artifact provenance (never auto-stamped), and explicit `unitSystem`.
+  Closes all P0 & P1 kernel/spec gaps identified by independent GPT-6.3-Astra Red-Team audit:
+    1. Typed `ModeSpec` (`physics | rkd | artifact`): `runUnitSystem` and `cad*Bound` cover `none`;
+       a `physics` mode CANNOT be satisfied by an `rkdPackage` or `artifactBound` table!
+    2. Geometry tolerance bounds (`maxVolTolMilliMm3`, `maxContactTolUm`) frozen in `Charter`,
+       `booleanErrors = 0`, and `collisions.length = reportedCollisionCount` (forbids `collisions[:100]` truncation!).
+    3. Strict 64-hex SHA-256 validation (`isValidSha256Hex`) across CAD, SolverRun, GCI, RKD, and Artifact records.
+    4. Full 3-mesh `GciIntegrity` (`med`/`coarse` CAD hash + completion + 0 errors) and `g.unitSystem = tr.unitSystem`.
+    5. Non-overlapping `submodelMassParity` (unique part names, positive densities, `"*"` cannot mix with named parts).
     6. Formal diagnostic completeness: `diagnose_iff_qualified : diagnosePackage c p = [] ↔ QualifiedPackage c p`.
 -/
 import EngCert.Core.Units
@@ -27,6 +22,18 @@ open EngCert.Core
 structure MetricValue where
   key   : String
   value : Int
+  deriving Repr, DecidableEq
+
+/-- Category of a required operating/verification mode frozen in the Charter. -/
+inductive ModeKind where
+  | physics   -- MUST be backed by a physical FEM solver requirement (NOT runUnitSystem / rkd / artifact!)
+  | rkd       -- MUST be backed by an `rkdPackage` requirement
+  | artifact  -- MUST be backed by an `artifactBound` or `rkdPackage` requirement
+  deriving Repr, DecidableEq
+
+structure ModeSpec where
+  name : String
+  kind : ModeKind
   deriving Repr, DecidableEq
 
 /-- Explicit Charter authorization for an expected geometric interference (e.g. thread / O-ring squeeze). -/
@@ -71,24 +78,32 @@ def Requirement.id : Requirement → String
   | .rkdPackage id ..         => id
   | .artifactBound id ..      => id
 
-/-- Physical / verification operating mode covered by this requirement (none for static CAD bounds). -/
-def Requirement.coveredMode : Requirement → Option String
-  | .runParity _ m ..          => some m
-  | .runLowerBound _ m ..      => some m
-  | .runUpperBound _ m ..      => some m
-  | .runUnitSystem _ m ..      => some m
-  | .submodelMassParity _ m .. => some m
-  | .crossSolver _ m ..        => some m
-  | .gciConverged _ m ..       => some m
-  | .cadLowerBound ..          => none
-  | .cadUpperBound ..          => none
-  | .rkdPackage _ m ..         => some m
-  | .artifactBound _ m ..      => some m
+/-- Check whether requirement `r` is allowed to cover a required `ModeSpec`.
+    CRITICAL (P0-8): `runUnitSystem` and `cad*Bound` cover NOTHING; a `.physics` mode
+    can ONLY be covered by a physical FEM requirement (`runParity`, `runLowerBound`,
+    `runUpperBound`, `submodelMassParity`, `crossSolver`, `gciConverged`)! -/
+def Requirement.coversMode (ms : ModeSpec) : Requirement → Prop
+  | .runParity _ m ..          => ms.name = m ∧ ms.kind = .physics
+  | .runLowerBound _ m ..      => ms.name = m ∧ ms.kind = .physics
+  | .runUpperBound _ m ..      => ms.name = m ∧ ms.kind = .physics
+  | .submodelMassParity _ m .. => ms.name = m ∧ ms.kind = .physics
+  | .crossSolver _ m ..        => ms.name = m ∧ ms.kind = .physics
+  | .gciConverged _ m ..       => ms.name = m ∧ ms.kind = .physics
+  | .runUnitSystem ..          => False
+  | .cadLowerBound ..          => False
+  | .cadUpperBound ..          => False
+  | .rkdPackage _ m ..         => ms.name = m ∧ (ms.kind = .rkd ∨ ms.kind = .artifact)
+  | .artifactBound _ m ..      => ms.name = m ∧ ms.kind = .artifact
+
+instance (ms : ModeSpec) (r : Requirement) : Decidable (r.coversMode ms) := by
+  cases r <;> (unfold Requirement.coversMode; infer_instance)
 
 /-- Stage 1: Frozen Charter (stored & hashed separately from evidence/extraction manifests). -/
 structure Charter where
   projectName          : String
-  requiredModes        : List String
+  maxVolTolMilliMm3    : Nat     -- max allowed STEP collision threshold (e.g. 1 = 0.001 mm^3)
+  maxContactTolUm      : Nat     -- max allowed STEP contact graph tolerance (e.g. 200 = 0.20 mm)
+  requiredModes        : List ModeSpec
   allowedDetachedParts : List String
   allowedCollisions    : List AllowedCollision
   requirements         : List Requirement
@@ -96,23 +111,27 @@ structure Charter where
 
 /-- Stage 2: Raw STEP geometry evidence extracted via isolated FreeCAD/OpenCASCADE. -/
 structure CadEvidence where
-  cadHash        : String
-  totalSolids    : Nat
-  invalidSolids  : Nat                -- includes unclosed TopoDS_Shells!
-  collisions     : List CollisionRecord
-  detachedParts  : List String
-  totalVolumeMm3 : Nat
-  measurements   : List MetricValue   -- OCCT-computed metrics ONLY (bbox, volumes)
+  cadHash                : String
+  volTolMilliMm3         : Nat     -- actual vol_tol used by OCCT (must be <= Charter.maxVolTolMilliMm3)
+  contactTolUm           : Nat     -- actual contact_tol used by OCCT (must be <= Charter.maxContactTolUm)
+  totalSolids            : Nat
+  invalidSolids          : Nat     -- includes unclosed TopoDS_Shells & mixed stray shells/faces
+  booleanErrors          : Nat     -- count of OCCT boolean common() failures (must be 0!)
+  reportedCollisionCount : Nat     -- raw count before serialization (must equal collisions.length!)
+  collisions             : List CollisionRecord
+  detachedParts          : List String
+  totalVolumeMm3         : Nat
+  measurements           : List MetricValue
   deriving Repr, DecidableEq
 
-/-- Stage 3a: Raw FEM solver run extracted from a complete hashed solver bundle (`dat+inp+sta+log` or `out`). -/
+/-- Stage 3a: Raw FEM solver run extracted from a complete hashed solver bundle. -/
 structure SolverRun where
   runId          : String
   mode           : String
   solver         : String
   unitSystem     : UnitSystem
-  bundleSha256   : String             -- SHA-256 of the entire solver artifact bundle
-  cadHash        : String             -- sourced from verified mesh_manifest or embedded artifact digest
+  bundleSha256   : String          -- valid 64-hex SHA-256 of complete solver bundle (including *INCLUDEs)
+  cadHash        : String          -- verified STEP SHA-256 from run/mesh provenance manifest
   runCompleted   : Bool
   solverErrors   : Nat
   metrics        : List MetricValue
@@ -178,9 +197,13 @@ instance (allowed : List AllowedCollision) (col : CollisionRecord) :
   unfold CollisionAuthorized; infer_instance
 
 def CadIntegrity (c : Charter) (cad : CadEvidence) : Prop :=
-  cad.cadHash ≠ "" ∧
+  isValidSha256Hex cad.cadHash = true ∧
+  cad.volTolMilliMm3 ≤ c.maxVolTolMilliMm3 ∧
+  cad.contactTolUm ≤ c.maxContactTolUm ∧
   cad.totalSolids > 0 ∧
   cad.invalidSolids = 0 ∧
+  cad.booleanErrors = 0 ∧
+  cad.collisions.length = cad.reportedCollisionCount ∧
   (∀ col ∈ cad.collisions, CollisionAuthorized c.allowedCollisions col) ∧
   (∀ name ∈ cad.detachedParts, name ∈ c.allowedDetachedParts) ∧
   allDistinctList (cad.measurements.map (·.key))
@@ -190,7 +213,7 @@ instance (c : Charter) (cad : CadEvidence) : Decidable (CadIntegrity c cad) := b
 
 def RunIntegrity (cadHash : String) (r : SolverRun) : Prop :=
   r.cadHash = cadHash ∧
-  r.bundleSha256 ≠ "" ∧
+  isValidSha256Hex r.bundleSha256 = true ∧
   r.runCompleted = true ∧
   r.solverErrors = 0 ∧
   allDistinctList (r.metrics.map (·.key))
@@ -200,9 +223,15 @@ instance (h : String) (r : SolverRun) : Decidable (RunIntegrity h r) := by
 
 def GciIntegrity (cadHash : String) (g : GciRawStudy) : Prop :=
   g.cadHash = cadHash ∧
-  g.fineBundleSha256 ≠ "" ∧
-  g.medBundleSha256 ≠ "" ∧
-  g.coarseBundleSha256 ≠ "" ∧
+  g.medCadHash = cadHash ∧
+  g.coarseCadHash = cadHash ∧
+  g.medCompleted = true ∧
+  g.medErrors = 0 ∧
+  g.coarseCompleted = true ∧
+  g.coarseErrors = 0 ∧
+  isValidSha256Hex g.fineBundleSha256 = true ∧
+  isValidSha256Hex g.medBundleSha256 = true ∧
+  isValidSha256Hex g.coarseBundleSha256 = true ∧
   g.fineBundleSha256 ≠ g.medBundleSha256 ∧
   g.medBundleSha256 ≠ g.coarseBundleSha256 ∧
   g.fineBundleSha256 ≠ g.coarseBundleSha256
@@ -212,7 +241,7 @@ instance (h : String) (g : GciRawStudy) : Decidable (GciIntegrity h g) := by
 
 def ArtifactIntegrity (cadHash : String) (a : ArtifactRecord) : Prop :=
   a.cadHash = cadHash ∧
-  a.artifactSha256 ≠ "" ∧
+  isValidSha256Hex a.artifactSha256 = true ∧
   allDistinctList (a.metrics.map (·.key))
 
 instance (h : String) (a : ArtifactRecord) : Decidable (ArtifactIntegrity h a) := by
@@ -233,6 +262,16 @@ def resolvePartVolumes (cad : CadEvidence) : List PartMaterial → Option (List 
                   some ({ partName := pm.partName, volumeMm3 := v.toNat, densityKgM3 := pm.densityKgM3 } :: tail)
                 else none
             | none => none
+
+/-- Non-overlapping part-material domain invariant (no duplicate parts, positive densities, no `*` + named mix). -/
+def SubmodelDomainValid (parts : List PartMaterial) : Prop :=
+  parts ≠ [] ∧
+  allDistinctList (parts.map (·.partName)) ∧
+  (∀ pm ∈ parts, pm.densityKgM3 > 0) ∧
+  ("*" ∈ parts.map (·.partName) → parts.length = 1)
+
+instance (parts : List PartMaterial) : Decidable (SubmodelDomainValid parts) := by
+  unfold SubmodelDomainValid; infer_instance
 
 /-- Evaluate one frozen Charter requirement against raw EvidencePackage. -/
 def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
@@ -265,6 +304,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r => r.mode = mode ∧ r.unitSystem = expectedUnits
   | .submodelMassParity _ mode runId parts tol =>
+      SubmodelDomainValid parts ∧
       match lookupRun p.runs runId, resolvePartVolumes p.cad parts with
       | some r, some resolved =>
           r.mode = mode ∧
@@ -290,6 +330,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | some g, some tr =>
           g.mode = mode ∧
           tr.mode = mode ∧
+          g.unitSystem = tr.unitSystem ∧
           g.fineBundleSha256 = tr.bundleSha256 ∧
           GciMathSound g qoiKey formalOrderMilli maxGci allowMarginal
       | _, _ => False
@@ -374,18 +415,18 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       | none => dsimp only; infer_instance
       | some a => dsimp only; cases lookupMetric a.metrics metric <;> (dsimp only; infer_instance)
 
-/-- Every required operating mode must be covered by a NON-CAD verification requirement. -/
-def ModeHasRequirement (reqs : List Requirement) (m : String) : Prop :=
-  ∃ r ∈ reqs, r.coveredMode = some m
+/-- Every required mode must be covered by a requirement matching its `ModeKind`. -/
+def ModeHasRequirement (reqs : List Requirement) (ms : ModeSpec) : Prop :=
+  ∃ r ∈ reqs, r.coversMode ms
 
-instance (reqs : List Requirement) (m : String) : Decidable (ModeHasRequirement reqs m) := by
+instance (reqs : List Requirement) (ms : ModeSpec) : Decidable (ModeHasRequirement reqs ms) := by
   unfold ModeHasRequirement; infer_instance
 
-/-- MASTER QUALIFICATION PROPOSITION (v4). -/
+/-- MASTER QUALIFICATION PROPOSITION (v4.1). -/
 def QualifiedPackage (c : Charter) (p : EvidencePackage) : Prop :=
   c.requirements ≠ [] ∧
   allDistinctList (c.requirements.map Requirement.id) ∧
-  (∀ m ∈ c.requiredModes, ModeHasRequirement c.requirements m) ∧
+  (∀ ms ∈ c.requiredModes, ModeHasRequirement c.requirements ms) ∧
   CadIntegrity c p.cad ∧
   allDistinctList (p.runs.map (·.runId)) ∧
   (∀ r ∈ p.runs, RunIntegrity p.cad.cadHash r) ∧
@@ -451,7 +492,7 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
   | .gciConverged id mode studyId targetRunId qoi fo maxGci allowM =>
       let found := match lookupGci p.gci studyId, lookupRun p.runs targetRunId with
         | some g, some tr =>
-            s!"mode={g.mode}, fineBound={g.fineBundleSha256 == tr.bundleSha256}, qoi={g.qoiKey}/{qoi}, fo={g.formalOrderMilli}/{fo}, h=[{g.h1Um},{g.h2Um},{g.h3Um}], f=[{g.f1Scaled},{g.f2Scaled},{g.f3Scaled}], gci={g.gciFinePermille}‰, status={repr g.status}"
+            s!"mode={g.mode}, unitsMatch={g.unitSystem == tr.unitSystem}, fineBound={g.fineBundleSha256 == tr.bundleSha256}, qoi={g.qoiKey}/{qoi}, fo={g.formalOrderMilli}/{fo}, h=[{g.h1Um},{g.h2Um},{g.h3Um}], f=[{g.f1Scaled},{g.f2Scaled},{g.f3Scaled}], gci={g.gciFinePermille}‰, status={repr g.status}"
         | none, _ => "study_missing"
         | _, none => s!"target_run_missing({targetRunId})"
       s!"[REQ/{id}] gciConverged({studyId} -> {targetRunId}, <= {maxGci}‰, allowMarginal={allowM}, mode={mode}): {found}"
@@ -464,7 +505,7 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
       | none => s!"[REQ/{id}] rkdPackage({pkgId}): package_missing"
       | some pkg =>
           let sub := diagnoseRkd rc p.cad.cadHash pkg
-          s!"[REQ/{id}] rkdPackage({pkgId}) failed ({sub.length} issues): {String.intercalate "; " (sub.take 5)}"
+          s!"[REQ/{id}] rkdPackage({pkgId}) failed ({sub.length} issues): {String.intercalate "; " (sub.take 10)}"
   | .artifactBound id mode artId metric lo hi =>
       let found := match lookupArtifact p.artifacts artId with
         | none => "artifact_missing"
@@ -475,12 +516,19 @@ def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
   let charterErrs :=
     (checkObligation (c.requirements ≠ []) "[CHARTER] Empty requirements list (vacuous charter forbidden)") ++
     (checkObligation (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs") ++
-    (checkAll c.requiredModes (ModeHasRequirement c.requirements) fun m =>
-      s!"[CHARTER/MODE] Required operating mode has no non-CAD verification requirement: {m}")
+    (checkAll c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
+      s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   let cadErrs :=
-    (checkObligation (p.cad.cadHash ≠ "") "[CAD] Missing STEP SHA-256 hash") ++
+    (checkObligation (isValidSha256Hex p.cad.cadHash = true) "[CAD] Invalid or missing STEP SHA-256 hash") ++
+    (checkObligation (p.cad.volTolMilliMm3 ≤ c.maxVolTolMilliMm3)
+      s!"[CAD] volTolMilliMm3={p.cad.volTolMilliMm3} exceeds Charter.maxVolTolMilliMm3={c.maxVolTolMilliMm3}") ++
+    (checkObligation (p.cad.contactTolUm ≤ c.maxContactTolUm)
+      s!"[CAD] contactTolUm={p.cad.contactTolUm} exceeds Charter.maxContactTolUm={c.maxContactTolUm}") ++
     (checkObligation (p.cad.totalSolids > 0) s!"[CAD] totalSolids={p.cad.totalSolids} (must be > 0)") ++
-    (checkObligation (p.cad.invalidSolids = 0) s!"[CAD] invalidSolids={p.cad.invalidSolids} (includes unclosed shells)") ++
+    (checkObligation (p.cad.invalidSolids = 0) s!"[CAD] invalidSolids={p.cad.invalidSolids} (includes unclosed/stray shells)") ++
+    (checkObligation (p.cad.booleanErrors = 0) s!"[CAD] booleanErrors={p.cad.booleanErrors} (OCCT common() failure)") ++
+    (checkObligation (p.cad.collisions.length = p.cad.reportedCollisionCount)
+      s!"[CAD] Truncated collision list: {p.cad.collisions.length} passed vs {p.cad.reportedCollisionCount} reported") ++
     (checkAll p.cad.collisions (CollisionAuthorized c.allowedCollisions) fun col =>
       s!"[CAD] Unauthorized collision ({col.partA}, {col.partB}) vol={col.volumeMilliMm3}e-3 mm^3") ++
     (checkAll p.cad.detachedParts (fun name => name ∈ c.allowedDetachedParts) fun name =>
@@ -489,41 +537,41 @@ def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
   let runErrs :=
     (checkObligation (allDistinctList (p.runs.map (·.runId))) "[FEM] Duplicate runId in solver runs") ++
     (checkAll p.runs (RunIntegrity p.cad.cadHash) fun r =>
-      s!"[FEM/INTEGRITY] {r.runId} ({r.solver}): cadHashMatch={r.cadHash == p.cad.cadHash}, shaPresent={r.bundleSha256 != ""}, completed={r.runCompleted}, errs={r.solverErrors}")
+      s!"[FEM/INTEGRITY] {r.runId} ({r.solver}): cadHashMatch={r.cadHash == p.cad.cadHash}, shaValid={isValidSha256Hex r.bundleSha256}, completed={r.runCompleted}, errs={r.solverErrors}")
   let gciErrs :=
     (checkObligation (allDistinctList (p.gci.map (·.studyId))) "[GCI] Duplicate studyId in GCI studies") ++
     (checkAll p.gci (GciIntegrity p.cad.cadHash) fun g =>
-      s!"[GCI/INTEGRITY] {g.studyId}: cadHashMatch={g.cadHash == p.cad.cadHash}, distinctHashes={g.fineBundleSha256 != g.medBundleSha256 && g.medBundleSha256 != g.coarseBundleSha256 && g.fineBundleSha256 != g.coarseBundleSha256}")
+      s!"[GCI/INTEGRITY] {g.studyId}: fineCad={g.cadHash == p.cad.cadHash}, medCad={g.medCadHash == p.cad.cadHash}, coarseCad={g.coarseCadHash == p.cad.cadHash}, medOk={g.medCompleted && g.medErrors == 0}, coarseOk={g.coarseCompleted && g.coarseErrors == 0}, distinctValidHashes={isValidSha256Hex g.fineBundleSha256 && isValidSha256Hex g.medBundleSha256 && isValidSha256Hex g.coarseBundleSha256 && g.fineBundleSha256 != g.medBundleSha256 && g.medBundleSha256 != g.coarseBundleSha256 && g.fineBundleSha256 != g.coarseBundleSha256}")
   let rkdErrs :=
     checkObligation (allDistinctList (p.rkdPackages.map (·.packageId))) "[RKD] Duplicate packageId"
   let artErrs :=
     (checkObligation (allDistinctList (p.artifacts.map (·.artifactId))) "[ARTIFACT] Duplicate artifactId") ++
     (checkAll p.artifacts (ArtifactIntegrity p.cad.cadHash) fun a =>
-      s!"[ARTIFACT/INTEGRITY] {a.artifactId} ({a.kind}): cadHashMatch={a.cadHash == p.cad.cadHash}, shaPresent={a.artifactSha256 != ""}")
+      s!"[ARTIFACT/INTEGRITY] {a.artifactId} ({a.kind}): cadHashMatch={a.cadHash == p.cad.cadHash}, shaValid={isValidSha256Hex a.artifactSha256}")
   let reqErrs :=
     checkAll c.requirements (RequirementSatisfied p) (describeReqFailure p)
   charterErrs ++ cadErrs ++ runErrs ++ gciErrs ++ rkdErrs ++ artErrs ++ reqErrs
 
 /-! ### Universal anti-gaming meta-theorems -/
 
-/-- Every required operating mode is backed by an actually satisfied NON-CAD verification requirement. -/
-theorem qualified_modes_backed_by_non_cad_requirements (c : Charter) (p : EvidencePackage)
-    (h : QualifiedPackage c p) (m : String) (hm : m ∈ c.requiredModes) :
-    ∃ req ∈ c.requirements, req.coveredMode = some m ∧ RequirementSatisfied p req := by
-  have ⟨req, hreq, hmode⟩ := h.2.2.1 m hm
-  exact ⟨req, hreq, hmode, h.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
+/-- Every required `.physics` mode MUST be backed by an actually satisfied physical FEM requirement (never RKD/unit/CAD!). -/
+theorem qualified_physics_modes_backed_by_solver_physics (c : Charter) (p : EvidencePackage)
+    (h : QualifiedPackage c p) (m : String) (hm : ModeSpec.mk m .physics ∈ c.requiredModes) :
+    ∃ req ∈ c.requirements, req.coversMode ⟨m, .physics⟩ ∧ RequirementSatisfied p req := by
+  have ⟨req, hreq, hcov⟩ := h.2.2.1 ⟨m, .physics⟩ hm
+  exact ⟨req, hreq, hcov, h.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
 
-/-- Every solver run and external artifact shares the exact STEP SHA-256 and non-empty bundle/artifact SHA-256. -/
+/-- Every solver run and external artifact shares the exact live STEP SHA-256 and valid 64-hex digests. -/
 theorem qualified_unifies_all_revisions (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p)
     (r : SolverRun) (hr : r ∈ p.runs)
     (a : ArtifactRecord) (ha : a ∈ p.artifacts) :
-    r.cadHash = a.cadHash ∧ r.bundleSha256 ≠ "" ∧ a.artifactSha256 ≠ "" := by
+    r.cadHash = a.cadHash ∧ isValidSha256Hex r.bundleSha256 = true ∧ isValidSha256Hex a.artifactSha256 = true := by
   have hrI := h.2.2.2.2.2.1 r hr
   have haI := h.2.2.2.2.2.2.2.2.2.2.1 a ha
   exact ⟨hrI.1.trans haI.1.symm, hrI.2.1, haI.2.1⟩
 
-/-- Every GCI requirement proves raw monotonic convergence on 3 distinct bundles and binds fine mesh to targetRun. -/
+/-- Every GCI requirement binds fine mesh & unitSystem to targetRun and proves raw monotonic convergence. -/
 theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p)
     (id mode studyId targetRunId qoi : String) (fo mg : Nat) (am : Bool)
@@ -531,6 +579,7 @@ theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePacka
     ∃ g tr,
       lookupGci p.gci studyId = some g ∧
       lookupRun p.runs targetRunId = some tr ∧
+      g.unitSystem = tr.unitSystem ∧
       g.fineBundleSha256 = tr.bundleSha256 ∧
       g.f2Scaled ≠ g.f1Scaled ∧
       Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled) := by
@@ -543,8 +592,8 @@ theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePacka
     | none => rw [hg, hr] at hsat; exact False.elim hsat
     | some tr =>
       rw [hg, hr] at hsat
-      have ⟨hne, hlt⟩ := gci_sound_forbids_tied_or_divergent g qoi fo mg am hsat.2.2.2
-      exact ⟨g, tr, rfl, rfl, hsat.2.2.1, hne, hlt⟩
+      have ⟨hne, hlt⟩ := gci_sound_forbids_tied_or_divergent g qoi fo mg am hsat.2.2.2.2
+      exact ⟨g, tr, rfl, rfl, hsat.2.2.1, hsat.2.2.2.1, hne, hlt⟩
 
 /-- A cross-solver requirement can never be satisfied by comparing the same solver or same bundle against itself. -/
 theorem qualified_cross_solver_truly_independent (c : Charter) (p : EvidencePackage)
@@ -566,12 +615,15 @@ theorem qualified_cross_solver_truly_independent (c : Charter) (p : EvidencePack
       rw [hA, hB] at hrest
       exact ⟨hne, rA, rB, rfl, rfl, hrest.2.2.1, hrest.2.2.2.1⟩
 
-/-- No unauthorized collision or detached part can slip through a qualified package. -/
+/-- No truncated collision list, boolean failure, or unauthorized CAD defect can slip through a qualified package. -/
 theorem qualified_forbids_unauthorized_cad_defects (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p) :
+    p.cad.booleanErrors = 0 ∧
+    p.cad.collisions.length = p.cad.reportedCollisionCount ∧
     (∀ col ∈ p.cad.collisions, CollisionAuthorized c.allowedCollisions col) ∧
     (∀ name ∈ p.cad.detachedParts, name ∈ c.allowedDetachedParts) :=
-  ⟨h.2.2.2.1.2.2.2.1, h.2.2.2.1.2.2.2.2.1⟩
+  let hc := h.2.2.2.1
+  ⟨hc.2.2.2.2.2.1, hc.2.2.2.2.2.2.1, hc.2.2.2.2.2.2.2.1, hc.2.2.2.2.2.2.2.2.1⟩
 
 /-! ### Exact diagnostic completeness & soundness theorem -/
 
@@ -624,17 +676,28 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
       (append_iff
         (checkObligation_nil_iff (c.requirements ≠ []) "[CHARTER] Empty requirements list (vacuous charter forbidden)")
         (checkObligation_nil_iff (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs"))
-      (checkAll_nil_iff c.requiredModes (ModeHasRequirement c.requirements) fun m =>
-        s!"[CHARTER/MODE] Required operating mode has no non-CAD verification requirement: {m}")
+      (checkAll_nil_iff c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
+        s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   have hcad :=
     append_iff
       (append_iff
         (append_iff
           (append_iff
             (append_iff
-              (checkObligation_nil_iff (p.cad.cadHash ≠ "") "[CAD] Missing STEP SHA-256 hash")
-              (checkObligation_nil_iff (p.cad.totalSolids > 0) s!"[CAD] totalSolids={p.cad.totalSolids} (must be > 0)"))
-            (checkObligation_nil_iff (p.cad.invalidSolids = 0) s!"[CAD] invalidSolids={p.cad.invalidSolids} (includes unclosed shells)"))
+              (append_iff
+                (append_iff
+                  (append_iff
+                    (append_iff
+                      (checkObligation_nil_iff (isValidSha256Hex p.cad.cadHash = true) "[CAD] Invalid or missing STEP SHA-256 hash")
+                      (checkObligation_nil_iff (p.cad.volTolMilliMm3 ≤ c.maxVolTolMilliMm3)
+                        s!"[CAD] volTolMilliMm3={p.cad.volTolMilliMm3} exceeds Charter.maxVolTolMilliMm3={c.maxVolTolMilliMm3}"))
+                    (checkObligation_nil_iff (p.cad.contactTolUm ≤ c.maxContactTolUm)
+                      s!"[CAD] contactTolUm={p.cad.contactTolUm} exceeds Charter.maxContactTolUm={c.maxContactTolUm}"))
+                  (checkObligation_nil_iff (p.cad.totalSolids > 0) s!"[CAD] totalSolids={p.cad.totalSolids} (must be > 0)"))
+                (checkObligation_nil_iff (p.cad.invalidSolids = 0) s!"[CAD] invalidSolids={p.cad.invalidSolids} (includes unclosed/stray shells)"))
+              (checkObligation_nil_iff (p.cad.booleanErrors = 0) s!"[CAD] booleanErrors={p.cad.booleanErrors} (OCCT common() failure)"))
+            (checkObligation_nil_iff (p.cad.collisions.length = p.cad.reportedCollisionCount)
+              s!"[CAD] Truncated collision list: {p.cad.collisions.length} passed vs {p.cad.reportedCollisionCount} reported"))
           (checkAll_nil_iff p.cad.collisions (CollisionAuthorized c.allowedCollisions) fun col =>
             s!"[CAD] Unauthorized collision ({col.partA}, {col.partB}) vol={col.volumeMilliMm3}e-3 mm^3"))
         (checkAll_nil_iff p.cad.detachedParts (fun name => name ∈ c.allowedDetachedParts) fun name =>
@@ -644,25 +707,42 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
     append_iff
       (checkObligation_nil_iff (allDistinctList (p.runs.map (·.runId))) "[FEM] Duplicate runId in solver runs")
       (checkAll_nil_iff p.runs (RunIntegrity p.cad.cadHash) fun r =>
-        s!"[FEM/INTEGRITY] {r.runId} ({r.solver}): cadHashMatch={r.cadHash == p.cad.cadHash}, shaPresent={r.bundleSha256 != ""}, completed={r.runCompleted}, errs={r.solverErrors}")
+        s!"[FEM/INTEGRITY] {r.runId} ({r.solver}): cadHashMatch={r.cadHash == p.cad.cadHash}, shaValid={isValidSha256Hex r.bundleSha256}, completed={r.runCompleted}, errs={r.solverErrors}")
   have hgci :=
     append_iff
       (checkObligation_nil_iff (allDistinctList (p.gci.map (·.studyId))) "[GCI] Duplicate studyId in GCI studies")
       (checkAll_nil_iff p.gci (GciIntegrity p.cad.cadHash) fun g =>
-        s!"[GCI/INTEGRITY] {g.studyId}: cadHashMatch={g.cadHash == p.cad.cadHash}, distinctHashes={g.fineBundleSha256 != g.medBundleSha256 && g.medBundleSha256 != g.coarseBundleSha256 && g.fineBundleSha256 != g.coarseBundleSha256}")
-  have hrkd := checkObligation_nil_iff (allDistinctList (p.rkdPackages.map (·.packageId))) "[RKD] Duplicate packageId"
+        s!"[GCI/INTEGRITY] {g.studyId}: fineCad={g.cadHash == p.cad.cadHash}, medCad={g.medCadHash == p.cad.cadHash}, coarseCad={g.coarseCadHash == p.cad.cadHash}, medOk={g.medCompleted && g.medErrors == 0}, coarseOk={g.coarseCompleted && g.coarseErrors == 0}, distinctValidHashes={isValidSha256Hex g.fineBundleSha256 && isValidSha256Hex g.medBundleSha256 && isValidSha256Hex g.coarseBundleSha256 && g.fineBundleSha256 != g.medBundleSha256 && g.medBundleSha256 != g.coarseBundleSha256 && g.fineBundleSha256 != g.coarseBundleSha256}")
+  have hrkd :=
+    checkObligation_nil_iff (allDistinctList (p.rkdPackages.map (·.packageId))) "[RKD] Duplicate packageId"
   have hart :=
     append_iff
       (checkObligation_nil_iff (allDistinctList (p.artifacts.map (·.artifactId))) "[ARTIFACT] Duplicate artifactId")
       (checkAll_nil_iff p.artifacts (ArtifactIntegrity p.cad.cadHash) fun a =>
-        s!"[ARTIFACT/INTEGRITY] {a.artifactId} ({a.kind}): cadHashMatch={a.cadHash == p.cad.cadHash}, shaPresent={a.artifactSha256 != ""}")
-  have hreq := checkAll_nil_iff c.requirements (RequirementSatisfied p) (describeReqFailure p)
-  have hall := append_iff (append_iff (append_iff (append_iff (append_iff (append_iff hcharter hcad) hrun) hgci) hrkd) hart) hreq
-  exact Iff.intro
-    (fun h =>
-      let ⟨⟨⟨⟨⟨⟨⟨⟨c1, c2⟩, c3⟩, ⟨⟨⟨⟨⟨d1, d2⟩, d3⟩, d4⟩, d5⟩, d6⟩⟩, ⟨r1, r2⟩⟩, ⟨g1, g2⟩⟩, k1⟩, ⟨a1, a2⟩⟩, q⟩ := hall.mp h
-      ⟨c1, c2, c3, ⟨d1, d2, d3, d4, d5, d6⟩, r1, r2, g1, g2, k1, a1, a2, q⟩)
-    (fun ⟨c1, c2, c3, ⟨d1, d2, d3, d4, d5, d6⟩, r1, r2, g1, g2, k1, a1, a2, q⟩ =>
-      hall.mpr ⟨⟨⟨⟨⟨⟨⟨⟨c1, c2⟩, c3⟩, ⟨⟨⟨⟨⟨d1, d2⟩, d3⟩, d4⟩, d5⟩, d6⟩⟩, ⟨r1, r2⟩⟩, ⟨g1, g2⟩⟩, k1⟩, ⟨a1, a2⟩⟩, q⟩)
+        s!"[ARTIFACT/INTEGRITY] {a.artifactId} ({a.kind}): cadHashMatch={a.cadHash == p.cad.cadHash}, shaValid={isValidSha256Hex a.artifactSha256}")
+  have hreq :=
+    checkAll_nil_iff c.requirements (RequirementSatisfied p) (describeReqFailure p)
+  have hall :=
+    append_iff
+      (append_iff
+        (append_iff
+          (append_iff
+            (append_iff
+              (append_iff hcharter hcad)
+              hrun)
+            hgci)
+          hrkd)
+        hart)
+      hreq
+  refine Iff.intro (fun h => ?_) (fun h => ?_)
+  · rcases hall.mp h with
+      ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+          ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, h12⟩
+    exact ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, h12⟩
+  · rcases h with
+      ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, h12⟩
+    exact hall.mpr
+      ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+          ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, h12⟩
 
 end EngCert
