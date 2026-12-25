@@ -1,0 +1,119 @@
+{
+  "revision": "Rev A (500 N nominal, live gmsh+ccx)",
+  "charter": {
+    "projectName": "Cantilever Beam S355 (200x20x10 mm, F=500 N)",
+    "requiredModes": ["static_500N", "modal_free"],
+    "allowedDetachedParts": [],
+    "requirements": [
+      {
+        "reqId": "R1_reaction_balance",
+        "type": "runParity",
+        "mode": "static_500N",
+        "runId": "beam_static_fine",
+        "metric": "reaction_mag_mN",
+        "target": 500000,
+        "tolPermille": 5
+      },
+      {
+        "reqId": "R2_tip_deflection_limit",
+        "type": "runUpperBound",
+        "mode": "static_500N",
+        "runId": "beam_static_fine",
+        "metric": "max_disp_um",
+        "maxVal": 4000
+      },
+      {
+        "reqId": "R3_gauge_mises_below_yield",
+        "type": "runUpperBound",
+        "mode": "static_500N",
+        "runId": "beam_static_fine",
+        "metric": "max_mises_kPa",
+        "maxVal": 280000
+      },
+      {
+        "reqId": "R4_gci_tip_disp_converged",
+        "type": "gciConverged",
+        "mode": "static_500N",
+        "studyId": "beam_tip_disp_gci",
+        "maxGciPermille": 10,
+        "allowMarginal": false
+      },
+      {
+        "reqId": "R5_step_mass_parity",
+        "type": "stepMassParity",
+        "mode": "modal_free",
+        "runId": "beam_modal_fine",
+        "densityKgM3": 7850,
+        "tolPermille": 10
+      },
+      {
+        "reqId": "R6_first_natural_freq",
+        "type": "runLowerBound",
+        "mode": "modal_free",
+        "runId": "beam_modal_fine",
+        "metric": "mode_1_mHz",
+        "minVal": 195000
+      },
+      {
+        "reqId": "R7_stress_elset_coverage",
+        "type": "runLowerBound",
+        "mode": "static_500N",
+        "runId": "beam_static_fine",
+        "metric": "stress_elset_coverage_permille",
+        "minVal": 550
+      },
+      {
+        "reqId": "R8_rf_covers_all_boundaries",
+        "type": "runLowerBound",
+        "mode": "static_500N",
+        "runId": "beam_static_fine",
+        "metric": "rf_boundary_coverage_permille",
+        "minVal": 1000
+      },
+      {
+        "reqId": "R9_step_length_min",
+        "type": "cadLowerBound",
+        "mode": "static_500N",
+        "metric": "bbox_x_um",
+        "minVal": 199500
+      },
+      {
+        "reqId": "R10_step_length_max",
+        "type": "cadUpperBound",
+        "mode": "static_500N",
+        "metric": "bbox_x_um",
+        "maxVal": 200500
+      }
+    ]
+  },
+  "geometry": {
+    "stepPath": "../examples/cantilever_beam/beam_200x20x10.step",
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.20
+  },
+  "runs": [
+    {
+      "runId": "beam_static_fine",
+      "mode": "static_500N",
+      "path": "../examples/cantilever_beam/raw_ccx/beam_static_fine.dat"
+    },
+    {
+      "runId": "beam_modal_fine",
+      "mode": "modal_free",
+      "path": "../examples/cantilever_beam/raw_ccx/beam_modal_fine.dat",
+      "massUnitToG": 1000000.0
+    }
+  ],
+  "gciStudies": [
+    {
+      "studyId": "beam_tip_disp_gci",
+      "mode": "static_500N",
+      "finePath": "../examples/cantilever_beam/raw_ccx/beam_static_fine.dat",
+      "medPath": "../examples/cantilever_beam/raw_ccx/beam_static_medium.dat",
+      "coarsePath": "../examples/cantilever_beam/raw_ccx/beam_static_coarse.dat",
+      "qoi": "max_disp",
+      "formalOrder": 3.0
+    }
+  ],
+  "artifacts": []
+}

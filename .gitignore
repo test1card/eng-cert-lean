@@ -1,5 +1,11 @@
 .lake/
 .pytest_cache/
+.eng-cert-cache/
 __pycache__/
 *.pyc
+*.frd
+*.12d
+*.cvg
+*.eig
+spooles.out
 /tmp/

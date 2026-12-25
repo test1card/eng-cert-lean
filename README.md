@@ -1,31 +1,47 @@
-# eng-cert-lean — Proof-Carrying Engineering Certificates in Lean 4
+# eng-cert-lean — Domain-Independent Proof-Carrying Engineering Verifier (v3)
 
-Minimal, sub-second, zero-Mathlib **Lean 4** qualification kernel sitting on top of artifact-first CAD/FEM/SSOT extractors (`FEMis` `scripts/extract_solver.py`, STEP/BOM auditors).
+End-to-end engineering verifier that takes **Frozen Requirements (`Charter`) + Real 3D Geometry (`.step`/`.stp`) + Raw Solver Outputs (CalculiX `.dat/.sta/.log/.inp`, Ansys MAPDL `.out`) + Hashed Artifacts** and outputs a Lean 4 kernel-verified **`GO (QUALIFIED)`** or **`NO-GO (WITHHELD)`** verdict.
 
-## Core Idea
+## Anti-Gaming Architecture (`EngCert/Spec.lean` v3)
 
-Instead of letting an AI agent hand-write `"status": "PASS"` in a summary report:
-1. **Freeze the Charter (`charter.json`)** before running checks (required operating modes, load/mass/heat tolerances, buckling/modal margins, thread clearance).
-2. **Extract facts directly from raw artifacts** (STEP SHA-256, CalculiX `.dat`/`.sta`/`.log`, Ansys MAPDL `.out`/`.err`, BOM/SSOT reports) with zero manual transcription.
-3. **Verify inside the Lean 4 kernel (`bin/eng-cert verify`)** against the single immutable, human-audited criteria file [`EngCert/Spec.lean`](EngCert/Spec.lean) (~213 lines):
-   - Returns **`QUALIFIED` (`exit 0`)** ONLY when Lean proves `QualifiedPackage charter evidence` with **0 axioms and 0 `sorry`**.
-   - Returns **`WITHHELD` (`exit 2`)** with a kernel-proved refutation `¬ QualifiedPackage` and the exact list of open obligations.
+1. **Strict Separation of Goals vs Evidence (no moving the goalposts):**
+   - `Charter` owns **all** targets, tolerances, bounds, required operating modes, and explicit detached-part exceptions by **exact STEP `PRODUCT` name** (`allowedDetachedParts` — immune to OCCT solid-index drift, no wildcards).
+   - `EvidencePackage` contains **only** raw extracted integer measurements and cryptographic hashes (`cadHash`, `artifactSha256`) — zero targets, zero `"passed": true` booleans, and **zero hand-typed `geometry.measurements`** (pipeline fails closed if any unhashed CAD measurements are supplied alongside `stepPath`).
+   - CalculiX `.inp` coverage audit automatically extracts `stress_elset_coverage_permille`, `disp_nset_coverage_permille`, and `rf_boundary_coverage_permille` to block cherry-picked stress patches or partial boundary-reaction sets.
+2. **Domain-Independent Requirements (`Requirement`):**
+   Works identically for a steel cantilever beam, bolted pressure flange, or 4 K cryostat:
+   - `runParity`, `runLowerBound`, `runUpperBound` (reactions, mass, heat balance, buckling SF, modal Hz, max displacement, max von Mises stress, peak temperature, single-layer mesh %),
+   - `stepMassParity` (exact integer check of solver mesh mass against `STEP volume × density` — no manual mass transcription),
+   - `crossSolver` (symmetric parity between **two distinct solvers** with **two distinct artifact SHA-256 hashes**),
+   - `gciConverged` (ASME V&V 20 / Celik 3-mesh study on **three distinct artifact hashes**, honoring `FEMis/scripts/gci.py` status without silently swallowing `marginal`),
+   - `cadLowerBound` / `cadUpperBound` & `artifactBound` (hashed external BOM/SSOT/COTS reports).
+3. **6 Universal Theorems (`./bin/eng-cert check-spec`, 0 `sorryAx`):**
+   - `qualified_modes_backed_by_satisfied_requirements`
+   - `qualified_unifies_all_revisions`
+   - `qualified_requires_distinct_gci_meshes`
+   - `qualified_cross_solver_truly_independent`
+   - `qualified_forbids_unauthorized_detached`
+   - `diagnose_iff_qualified : ∀ c p, diagnosePackage c p = [] ↔ QualifiedPackage c p`
 
 ## Quick Start
 
 ```bash
-# 1. Verify the immutable specification & 3 universal meta-theorems
+# 1. Compile EngCert.Spec v3 and audit all 6 universal theorems
 ./bin/eng-cert check-spec
 
-# 2. Verify a qualified package (e.g. KTI2 Rev 3.4 or unseen HX-200 Rev B)
-./bin/eng-cert verify --charter evidence/kti2_charter.json --evidence evidence/kti2_rev34.json
-./bin/eng-cert verify --charter examples/hx200_flange/hx200_charter.json --evidence examples/hx200_flange/hx200_rev_b.json
+# 2. Domain 1 — Live gmsh + CalculiX Steel Cantilever Beam (with STEP volume*rho mass parity & P2 GCI)
+./bin/eng-cert audit cases/cantilever_beam_ok.json     # GO (exit 0)
+./bin/eng-cert audit cases/cantilever_beam_bad.json    # NO-GO (exit 2)
 
-# 3. Verify a flawed package (exit 2, prints every open obligation)
-./bin/eng-cert verify --charter evidence/kti2_charter.json --evidence evidence/kti2_rev2.json
-./bin/eng-cert verify --charter examples/hx200_flange/hx200_charter.json --evidence examples/hx200_flange/hx200_draft_a.json
+# 3. Domain 2 — Industrial HX-200 Bolted Pressure Flange (real 3D STEP + CCX/MAPDL CrossSolver + GCI)
+./bin/eng-cert audit cases/hx200_rev_b.json            # GO (exit 0)
+./bin/eng-cert audit cases/hx200_draft_a.json          # NO-GO (exit 2)
+
+# 4. Domain 3 — Real Cryostats (requires local datasets)
+./bin/eng-cert audit cases/open_cryostat_raw.json --cache-dir .eng-cert-cache
+./bin/eng-cert audit cases/open_cryostat_smoothed.json --cache-dir .eng-cert-cache
+./bin/eng-cert audit cases/kti2_rev34.json --cache-dir .eng-cert-cache
+
+# 5. Run full test suite (3 domains + randomized logic fuzzer + 20 anti-gaming exploits)
+pytest -v
 ```
-
-## Trust Boundary (Honest Scope)
-
-Lean 4 proves that **no mode was dropped, no CAD/FEM/Drawing revision drifted out of sync, no washer overhang or load/mass/heat parity violation escaped, and no ad-hoc verification script cut corners**. Raw extraction from `.step`, `.dat`, `.out`, and `.pdf` remains outside the Lean kernel (mitigated by fail-closed deterministic extractors with SHA-256 + line provenance). See [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
