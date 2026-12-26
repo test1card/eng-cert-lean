@@ -47,7 +47,7 @@ jobs:
           python -m pytest tests/test_cli.py -k "check_spec or python_311 or impact" -v
 
   live-cad-and-triad-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: lean-and-unit
     steps:
       - uses: actions/checkout@v4
