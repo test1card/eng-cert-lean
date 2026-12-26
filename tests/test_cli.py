@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -124,7 +125,7 @@ def test_domain1_cantilever_beam_live_v41_and_verify_envelope(tmp_path):
 
 def test_domain2_hx200_flange_live_2p5MPa_ccx_and_rkd_v41(tmp_path):
     # P1-1: HX-200 raw RKD package MUST pass MechDfX 0.4.0 ssot_bom_check.py with exit 0!
-    mechdfx_ssot = Path("/home/vladimir/projects/mechdfx-skill/scripts/ssot_bom_check.py")
+    mechdfx_ssot = MECHDFX_SCRIPTS / "ssot_bom_check.py"
     if mechdfx_ssot.is_file():
         mres = subprocess.run(
             [
@@ -393,8 +394,8 @@ def test_cli_impact_selective_invalidation_and_fail_closed():
     assert "hx200_rkd" in d_unk["rerun_checks"]["rkd_packages"]
 
 
-MECHDFX_SCRIPTS = Path("/home/vladimir/projects/mechdfx-skill/scripts")
-FEMIS_SCRIPTS = Path("/home/vladimir/projects/femis-skill/repo/scripts")
+MECHDFX_SCRIPTS = Path(os.environ.get("MECHDFX_SCRIPTS_DIR", "/home/vladimir/projects/mechdfx-skill/scripts"))
+FEMIS_SCRIPTS = Path(os.environ.get("FEMIS_SCRIPTS_DIR", "/home/vladimir/projects/femis-skill/repo/scripts"))
 
 
 @pytest.mark.skipif(

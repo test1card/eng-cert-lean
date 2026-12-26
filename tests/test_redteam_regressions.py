@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1611,7 +1612,7 @@ def test_rt31_astra_final_signoff_e1_to_e7_x1_to_x5_r1_to_r3(tmp_path):
     mm_p.write_text(json.dumps({"inp_sha256": _sha256(inp_p), "dat_sha256": _sha256(dat_m2), "step_sha256": cad_sha}), encoding="utf-8")
     rec_m2, _ = extract_solver_run({"runId": "m2", "mode": "modal", "unitSystem": "SI-m", "path": str(dat_m2), "meshManifestPath": str(mm_p)}, base_dir=tmp_path)
     assert "mode_1_mHz" not in {m["key"] for m in rec_m2["metrics"]}
-    femis_scripts = Path("/home/vladimir/projects/femis-skill/repo/scripts")
+    femis_scripts = Path(os.environ.get("FEMIS_SCRIPTS_DIR", "/home/vladimir/projects/femis-skill/repo/scripts"))
     if (femis_scripts / "extract_solver.py").is_file():
         if str(femis_scripts) not in sys.path:
             sys.path.insert(0, str(femis_scripts))
@@ -1782,7 +1783,7 @@ def test_rt31_astra_final_signoff_e1_to_e7_x1_to_x5_r1_to_r3(tmp_path):
         export_charter_to_triad_requirements(
             {"projectName": "Bad", "requirements": [{"reqId": "X", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "mystery_unitless", "maxVal": 5}]}
         )
-    mechdfx_scripts = Path("/home/vladimir/projects/mechdfx-skill/scripts")
+    mechdfx_scripts = Path(os.environ.get("MECHDFX_SCRIPTS_DIR", "/home/vladimir/projects/mechdfx-skill/scripts"))
     if (mechdfx_scripts / "triad_contract.py").is_file():
         if str(mechdfx_scripts) not in sys.path:
             sys.path.insert(0, str(mechdfx_scripts))
@@ -2322,14 +2323,14 @@ def test_rt35_astra_round5_u1_to_u4(tmp_path: Path) -> None:
     step_p = demo_dir / "shield_s1_vessel.step"
     cad_sha = sha256_file(step_p)
 
-    femis_es_p = Path("/home/vladimir/projects/femis-skill/repo/scripts/extract_solver.py")
+    femis_es_p = Path(os.environ.get("FEMIS_SCRIPTS_DIR", "/home/vladimir/projects/femis-skill/repo/scripts")) / "extract_solver.py"
     assert femis_es_p.is_file(), f"Missing FEMis extract_solver.py at {femis_es_p}"
     spec_es = importlib.util.spec_from_file_location("femis_extract_solver_u", str(femis_es_p))
     assert spec_es and spec_es.loader
     femis_es = importlib.util.module_from_spec(spec_es)
     spec_es.loader.exec_module(femis_es)
 
-    mechdfx_tc_p = Path("/home/vladimir/projects/mechdfx-skill/scripts/triad_contract.py")
+    mechdfx_tc_p = Path(os.environ.get("MECHDFX_SCRIPTS_DIR", "/home/vladimir/projects/mechdfx-skill/scripts")) / "triad_contract.py"
     mechdfx_tc = None
     if mechdfx_tc_p.is_file():
         spec_tc = importlib.util.spec_from_file_location("mechdfx_tc_u", str(mechdfx_tc_p))
@@ -2613,14 +2614,14 @@ def test_rt36_astra_round6_v1_to_v5(tmp_path: Path) -> None:
     step_p = demo_dir / "shield_s1_vessel.step"
     cad_sha = sha256_file(step_p)
 
-    femis_es_p = Path("/home/vladimir/projects/femis-skill/repo/scripts/extract_solver.py")
+    femis_es_p = Path(os.environ.get("FEMIS_SCRIPTS_DIR", "/home/vladimir/projects/femis-skill/repo/scripts")) / "extract_solver.py"
     assert femis_es_p.is_file()
     spec_es = importlib.util.spec_from_file_location("femis_extract_solver_v", str(femis_es_p))
     assert spec_es and spec_es.loader
     femis_es = importlib.util.module_from_spec(spec_es)
     spec_es.loader.exec_module(femis_es)
 
-    mechdfx_tc_p = Path("/home/vladimir/projects/mechdfx-skill/scripts/triad_contract.py")
+    mechdfx_tc_p = Path(os.environ.get("MECHDFX_SCRIPTS_DIR", "/home/vladimir/projects/mechdfx-skill/scripts")) / "triad_contract.py"
     mechdfx_tc = None
     if mechdfx_tc_p.is_file():
         spec_tc = importlib.util.spec_from_file_location("mechdfx_tc_v", str(mechdfx_tc_p))

@@ -1,0 +1,104 @@
+name: CI
+
+"on":
+  push:
+  pull_request:
+
+jobs:
+  lean-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Cache elan & lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            .lake/build
+          key: lean-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-
+
+      - name: Install elan and pinned Lean 4 toolchain
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+
+      - name: Build Lean 4 kernel library & verify all 29 universal theorems (0 sorryAx, 0 ofReduceBool)
+        run: |
+          lake build
+          ./bin/eng-cert check-spec
+
+      - name: Run Python unit, logic invariants, requirements, and Python 3.11 AST checks
+        run: |
+          python -m pytest tests/test_logic_invariants.py tests/test_triad10_requirements_and_impact.py -v
+          python -m pytest tests/test_cli.py -k "check_spec or python_311 or impact" -v
+
+  live-cad-and-triad-e2e:
+    runs-on: ubuntu-latest
+    needs: lean-and-unit
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout sibling FEMis repo for live Triad 1.0 E2E
+        uses: actions/checkout@v4
+        with:
+          repository: test1card/femis-skill
+          path: _deps/femis-skill
+
+      - name: Checkout sibling MechDfX repo for live Triad 1.0 E2E
+        uses: actions/checkout@v4
+        with:
+          repository: test1card/mechdfx-skill
+          path: _deps/mechdfx-skill
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FreeCAD (freecadcmd for OCCT STEP extractor) and Python deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y freecad
+          python -m pip install --upgrade pip pytest pyyaml jsonschema build123d
+          which freecadcmd || which FreeCADCmd
+
+      - name: Cache elan & lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            .lake/build
+          key: lean-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-
+
+      - name: Install elan and pinned Lean 4 toolchain
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+
+      - name: Build Lean 4 and run full pytest suite (live OCCT STEP + live 3-repo Triad 1.0 E2E)
+        env:
+          FEMIS_SCRIPTS_DIR: ${{ github.workspace }}/_deps/femis-skill/scripts
+          MECHDFX_SCRIPTS_DIR: ${{ github.workspace }}/_deps/mechdfx-skill/scripts
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          lake build
+          python -m pytest tests/ -rs -v
