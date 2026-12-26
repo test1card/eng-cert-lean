@@ -4129,3 +4129,19 @@ def test_rt40_astra_triad11_round2_all(tmp_path: Path):
     # --- Q13: run_demo.py docstring accurately names C3D20 thermo-mechanical + C3D8I modal ---
     demo_py_txt = (cryo / "run_demo.py").read_text(encoding="utf-8")
     assert "CalculiX C3D20" in demo_py_txt and "C3D8I modal" in demo_py_txt
+
+    # --- Q1 source_nsets.direction parity with FEMis @ 0401d91 ---
+    from engcert.pipeline import _validate_working_clearance_envelope
+    for bad_sn_q1 in (
+        {"nset_a": "SHIELD_OUTER", "nset_b": "VESSEL_INNER", "method": "directional"},
+        {"nset_a": "SHIELD_OUTER", "nset_b": "VESSEL_INNER", "method": "radial_xy", "direction": "+x"},
+    ):
+        f_bad_q1 = copy.deepcopy(base_fem_b)
+        f_bad_q1["source_nsets"] = bad_sn_q1
+        ok_q1, _ = _validate_working_clearance_envelope(
+            f_bad_q1,
+            expected_schema="working_clearance_fem.v1",
+            expected_tool="femis",
+            expected_check_type="working_clearance_fem",
+        )
+        assert ok_q1 is False, bad_sn_q1

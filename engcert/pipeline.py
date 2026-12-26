@@ -1579,6 +1579,11 @@ def _validate_working_clearance_envelope(
                 return False, top_st
             if sn["method"] not in _SOURCE_NSETS_METHODS:
                 return False, top_st
+            # Q1 parity with FEMis @ 0401d91: `directional` REQUIRES `direction`; other methods FORBID `direction`.
+            if sn["method"] == "directional" and "direction" not in sn:
+                return False, top_st
+            if sn["method"] != "directional" and "direction" in sn:
+                return False, top_st
     env_in_sha = str(env_obj.get("input_sha256") or "").strip()
     if not _is_hex64(env_in_sha):
         return False, top_st
