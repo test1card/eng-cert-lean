@@ -928,8 +928,7 @@ def _consume_femis_quantities(
 
     metrics: dict[str, int] = {}
     exact_bounds: dict[str, tuple[int, int]] = {}
-    metric_chrono: dict[str, tuple[tuple[int, int, Fraction], tuple[Any, ...], bool]] = {}
-    reaction_support_chrono: dict[tuple[str, str], tuple[tuple[int, int, Fraction], tuple[Any, ...], str]] = {}
+    metric_chrono: dict[str, tuple[tuple[int, int, Fraction], tuple[Any, ...]]] = {}
     poisoned_metrics: set[str] = set()
     intervals_by_key: dict[str, dict[str, Any]] = {}
     has_agent_assumption = False
@@ -937,6 +936,7 @@ def _consume_femis_quantities(
     integrity_errors = 0
     integrity_reasons: list[str] = []
 
+    reaction_items: list[tuple[str, Fraction, dict[str, Any]]] = []
     heat_items: list[dict[str, Any]] = []
     buckling_vals: list[Fraction] = []
 
@@ -967,58 +967,20 @@ def _consume_femis_quantities(
         q: dict[str, Any],
         scaled_val: Fraction,
         category: str,
-        *,
-        is_aggregate_override: bool = False,
     ) -> bool:
-        """E4 + N3 + S3: Reject older steps overwriting newer AND reject ANY conflicting duplicate (including same-support reactions)!"""
+        """E4 + N3: Reject older steps overwriting newer AND reject ANY conflicting duplicate!"""
         nonlocal integrity_errors
         ck = _quantity_chrono_key_exact(q, strict_time=strict_json_report)
         sig = _quantity_sig(q, scaled_val, category)
 
-        # T1 + S3: Check per-(metric, canonical_support) duplicate conflict WITHOUT quantity_id BEFORE multi-support aggregation!
-        # Catches raw CalculiX duplicate FSUM records on the same support (`reaction_fx_FIXED_1` vs `reaction_fx_FIXED_2`).
-        if metric_key.startswith("reaction_") and not is_aggregate_override:
-            loc_s = str(q.get("location") or "").strip()
-            qid_s = str(q.get("quantity_id") or "").strip()
-            canon_sup = loc_s[4:].strip() if loc_s.startswith("set:") else (loc_s or qid_s)
-            rkey = (metric_key, canon_sup)
-            prev_r = reaction_support_chrono.get(rkey)
-            if prev_r is not None:
-                prev_r_ck, prev_r_sig, prev_r_qid = prev_r
-                if ck < prev_r_ck:
-                    return False
-                if ck == prev_r_ck:
-                    if sig != prev_r_sig or qid_s != prev_r_qid:
-                        # Poison this conflicting reaction metric so NO requirement can pass on it,
-                        # and fail the whole run on strict JSON reports (raw multi-load-case MAPDL files
-                        # like s1_modal_mapdl may emit multiple FSUMs for X/Y/Z while certifying mode_1/mass).
-                        if strict_json_report:
-                            integrity_errors += 1
-                        integrity_reasons.append(f"conflicting_duplicate_reaction:{rkey}@{ck}")
-                        poisoned_metrics.add(metric_key)
-                        metrics.pop(metric_key, None)
-                        exact_bounds.pop(metric_key, None)
-                        intervals_by_key.pop(metric_key, None)
-                    return False
-            reaction_support_chrono[rkey] = (ck, sig, qid_s)
-
         prev = metric_chrono.get(metric_key)
         if prev is not None:
-            prev_ck, prev_sig, prev_is_agg = prev
+            prev_ck, prev_sig = prev
             if ck < prev_ck:
                 return False
             if ck == prev_ck:
                 if metric_key in poisoned_metrics:
                     return False
-                # For multi-set reactions, FEMis appends `reaction_*_total_net` after distinct per-set records.
-                if is_aggregate_override and not prev_is_agg:
-                    metric_chrono[metric_key] = (ck, sig, True)
-                    return True
-                if not is_aggregate_override and prev_is_agg:
-                    return False
-                if metric_key.startswith("reaction_") and not is_aggregate_override and not prev_is_agg:
-                    metric_chrono[metric_key] = (ck, sig, False)
-                    return True
                 # N3: Compare full signature (value + uncertainty kind/half_width + provenance)!
                 if sig != prev_sig:
                     integrity_errors += 1
@@ -1030,7 +992,7 @@ def _consume_femis_quantities(
                 return False
             # Newer step supersedes older step
             poisoned_metrics.discard(metric_key)
-        metric_chrono[metric_key] = (ck, sig, is_aggregate_override)
+        metric_chrono[metric_key] = (ck, sig)
         return True
 
     def _update_interval(metric_key: str, scaled_nom_frac: Fraction, q: dict[str, Any], category: str) -> None:
@@ -1127,33 +1089,20 @@ def _consume_femis_quantities(
         qid = str(q.get("quantity_id") or "").strip()
         qid_l = qid.lower()
         unit = q.get("unit")
-        is_total_net_rx = qid_l.endswith("_total_net")
 
         try:
             if qid_l.startswith("reaction_mag"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_mag_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
-                    metrics["reaction_mag_mN"] = int(round(float(sc)))
-                    exact_bounds["reaction_mag_mN"] = (math.floor(sc), math.ceil(sc))
-                    _update_interval("reaction_mag_mN", sc, q, "force_mN")
+                reaction_items.append(("mag", sc, q))
             elif qid_l.startswith("reaction_fx"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_fx_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
-                    metrics["reaction_fx_mN"] = int(round(float(sc)))
-                    exact_bounds["reaction_fx_mN"] = (math.floor(sc), math.ceil(sc))
-                    _update_interval("reaction_fx_mN", sc, q, "force_mN")
+                reaction_items.append(("fx", sc, q))
             elif qid_l.startswith("reaction_fy"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_fy_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
-                    metrics["reaction_fy_mN"] = int(round(float(sc)))
-                    exact_bounds["reaction_fy_mN"] = (math.floor(sc), math.ceil(sc))
-                    _update_interval("reaction_fy_mN", sc, q, "force_mN")
+                reaction_items.append(("fy", sc, q))
             elif qid_l.startswith("reaction_fz"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_fz_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
-                    metrics["reaction_fz_mN"] = int(round(float(sc)))
-                    exact_bounds["reaction_fz_mN"] = (math.floor(sc), math.ceil(sc))
-                    _update_interval("reaction_fz_mN", sc, q, "force_mN")
+                reaction_items.append(("fz", sc, q))
             elif qid_l in ("mesh_mass", "total_mass", "model_mass") or qid_l.startswith("total_mass_"):
                 if str(q.get("method") or "") != "anisotropic_effective_modal_mass":
                     sc = _scale_explicit_unit_frac(val_frac, unit, "mass_g", scales)
@@ -1206,6 +1155,195 @@ def _consume_femis_quantities(
             integrity_errors += 1
             integrity_reasons.append(str(exc))
 
+    # U1 + T1 + S3: Group final-slice reactions by support, verify support set membership AND exact vector sum / magnitude!
+    if reaction_items:
+        _ALL_RX_METRICS = ("reaction_fx_mN", "reaction_fy_mN", "reaction_fz_mN", "reaction_mag_mN")
+
+        def _poison_all_rx() -> None:
+            for mk in _ALL_RX_METRICS:
+                poisoned_metrics.add(mk)
+                metrics.pop(mk, None)
+                exact_bounds.pop(mk, None)
+                intervals_by_key.pop(mk, None)
+
+        def _is_total_net_rx(q_item: dict[str, Any]) -> bool:
+            ql = str(q_item.get("quantity_id") or "").strip().lower()
+            loc_s = str(q_item.get("location") or "").strip()
+            return ql.endswith("_total_net") or loc_s.startswith("sets:")
+
+        def _canonical_rx_support(comp: str, q_item: dict[str, Any]) -> str:
+            loc_s = str(q_item.get("location") or "").strip()
+            qid_s = str(q_item.get("quantity_id") or "").strip()
+            prefix = f"reaction_{comp}_"
+            id_sup = qid_s[len(prefix):].strip() if qid_s.lower().startswith(prefix) else ""
+            if loc_s:
+                loc_sup = loc_s[4:].strip() if loc_s.startswith("set:") else loc_s
+                if not loc_sup:
+                    raise ValueError(f"Empty reaction support location on quantity {qid_s!r}")
+                if id_sup and id_sup != loc_sup:
+                    if not (id_sup.startswith(f"{loc_sup}_") and id_sup[len(loc_sup) + 1:].isdigit()):
+                        raise ValueError(
+                            f"Reaction quantity_id {qid_s!r} disagrees with location {loc_s!r}"
+                        )
+                return loc_sup
+            if id_sup:
+                return id_sup
+            raise ValueError(f"Missing reaction support location/id on quantity {qid_s!r}")
+
+        def _check_mag_vec(mag: Fraction, fx: Fraction, fy: Fraction, fz: Fraction, ctx: str) -> None:
+            if mag < 0:
+                raise ValueError(f"Negative reaction magnitude ({float(mag)} mN) in {ctx}")
+            norm2 = fx * fx + fy * fy + fz * fz
+            tol = max(Fraction(1, 1000), abs(mag) * Fraction(1, 1000000))
+            lo = max(Fraction(0), mag - tol)
+            hi = mag + tol
+            if not (lo * lo <= norm2 <= hi * hi):
+                raise ValueError(
+                    f"Reaction magnitude ({float(mag)} mN) disagrees with vector norm "
+                    f"sqrt({float(fx)}^2+{float(fy)}^2+{float(fz)}^2) in {ctx}"
+                )
+
+        try:
+            rx_by_tuple: dict[tuple[int, int, Fraction], list[tuple[str, Fraction, dict[str, Any]]]] = {}
+            for comp, sc, q_item in reaction_items:
+                tkey = _quantity_chrono_key_exact(q_item, strict_time=strict_json_report)
+                rx_by_tuple.setdefault(tkey, []).append((comp, sc, q_item))
+            final_rx_key = max(rx_by_tuple.keys())
+            final_rx_group = rx_by_tuple[final_rx_key]
+
+            agg_by_comp: dict[str, tuple[Fraction, dict[str, Any]]] = {}
+            per_sup: dict[tuple[str, str], tuple[Fraction, dict[str, Any]]] = {}
+            has_same_support_dup = False
+
+            for comp, sc, q_item in final_rx_group:
+                if _is_total_net_rx(q_item):
+                    if comp in agg_by_comp:
+                        raise ValueError(
+                            f"Duplicate reaction_{comp}_total_net aggregate in final slice {final_rx_key}"
+                        )
+                    agg_by_comp[comp] = (sc, q_item)
+                else:
+                    sup = _canonical_rx_support(comp, q_item)
+                    if (comp, sup) in per_sup:
+                        has_same_support_dup = True
+                        if strict_json_report:
+                            integrity_errors += 1
+                        integrity_reasons.append(
+                            f"conflicting_duplicate_reaction:(reaction_{comp}_mN,{sup})@{final_rx_key}"
+                        )
+                    else:
+                        per_sup[(comp, sup)] = (sc, q_item)
+
+            if has_same_support_dup:
+                # T1: Poison all reaction metrics so NO requirement can pass on ambiguous duplicate supports
+                # (while allowing multi-load-case raw MAPDL files like s1_modal_mapdl to certify mode_1/mass).
+                _poison_all_rx()
+            else:
+                present_supports = {sup for (_, sup) in per_sup}
+                present_comps = {comp for (comp, _) in per_sup}
+
+                if agg_by_comp:
+                    for comp, (agg_val, q_agg) in agg_by_comp.items():
+                        agg_loc = str(q_agg.get("location") or "").strip()
+                        if agg_loc.startswith("sets:"):
+                            declared_sups = [s.strip() for s in agg_loc[5:].split("+") if s.strip()]
+                            if not declared_sups or len(set(declared_sups)) != len(declared_sups):
+                                raise ValueError(
+                                    f"Invalid or empty declared supports in reaction aggregate location {agg_loc!r}"
+                                )
+                            if set(declared_sups) != present_supports:
+                                raise ValueError(
+                                    f"Reaction aggregate declared supports {sorted(set(declared_sups))} "
+                                    f"!= actual supports {sorted(present_supports)}"
+                                )
+                        elif len(present_supports) != 1 or strict_json_report:
+                            raise ValueError(
+                                f"Reaction aggregate {q_agg.get('quantity_id')!r} missing valid 'sets:...' location"
+                            )
+
+                # Verify per-support magnitude consistency whenever all 4 components are present on a support.
+                for sup in sorted(present_supports):
+                    if all((c, sup) in per_sup for c in ("fx", "fy", "fz", "mag")):
+                        _check_mag_vec(
+                            per_sup[("mag", sup)][0],
+                            per_sup[("fx", sup)][0],
+                            per_sup[("fy", sup)][0],
+                            per_sup[("fz", sup)][0],
+                            f"support:{sup}",
+                        )
+
+                if len(present_supports) > 1:
+                    if not agg_by_comp:
+                        raise ValueError(
+                            f"Multiple reaction supports {sorted(present_supports)} in final slice {final_rx_key} "
+                            "without verified total_net aggregate"
+                        )
+                    vec_sums: dict[str, Fraction] = {}
+                    for comp in ("fx", "fy", "fz"):
+                        if comp in agg_by_comp or comp in present_comps:
+                            if comp not in agg_by_comp:
+                                raise ValueError(
+                                    f"Missing reaction_{comp}_total_net aggregate for multi-support slice {sorted(present_supports)}"
+                                )
+                            missing_sups = [s for s in sorted(present_supports) if (comp, s) not in per_sup]
+                            if missing_sups:
+                                raise ValueError(
+                                    f"Incomplete support set for reaction_{comp}: missing {missing_sups}"
+                                )
+                            sum_c = sum((per_sup[(comp, s)][0] for s in present_supports), Fraction(0))
+                            agg_val = agg_by_comp[comp][0]
+                            if abs(agg_val - sum_c) > Fraction(1, 1000):
+                                raise ValueError(
+                                    f"reaction_{comp}_total_net ({float(agg_val)} mN) disagrees with exact sum "
+                                    f"of supports ({float(sum_c)} mN)"
+                                )
+                            vec_sums[comp] = sum_c
+                    if "mag" in agg_by_comp or "mag" in present_comps:
+                        if "mag" not in agg_by_comp:
+                            raise ValueError(
+                                f"Missing reaction_mag_total_net aggregate for multi-support slice {sorted(present_supports)}"
+                            )
+                        if not all(c in vec_sums for c in ("fx", "fy", "fz")):
+                            raise ValueError(
+                                "Cannot verify reaction_mag_total_net without complete fx, fy, fz support sums"
+                            )
+                        _check_mag_vec(
+                            agg_by_comp["mag"][0],
+                            vec_sums["fx"],
+                            vec_sums["fy"],
+                            vec_sums["fz"],
+                            "total_net",
+                        )
+                    for comp, (agg_val, q_agg) in agg_by_comp.items():
+                        mk = f"reaction_{comp}_mN"
+                        metrics[mk] = int(round(float(agg_val)))
+                        exact_bounds[mk] = (math.floor(agg_val), math.ceil(agg_val))
+                        _update_interval(mk, agg_val, q_agg, "force_mN")
+                elif len(present_supports) == 1:
+                    only_sup = next(iter(present_supports))
+                    if agg_by_comp:
+                        for comp, (agg_val, _q_agg) in agg_by_comp.items():
+                            if (comp, only_sup) not in per_sup:
+                                raise ValueError(
+                                    f"Reaction aggregate {comp} has no matching support record for {only_sup!r}"
+                                )
+                            if abs(agg_val - per_sup[(comp, only_sup)][0]) > Fraction(1, 1000):
+                                raise ValueError(
+                                    f"Reaction aggregate {comp} ({float(agg_val)} mN) disagrees with single support "
+                                    f"{only_sup!r} ({float(per_sup[(comp, only_sup)][0])} mN)"
+                                )
+                    for (comp, _sup), (sc_val, q_item) in per_sup.items():
+                        mk = f"reaction_{comp}_mN"
+                        metrics[mk] = int(round(float(sc_val)))
+                        exact_bounds[mk] = (math.floor(sc_val), math.ceil(sc_val))
+                        _update_interval(mk, sc_val, q_item, "force_mN")
+                else:
+                    raise ValueError("Reaction total_net aggregate provided without any per-support records")
+        except ValueError as exc:
+            integrity_errors += 1
+            integrity_reasons.append(str(exc))
+            _poison_all_rx()
+
     if buckling_vals:
         # N6: Exact Fraction arithmetic all the way to floor (zero float64 truncation on 1.9999999999999999999)!
         neg_vals = [v for v in buckling_vals if v < 0]
@@ -1228,15 +1366,21 @@ def _consume_femis_quantities(
             try:
                 def _canonical_heat_port(q_item: dict[str, Any]) -> str:
                     loc_s = str(q_item.get("location") or "").strip()
-                    if loc_s.startswith("set:"):
-                        name = loc_s[4:].strip()
-                    elif loc_s:
-                        name = loc_s
-                    else:
-                        qid_s = str(q_item.get("quantity_id") or "").strip()
-                        name = qid_s[len("heat_flow_"):].strip() if qid_s.startswith("heat_flow_") else qid_s
+                    qid_s = str(q_item.get("quantity_id") or "").strip()
+                    id_port = qid_s[len("heat_flow_"):].strip() if qid_s.startswith("heat_flow_") else ""
+                    if loc_s:
+                        name = loc_s[4:].strip() if loc_s.startswith("set:") else loc_s
+                        if not name:
+                            raise ValueError(f"Empty heat-flow port name on quantity {qid_s!r}")
+                        # U2: Verify quantity_id port name agrees with canonical location when both are present!
+                        if id_port and id_port.lower() not in ("net", "abs", "total", "sum") and id_port != name:
+                            raise ValueError(
+                                f"Heat-flow quantity_id {qid_s!r} disagrees with location {loc_s!r}"
+                            )
+                        return name
+                    name = id_port if id_port else qid_s
                     if not name:
-                        raise ValueError(f"Empty heat-flow port name on quantity {q_item.get('quantity_id')!r}")
+                        raise ValueError(f"Empty heat-flow port name on quantity {qid_s!r}")
                     return name
 
                 by_tuple: dict[tuple[int, int, Fraction], list[dict[str, Any]]] = {}
@@ -1313,13 +1457,9 @@ def _consume_femis_quantities(
                         exact_bounds["heat_net_mW"] = (math.floor(net_sum), math.ceil(net_sum))
                     if heat_set:
                         hs_canon = heat_set[4:].strip() if heat_set.startswith("set:") else heat_set.strip()
-                        set_matches = [
-                            (v_mw, q_item) for pname, (v_mw, q_item) in by_port.items()
-                            if pname == hs_canon
-                            or str(q_item.get("quantity_id") or "") == f"heat_flow_{hs_canon}"
-                        ]
-                        if set_matches:
-                            sm_val = abs(set_matches[-1][0])
+                        # U2: Select strictly by unique canonical port name (never cross-match another port's ID or take [-1])!
+                        if hs_canon in by_port:
+                            sm_val = abs(by_port[hs_canon][0])
                             metrics[f"heat_set_abs_{heat_set}_mW"] = int(round(float(sm_val)))
                             exact_bounds[f"heat_set_abs_{heat_set}_mW"] = (math.floor(sm_val), math.ceil(sm_val))
             except ValueError as exc:

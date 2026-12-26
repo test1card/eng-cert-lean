@@ -2303,3 +2303,289 @@ def test_rt34_astra_round4_t1_to_t4(tmp_path):
     ch_t4_p.write_text(json.dumps(ch_t4), encoding="utf-8")
     with pytest.raises(ValueError, match="whitespace"):
         audit_project(ch_t4_p, demo_dir / "manifest_proved.json")
+
+
+def test_rt35_astra_round5_u1_to_u4(tmp_path: Path) -> None:
+    """Astra Round 5 regressions:
+    - U1: Multi-support reactions MUST verify support set membership AND exact vector sum / magnitude;
+          missing total_net (in either order) or altered total_net MUST REFUTE, while valid 4+5=9 PROVES.
+    - U2: Heat-flow port quantity_id MUST agree with canonical location; swapped IDs MUST REFUTE in both orders.
+    - U3: JSON boolean true/false MUST be rejected for numeric/scaled artifact metrics (preserving explicit boolean flags like all_pass).
+    - U4: Multiple requirements on a single fractional metric (1.4 mW vs A=[-1,1] and B=[2,4]) MUST be order-invariant:
+          BOTH A and B MUST export as REFUTED (never PROVED/PASS) in both AB and BA orders on audit AND verify, for both artifactBound and runParity!
+    """
+    import importlib.util
+    from engcert.pipeline import audit_project, sha256_file, verify_package
+    from engcert.requirements import export_charter_to_triad_requirements, map_triad_requirement_to_charter_req
+
+    demo_dir = ROOT / "cases" / "working_clearance_demo"
+    step_p = demo_dir / "shield_s1_vessel.step"
+    cad_sha = sha256_file(step_p)
+
+    femis_es_p = Path("/home/vladimir/projects/femis-skill/repo/scripts/extract_solver.py")
+    assert femis_es_p.is_file(), f"Missing FEMis extract_solver.py at {femis_es_p}"
+    spec_es = importlib.util.spec_from_file_location("femis_extract_solver_u", str(femis_es_p))
+    assert spec_es and spec_es.loader
+    femis_es = importlib.util.module_from_spec(spec_es)
+    spec_es.loader.exec_module(femis_es)
+
+    mechdfx_tc_p = Path("/home/vladimir/projects/mechdfx-skill/scripts/triad_contract.py")
+    mechdfx_tc = None
+    if mechdfx_tc_p.is_file():
+        spec_tc = importlib.util.spec_from_file_location("mechdfx_tc_u", str(mechdfx_tc_p))
+        if spec_tc and spec_tc.loader:
+            mechdfx_tc = importlib.util.module_from_spec(spec_tc)
+            spec_tc.loader.exec_module(mechdfx_tc)
+
+    def _extract_qualified(raw_body: str, tag: str) -> list[dict]:
+        sub = tmp_path / f"fem_{tag}"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "l.log").write_text(" Job finished\n", encoding="utf-8")
+        dat = sub / "l.dat"
+        dat.write_text(" S T E P       1\n INCREMENT     1\n" + raw_body, encoding="utf-8")
+        ev = femis_es.extract_solver_evidence(dat, unit_system="SI-m", mode="m", cad_sha256=cad_sha)
+        qa = [
+            femis_es.qualify_quantity(
+                q,
+                solver_health_passed=True,
+                balance_passed=True,
+                load_drift_passed=True,
+                fixed_location_verified=True,
+                physical_basis_verified=True,
+                gci_passed=True,
+                uncertainty_kind="gci_bound",
+                uncertainty_half_width=0.00001,
+            )
+            for q in ev["quantities"]
+        ]
+        assert all(q["status"] == "QUALIFIED" for q in qa)
+        return qa
+
+    def _audit_and_verify_qs(
+        tag: str,
+        qs: list[dict],
+        reqs: list[dict],
+        *,
+        checked: list[str],
+        heat_set: str | None = None,
+        triad_reqs: list[dict] | None = None,
+    ) -> tuple[dict, dict, dict]:
+        src_sha = qs[0]["source_sha256"]
+        qp = tmp_path / f"q_{tag}.json"
+        qp.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "audit": {"overall": "PASS"},
+                    "evidence": {
+                        "solver": "CalculiX",
+                        "diagnostics": {"run_completed": True, "errors": 0},
+                        "quantities": qs,
+                        "primary_artifact": {"sha256": src_sha},
+                    },
+                    "triad_envelope": {
+                        "schema": "triad_envelope.v1",
+                        "tool": "femis",
+                        "tool_version": "1.3.0",
+                        "check_type": "solver_evidence",
+                        "revision": "Rev 1",
+                        "cad_sha256": cad_sha,
+                        "input_sha256": src_sha,
+                        "modes_checked": ["m"],
+                        "checked_items": checked,
+                        "skipped_checks": [],
+                        "open_limitations": [],
+                        "status": "PASS",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        charter_d: dict = {
+            "projectName": f"U_{tag}",
+            "requiredModes": [{"name": "m", "kind": "physics"}],
+            "allowedDetachedParts": [],
+            "allowedCollisions": [],
+            "requirements": reqs,
+        }
+        if triad_reqs is not None:
+            charter_d["triadRequirements"] = triad_reqs
+        cp = tmp_path / f"ch_{tag}.json"
+        cp.write_text(json.dumps(charter_d), encoding="utf-8")
+        run_spec: dict = {"runId": "r", "mode": "m", "unitSystem": "SI-m", "path": str(qp)}
+        if heat_set:
+            run_spec["heatSet"] = heat_set
+        mp = tmp_path / f"mf_{tag}.json"
+        mp.write_text(
+            json.dumps({"revision": "Rev 1", "geometry": {"stepPath": str(step_p)}, "runs": [run_spec]}),
+            encoding="utf-8",
+        )
+        ep = tmp_path / f"ev_{tag}.json"
+        rep_a = audit_project(cp, mp, out_evidence=ep)
+        ev_bundle = json.loads(ep.read_text(encoding="utf-8"))
+        rep_v = verify_package(charter_d, ev_bundle["evidence"], charter_sha256=sha256_file(cp))
+        assert rep_a["outcome"] == rep_v["outcome"]
+        return rep_a, rep_v, charter_d
+
+    # --- U1: Multi-support reactions (20 N + 5 N vs 10 N limit) ---
+    raw_u1 = (
+        " total force (fx,fy,fz) for set FIXED and time 1\n  20.0 0.0 0.0\n"
+        " total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n"
+    )
+    rf = _extract_qualified(raw_u1, "u1_orig")
+    rf_parts = [q for q in rf if not str(q.get("location") or "").startswith("sets:")]
+    rf_altered = [
+        dict(q, value=5.0) if q["quantity_id"] in ("reaction_fx_total_net", "reaction_mag_total_net") else q
+        for q in rf
+    ]
+    rf_good = _extract_qualified(raw_u1.replace("20.0", "4.0"), "u1_good")
+    rreq_u1 = [{"reqId": "R", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "reaction_fx_mN", "maxVal": 10000}]
+
+    assert _audit_and_verify_qs("u1_orig", rf, rreq_u1, checked=["reaction_fx"])[0]["outcome"] == "REFUTED"
+    assert _audit_and_verify_qs("u1_miss_fwd", rf_parts, rreq_u1, checked=["reaction_fx"])[0]["outcome"] == "REFUTED"
+    assert _audit_and_verify_qs("u1_miss_rev", list(reversed(rf_parts)), rreq_u1, checked=["reaction_fx"])[0]["outcome"] == "REFUTED"
+    assert _audit_and_verify_qs("u1_altered", rf_altered, rreq_u1, checked=["reaction_fx"])[0]["outcome"] == "REFUTED"
+    assert _audit_and_verify_qs("u1_good", rf_good, rreq_u1, checked=["reaction_fx"])[0]["outcome"] == "PROVED"
+
+    # --- U2: Crossed heat-flow quantity_id vs location ---
+    raw_u2 = (
+        " total heat generation for set SINK and time 1\n  -17.0\n"
+        " total heat generation for set SRC and time 1\n  15.0\n"
+    )
+    hp_u2 = _extract_qualified(raw_u2, "u2_orig")
+    q_net = next(q for q in hp_u2 if q["quantity_id"] == "heat_flow_net")
+    q_sink = next(q for q in hp_u2 if q["location"] == "set:SINK")
+    q_src = next(q for q in hp_u2 if q["location"] == "set:SRC")
+    hp_crossed = [q_net, dict(q_sink, quantity_id="heat_flow_SRC"), dict(q_src, quantity_id="heat_flow_SINK")]
+    req_u2_16 = [{"reqId": "H", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "heat_set_abs_SINK_mW", "maxVal": 16000}]
+    req_u2_17 = [{"reqId": "H", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "heat_set_abs_SINK_mW", "maxVal": 17000}]
+
+    assert _audit_and_verify_qs("u2_orig", hp_u2, req_u2_16, checked=["heat_flow"], heat_set="SINK")[0]["outcome"] == "REFUTED"
+    assert _audit_and_verify_qs("u2_cross_fwd", hp_crossed, req_u2_16, checked=["heat_flow"], heat_set="SINK")[0]["outcome"] == "REFUTED"
+    assert _audit_and_verify_qs("u2_cross_rev", list(reversed(hp_crossed)), req_u2_16, checked=["heat_flow"], heat_set="SINK")[0]["outcome"] == "REFUTED"
+    assert _audit_and_verify_qs("u2_good", hp_u2, req_u2_17, checked=["heat_flow"], heat_set="SINK")[0]["outcome"] == "PROVED"
+
+    # --- U3: Boolean true/false MUST fail closed on numeric/scaled artifact metrics (while all_pass stays valid) ---
+    def _run_u3(tok: str, *, metric_spec: dict | list, metric_name: str = "heat_net_mW", min_v: int = -1, max_v: int = 1) -> dict:
+        ap = tmp_path / "art_u3.json"
+        ap.write_text('{"status":"PASS","cad_sha256":"' + cad_sha + '","q":' + tok + '}', encoding="utf-8")
+        cp = tmp_path / "ch_u3.json"
+        cp.write_text(
+            json.dumps(
+                {
+                    "projectName": "U3",
+                    "requiredModes": [{"name": "m", "kind": "artifact"}],
+                    "allowedDetachedParts": [],
+                    "allowedCollisions": [],
+                    "artifactPolicies": {"a": {"extractMetrics": {metric_name: metric_spec}}},
+                    "requirements": [
+                        {"reqId": "A", "type": "artifactBound", "mode": "m", "artifactId": "a", "metric": metric_name, "minVal": min_v, "maxVal": max_v}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mp = tmp_path / "mf_u3.json"
+        mp.write_text(
+            json.dumps({"revision": "R", "geometry": {"stepPath": str(step_p)}, "artifacts": [{"artifactId": "a", "mode": "m", "jsonPath": str(ap), "cadStepShaKeys": ["cad_sha256"]}]}),
+            encoding="utf-8",
+        )
+        return audit_project(cp, mp)
+
+    scaled_spec = {"keys": ["q"], "scale": 1000, "round": "ceil"}
+    for bad_bool in ("true", "false"):
+        with pytest.raises(ValueError, match="boolean"):
+            _run_u3(bad_bool, metric_spec=scaled_spec)
+        with pytest.raises(ValueError, match="boolean"):
+            _run_u3(bad_bool, metric_spec=["q"])
+    assert _run_u3("1", metric_spec=scaled_spec)["outcome"] == "REFUTED"
+    assert _run_u3("0.0010000000000000001", metric_spec=scaled_spec)["outcome"] == "REFUTED"
+    assert _run_u3("-0.0010000000000000001", metric_spec=scaled_spec)["outcome"] == "REFUTED"
+    assert _run_u3("0.001", metric_spec=scaled_spec)["outcome"] == "PROVED"
+    assert _run_u3("-0.001", metric_spec=scaled_spec)["outcome"] == "PROVED"
+    # Explicit boolean flag `all_pass` without numeric scale/round MUST still work!
+    assert _run_u3("true", metric_spec=["q"], metric_name="all_pass", min_v=1, max_v=1)["outcome"] == "PROVED"
+    assert _run_u3("false", metric_spec=["q"], metric_name="all_pass", min_v=1, max_v=1)["outcome"] == "REFUTED"
+
+    # --- U4: Order-invariant REFUTED on BOTH A=[-1,1] and B=[2,4] for 1.4 mW (artifactBound AND runParity, audit AND verify) ---
+    tr_a = {
+        "schema": "triad_requirement.v1",
+        "id": "A",
+        "statement": "Heat flow within 1 mW of 0 mW",
+        "source_ref": "TZ-U4",
+        "mode": "m",
+        "load_spec": "steady",
+        "target_object": "a",
+        "verification_method": "analysis",
+        "owner_tool": "engcert",
+        "criterion": {"metric": "heat_net_mW", "op": "within", "limit": 0, "unit": "mW", "abs_tol": 1},
+        "depends_on": [],
+        "analysis_status": "PENDING",
+        "experimental_status": "NOT_REQUIRED",
+    }
+    tr_b = dict(tr_a, id="B", statement="Heat flow within 1 mW of 3 mW", criterion=dict(tr_a["criterion"], limit=3))
+
+    # U4a: artifactBound on 1.4 mW across [A], [B], [A,B], [B,A]
+    ap_u4 = tmp_path / "art_u4.json"
+    ap_u4.write_text(json.dumps({"status": "PASS", "cad_sha256": cad_sha, "q": 1.4}), encoding="utf-8")
+    mp_u4 = tmp_path / "mf_u4.json"
+    mp_u4.write_text(
+        json.dumps({"revision": "R", "geometry": {"stepPath": str(step_p)}, "artifacts": [{"artifactId": "a", "mode": "m", "jsonPath": str(ap_u4), "cadStepShaKeys": ["cad_sha256"]}]}),
+        encoding="utf-8",
+    )
+    for trs in ([tr_a], [tr_b], [tr_a, tr_b], [tr_b, tr_a]):
+        ch_u4 = {
+            "projectName": "U4_art",
+            "requiredModes": [{"name": "m", "kind": "artifact"}],
+            "allowedDetachedParts": [],
+            "allowedCollisions": [],
+            "artifactPolicies": {"a": {"extractMetrics": {"heat_net_mW": {"keys": ["q"], "scale": 1, "round": "ceil"}}}},
+            "requirements": [map_triad_requirement_to_charter_req(t, binding={"artifactId": "a"}) for t in trs],
+            "triadRequirements": trs,
+        }
+        cp_u4 = tmp_path / f"ch_u4_art_{'_'.join(t['id'] for t in trs)}.json"
+        cp_u4.write_text(json.dumps(ch_u4), encoding="utf-8")
+        ep_u4 = tmp_path / f"ev_u4_art_{'_'.join(t['id'] for t in trs)}.json"
+        rep_a = audit_project(cp_u4, mp_u4, out_evidence=ep_u4)
+        ev_b = json.loads(ep_u4.read_text(encoding="utf-8"))
+        rep_v = verify_package(ch_u4, ev_b["evidence"], charter_sha256=sha256_file(cp_u4))
+        for rep in (rep_a, rep_v):
+            assert rep["outcome"] == "REFUTED"
+            rows = export_charter_to_triad_requirements(ch_u4, rep)
+            assert [r["analysis_status"] for r in rows] == ["REFUTED"] * len(trs)
+            if mechdfx_tc is not None:
+                assert mechdfx_tc.validate_triad_requirement_doc({"schema": "triad_vcrm.v1", "requirements": rows})["status"] == "FAIL"
+                for row in rows:
+                    assert mechdfx_tc.validate_triad_requirement_doc(row)["status"] == "FAIL"
+
+    # U4b: runParity on FEMis -17 W / +17.0014 W (= +1.4 mW) across [A], [B], [A,B], [B,A]
+    hp_u4 = _extract_qualified(
+        " total heat generation for set SINK and time 1\n  -17.0\n total heat generation for set SRC and time 1\n  17.0014\n",
+        "u4_run",
+    )
+    tr_a_r = dict(tr_a, target_object="r", owner_tool="femis")
+    tr_b_r = dict(tr_b, target_object="r", owner_tool="femis")
+    for trs in ([tr_a_r], [tr_b_r], [tr_a_r, tr_b_r], [tr_b_r, tr_a_r]):
+        reqs_r = [
+            {
+                "reqId": t["id"],
+                "type": "runParity",
+                "mode": "m",
+                "runId": "r",
+                "metric": "heat_net_mW",
+                "target": int(t["criterion"]["limit"]),
+                "absTol": 1,
+                "relTolPermille": 0,
+            }
+            for t in trs
+        ]
+        tag = "u4_run_" + "_".join(t["id"] for t in trs)
+        rep_a, rep_v, ch_r = _audit_and_verify_qs(tag, hp_u4, reqs_r, checked=["heat_flow"], triad_reqs=trs)
+        for rep in (rep_a, rep_v):
+            assert rep["outcome"] == "REFUTED"
+            rows = export_charter_to_triad_requirements(ch_r, rep)
+            assert [r["analysis_status"] for r in rows] == ["REFUTED"] * len(trs)
+            if mechdfx_tc is not None:
+                assert mechdfx_tc.validate_triad_requirement_doc({"schema": "triad_vcrm.v1", "requirements": rows})["status"] == "FAIL"
+                for row in rows:
+                    assert mechdfx_tc.validate_triad_requirement_doc(row)["status"] == "FAIL"

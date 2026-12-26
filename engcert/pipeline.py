@@ -1010,17 +1010,46 @@ def _extract_artifact_record(
             json_keys = list(spec_val["keys"])
             scale_raw = spec_val.get("scale", 1)
             rmode = str(spec_val.get("round", "round"))
+            explicit_type = str(spec_val.get("type") or "").strip().lower()
+            has_numeric_opts = ("scale" in spec_val) or ("round" in spec_val)
         else:
             json_keys = list(spec_val)
             scale_raw = 1
             rmode = "round"
+            explicit_type = ""
+            has_numeric_opts = False
+        if explicit_type not in ("", "bool", "number"):
+            raise ValueError(f"Unsupported artifact metric type {explicit_type!r} on '{metric_key}'")
+        if explicit_type == "bool" and has_numeric_opts:
+            raise ValueError(f"Boolean artifact metric '{metric_key}' cannot specify numeric scale/round options.")
+        is_bool_metric = (
+            explicit_type == "bool"
+            or (
+                explicit_type == ""
+                and not has_numeric_opts
+                and (
+                    metric_key in ("all_pass", "passed", "ok")
+                    or metric_key.startswith(("is_", "has_"))
+                    or metric_key.endswith(("_pass", "_ok", "_flag", "_bool"))
+                )
+            )
+        )
         raw_v = _nested_get(payload, json_keys)
         if isinstance(raw_v, bool):
+            # U3: NEVER coerce JSON true/false into 1/0 for physical/numeric/scaled metrics!
+            if not is_bool_metric:
+                raise ValueError(
+                    f"Artifact metric '{metric_key}' expects a numeric value, got boolean {raw_v!r}."
+                )
             metrics[metric_key] = 1 if raw_v else 0
             exact_bounds[metric_key] = (metrics[metric_key], metrics[metric_key])
         elif isinstance(raw_v, str):
             raise ValueError(f"Artifact metric '{metric_key}' is string {raw_v!r}; use numeric raw fields.")
         else:
+            if explicit_type == "bool":
+                raise ValueError(
+                    f"Boolean artifact metric '{metric_key}' requires JSON true/false, got {type(raw_v).__name__}."
+                )
             # T3: Exact rational Fraction product (Decimal * Decimal) BEFORE single floor/ceil/round!
             scaled_frac = _to_exact_art_frac(raw_v, metric_key) * _to_exact_art_frac(scale_raw, f"{metric_key}.scale")
             lo_i = math.floor(scaled_frac)
@@ -1581,10 +1610,10 @@ def audit_project(
         runs.append(rec)
         run_prov.append(prov)
 
-    # N5 + S1: Apply conservative directional integer rounding across ALL operators:
-    #   - runLowerBound: `floor` must satisfy `>= minVal`
-    #   - runUpperBound: `ceil` must satisfy `<= maxVal`
-    #   - runParity: BOTH endpoints `[floor, ceil]` must satisfy `absOrRelWithin` (and exact 0-tol rejects any non-integer!)
+    # N5 + S1 + U4: Evaluate exact fractional bounds `[lo_i, hi_i]` INDEPENDENTLY for every requirement!
+    # Order-invariant: intersect failing endpoint sets across all violated requirements on the same metric;
+    # if no single integer endpoint refutes all violated requirements simultaneously (e.g., 1.4 against [-1,1] and [2,4]),
+    # drop the ambiguous integer metric so Lean refutes EVERY affected requirement symmetrically in audit, verify, and VCRM export!
     def _within_parity(v: int, target: int, abs_tol: int, rel_tol: int) -> bool:
         diff = abs(v - target)
         return diff <= abs_tol or (diff * 1000 <= abs(target) * rel_tol)
@@ -1596,35 +1625,48 @@ def audit_project(
         if not eb:
             continue
         metrics_by_key = {m["key"]: m for m in r_rec["metrics"]}
+        to_drop: set[str] = set()
         for mkey, (lo_i, hi_i) in eb.items():
             if lo_i == hi_i or mkey not in metrics_by_key:
                 continue
-            chosen: int | None = None
+            failing_sets: list[set[int]] = []
             for req in charter["requirements"]:
                 if req.get("runId") != rid or req.get("metric") != mkey:
                     continue
                 rt = req.get("type")
-                if rt == "runLowerBound" and lo_i < int(req["minVal"]):
-                    chosen = lo_i
-                    break
-                if rt == "runUpperBound" and hi_i > int(req["maxVal"]):
-                    chosen = hi_i
-                    break
-                if rt == "runParity":
+                fset: set[int] = set()
+                if rt == "runLowerBound":
+                    min_v = int(req["minVal"])
+                    if lo_i < min_v:
+                        fset.add(lo_i)
+                    if hi_i < min_v:
+                        fset.add(hi_i)
+                elif rt == "runUpperBound":
+                    max_v = int(req["maxVal"])
+                    if lo_i > max_v:
+                        fset.add(lo_i)
+                    if hi_i > max_v:
+                        fset.add(hi_i)
+                elif rt == "runParity":
                     tgt = int(req["target"])
                     abs_t = int(req.get("absTol", 0))
                     rel_t = int(req.get("relTolPermille", 0))
                     if not _within_parity(lo_i, tgt, abs_t, rel_t):
-                        chosen = lo_i
-                        break
+                        fset.add(lo_i)
                     if not _within_parity(hi_i, tgt, abs_t, rel_t):
-                        chosen = hi_i
-                        break
-                    if abs_t == 0 and rel_t == 0:
-                        chosen = hi_i if tgt == lo_i else lo_i
-                        break
-            if chosen is not None:
-                metrics_by_key[mkey]["value"] = chosen
+                        fset.add(hi_i)
+                    if not fset and abs_t == 0 and rel_t == 0:
+                        fset.add(hi_i if tgt == lo_i else lo_i)
+                if fset:
+                    failing_sets.append(fset)
+            if failing_sets:
+                common = set.intersection(*failing_sets)
+                if common:
+                    metrics_by_key[mkey]["value"] = min(common)
+                else:
+                    to_drop.add(mkey)
+        if to_drop:
+            r_rec["metrics"] = [m for m in r_rec["metrics"] if m["key"] not in to_drop]
 
     gcis, gci_prov = [], []
     for gci_spec in raw_manifest.get("gciStudies", []):
@@ -1647,7 +1689,7 @@ def audit_project(
         artifacts.append(rec)
         art_prov.append(prov)
 
-    # T3: Conservative two-sided bound check for artifactBound on fractional artifact metrics!
+    # T3 + U4: Order-invariant conservative two-sided bound check for artifactBound on fractional artifact metrics!
     art_prov_by_id = {str(p["artifactId"]): p for p in art_prov}
     for a_rec in artifacts:
         aid = str(a_rec["artifactId"])
@@ -1655,22 +1697,30 @@ def audit_project(
         if not eb:
             continue
         am_by_key = {m["key"]: m for m in a_rec["metrics"]}
+        to_drop_a: set[str] = set()
         for mkey, (lo_i, hi_i) in eb.items():
             if lo_i == hi_i or mkey not in am_by_key:
                 continue
-            chosen: int | None = None
+            failing_sets_a: list[set[int]] = []
             for req in charter["requirements"]:
                 if req.get("type") == "artifactBound" and req.get("artifactId") == aid and req.get("metric") == mkey:
                     min_v = int(req["minVal"])
                     max_v = int(req["maxVal"])
+                    fset_a: set[int] = set()
                     if lo_i < min_v:
-                        chosen = lo_i
-                        break
+                        fset_a.add(lo_i)
                     if hi_i > max_v:
-                        chosen = hi_i
-                        break
-            if chosen is not None:
-                am_by_key[mkey]["value"] = chosen
+                        fset_a.add(hi_i)
+                    if fset_a:
+                        failing_sets_a.append(fset_a)
+            if failing_sets_a:
+                common_a = set.intersection(*failing_sets_a)
+                if common_a:
+                    am_by_key[mkey]["value"] = min(common_a)
+                else:
+                    to_drop_a.add(mkey)
+        if to_drop_a:
+            a_rec["metrics"] = [m for m in a_rec["metrics"] if m["key"] not in to_drop_a]
 
     ext_checks, ext_prov = [], []
     for ec_spec in raw_manifest.get("externalChecks", []):
