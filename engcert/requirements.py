@@ -35,8 +35,9 @@ VALID_ANALYSIS_STATUSES = {
     "PROVED", "INDETERMINATE", "REFUTED", "INCONCLUSIVE", "NOT_APPLICABLE",
 }
 VALID_EXPERIMENTAL_STATUSES = {
-    "PENDING_HARDWARE", "PASS", "FAIL", "INCONCLUSIVE", "NOT_REQUIRED",
+    "PENDING_HARDWARE", "IN_PROGRESS", "PASS", "FAIL", "FAILED", "INCONCLUSIVE", "NOT_REQUIRED",
 }
+FAILED_EXPERIMENTAL_STATUSES = {"FAIL", "FAILED"}
 VALID_PROVENANCES = {
     "measured_cad",
     "extracted_drawing",
@@ -598,7 +599,7 @@ def map_triad_requirement_to_charter_req(
             raise ValueError(
                 f"workingClearance mapping for '{rid}' requires clearance length metric, got {m_key!r}"
             )
-        return {
+        out_wc: dict[str, Any] = {
             "reqId": rid,
             "type": "workingClearance",
             "mode": mode,
@@ -608,6 +609,13 @@ def map_triad_requirement_to_charter_req(
             "dependsOn": list(treq["depends_on"]),
             **extra_prov,
         }
+        if b.get("solverRunId"):
+            out_wc["solverRunId"] = str(b["solverRunId"])
+        if b.get("expectedGroupA") is not None:
+            out_wc["expectedGroupA"] = list(b["expectedGroupA"])
+        if b.get("expectedGroupB") is not None:
+            out_wc["expectedGroupB"] = list(b["expectedGroupB"])
+        return out_wc
 
     if b.get("runId"):
         run_id = str(b["runId"])
@@ -959,19 +967,45 @@ def export_charter_to_triad_requirements(
     return out
 
 
+def collect_failed_experimental_reqs(charter: dict[str, Any]) -> list[str]:
+    """Triad 1.1 §3: Collect sorted unique requirement IDs with failed physical hardware tests (`FAIL` / `FAILED`)."""
+    failed: set[str] = set()
+    for raw in charter.get("triadRequirements", []):
+        if not isinstance(raw, dict):
+            continue
+        st = str(raw.get("experimental_status") or "").strip().upper()
+        if st in FAILED_EXPERIMENTAL_STATUSES:
+            rid = str(raw.get("id") or "").strip()
+            if rid:
+                failed.add(rid)
+    for req in charter.get("requirements", []):
+        if not isinstance(req, dict):
+            continue
+        st_raw = req.get("experimentalStatus") if req.get("experimentalStatus") is not None else req.get("experimental_status")
+        st = str(st_raw or "").strip().upper()
+        if st in FAILED_EXPERIMENTAL_STATUSES:
+            rid = str(req.get("reqId") or "").strip()
+            if rid:
+                failed.add(rid)
+    return sorted(failed)
+
+
 def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str]]:
-    """Detect coverage gaps in Charter & Triad requirements (§4 & Contract §6).
+    """Detect coverage gaps & failed physical tests in Charter & Triad requirements (§4, Triad 1.1 §3).
 
     - Thermal/cryogenic mode (`cryo*`, `thermal*`, `hot*`) checking heat flows (`heat_*`)
-      with ZERO temperature-bound requirements (`runUpperBound`/`runLowerBound`/`interval*`/`artifactBound`
-      on `temp_*`) emits `THERMAL_MODE_MISSING_TEMP_BOUND`. (`gciConverged` alone does NOT count as a
-      temperature bound!)
-    - Physical test requirement with `experimental_status == "PENDING_HARDWARE"` emits
-      `EXPERIMENTAL_VERIFICATION_OPEN`.
+      with ZERO temperature-bound requirements emits `THERMAL_MODE_MISSING_TEMP_BOUND`.
+    - ANY requirement (in `triadRequirements` OR `requirements`) with `experimental_status` in
+      `{"FAIL", "FAILED"}` emits `EXPERIMENTAL_VERIFICATION_FAILED` (`severity: "ERROR"`),
+      regardless of `verification_method`.
+    - Physical test requirement with `experimental_status` in `{"PENDING_HARDWARE", "IN_PROGRESS", ""}`
+      emits `EXPERIMENTAL_VERIFICATION_OPEN` (`severity: "INFO"`).
     """
     warnings: list[dict[str, str]] = []
     mode_heat_metrics: dict[str, set[str]] = {}
     mode_temp_bound_metrics: dict[str, set[str]] = {}
+    seen_failed_ids: set[str] = set()
+    seen_open_ids: set[str] = set()
 
     for ms in charter.get("requiredModes", []):
         if isinstance(ms, dict) and ms.get("name"):
@@ -980,26 +1014,60 @@ def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str
             mode_temp_bound_metrics.setdefault(m, set())
 
     for req in charter.get("requirements", []):
-        mode = str(req.get("mode") or "")
-        if not mode:
+        if not isinstance(req, dict):
             continue
+        rid = str(req.get("reqId") or "")
+        mode = str(req.get("mode") or "")
         rtype = str(req.get("type") or "")
-        hset = mode_heat_metrics.setdefault(mode, set())
-        tset = mode_temp_bound_metrics.setdefault(mode, set())
-        for k in ("metric", "qoiKey"):
-            mval = str(req.get(k) or "")
-            if not mval:
-                continue
-            if _HEAT_METRIC_RE.search(mval):
-                hset.add(mval)
-            # Only actual limit/bound checks satisfy temperature bounds (NOT gciConverged alone!)
-            if _TEMP_METRIC_RE.search(mval) and rtype in _TEMP_BOUND_REQ_TYPES:
-                tset.add(mval)
+        if mode:
+            hset = mode_heat_metrics.setdefault(mode, set())
+            tset = mode_temp_bound_metrics.setdefault(mode, set())
+            for k in ("metric", "qoiKey"):
+                mval = str(req.get(k) or "")
+                if not mval:
+                    continue
+                if _HEAT_METRIC_RE.search(mval):
+                    hset.add(mval)
+                # Only actual limit/bound checks satisfy temperature bounds (NOT gciConverged alone!)
+                if _TEMP_METRIC_RE.search(mval) and rtype in _TEMP_BOUND_REQ_TYPES:
+                    tset.add(mval)
+        exp_raw = req.get("experimentalStatus") if req.get("experimentalStatus") is not None else req.get("experimental_status")
+        exp_st = str(exp_raw or "").strip().upper()
+        vm = str(req.get("verificationMethod") or req.get("verification_method") or "").lower()
+        if exp_st in FAILED_EXPERIMENTAL_STATUSES and rid not in seen_failed_ids:
+            seen_failed_ids.add(rid)
+            warnings.append(
+                {
+                    "code": "EXPERIMENTAL_VERIFICATION_FAILED",
+                    "severity": "ERROR",
+                    "mode": mode or "global",
+                    "requirement_id": rid,
+                    "message": (
+                        f"Requirement '{rid}' has failed physical hardware verification "
+                        f"(experimental_status={exp_st}); package is fail-closed NO-GO / REFUTED."
+                    ),
+                }
+            )
+        elif "test" in vm and exp_st in ("PENDING_HARDWARE", "IN_PROGRESS", "") and rid not in seen_open_ids:
+            seen_open_ids.add(rid)
+            warnings.append(
+                {
+                    "code": "EXPERIMENTAL_VERIFICATION_OPEN",
+                    "severity": "INFO",
+                    "mode": mode or "global",
+                    "requirement_id": rid,
+                    "message": (
+                        f"Requirement '{rid}' requires physical test ({vm}) and "
+                        f"experimental_status={exp_st or 'PENDING_HARDWARE'}; analysis PROVED does NOT grant APPROVED."
+                    ),
+                }
+            )
 
     triad_reqs = charter.get("triadRequirements", [])
     for raw in triad_reqs:
         if not isinstance(raw, dict):
             continue
+        rid = str(raw.get("id") or "")
         mode = str(raw.get("mode") or "")
         crit = raw.get("criterion") or {}
         if mode and crit.get("metric"):
@@ -1009,16 +1077,31 @@ def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str
             if _TEMP_METRIC_RE.search(mval):
                 mode_temp_bound_metrics.setdefault(mode, set()).add(mval)
         vm = str(raw.get("verification_method") or "").lower()
-        exp_st = str(raw.get("experimental_status") or "").upper()
-        if "test" in vm and exp_st in ("PENDING_HARDWARE", "IN_PROGRESS", ""):
+        exp_st = str(raw.get("experimental_status") or "").strip().upper()
+        if exp_st in FAILED_EXPERIMENTAL_STATUSES and rid not in seen_failed_ids:
+            seen_failed_ids.add(rid)
+            warnings.append(
+                {
+                    "code": "EXPERIMENTAL_VERIFICATION_FAILED",
+                    "severity": "ERROR",
+                    "mode": mode or "global",
+                    "requirement_id": rid,
+                    "message": (
+                        f"Requirement '{rid}' has failed physical hardware verification "
+                        f"(experimental_status={exp_st}); package is fail-closed NO-GO / REFUTED."
+                    ),
+                }
+            )
+        elif "test" in vm and exp_st in ("PENDING_HARDWARE", "IN_PROGRESS", "") and rid not in seen_open_ids:
+            seen_open_ids.add(rid)
             warnings.append(
                 {
                     "code": "EXPERIMENTAL_VERIFICATION_OPEN",
                     "severity": "INFO",
                     "mode": mode or "global",
-                    "requirement_id": str(raw.get("id") or ""),
+                    "requirement_id": rid,
                     "message": (
-                        f"Requirement '{raw.get('id')}' requires physical test ({vm}) and "
+                        f"Requirement '{rid}' requires physical test ({vm}) and "
                         f"experimental_status={exp_st or 'PENDING_HARDWARE'}; analysis PROVED does NOT grant APPROVED."
                     ),
                 }

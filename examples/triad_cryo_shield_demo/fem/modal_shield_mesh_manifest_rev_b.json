@@ -1,0 +1,7 @@
+{
+  "step_sha256": "e014769818a9f9ef3d79ea4b76c66ffa2ba3455df73d4e5ffedcf2b274d006b2",
+  "inp_sha256": "9b116870278d7a3d5400b3e0196a612e8af7801676aa8077abb2cb69ecd0285e",
+  "dat_sha256": "eff4489a85684fff4f7804ab453fc9ea3c6d430ecb81a63a71226029f44dc8b5",
+  "solver": "CalculiX",
+  "unit_system": "SI-m"
+}

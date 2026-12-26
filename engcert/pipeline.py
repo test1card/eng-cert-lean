@@ -40,6 +40,7 @@ from engcert.fem_extractor import (
 from engcert.requirements import (
     assert_no_unconfirmed_requirement_provenance,
     build_engineering_summary,
+    collect_failed_experimental_reqs,
     compute_completeness_warnings,
     validate_triad_charter_alignment,
     validate_triad_requirement,
@@ -259,6 +260,47 @@ def _lean_rkd_charter(rc: dict[str, Any]) -> str:
     )
 
 
+ANALYSIS_KIND_MAP: dict[str, str] = {
+    "static": "static",
+    "thermal": "thermal",
+    "thermo_mechanical": "thermoMechanical",
+    "thermoMechanical": "thermoMechanical",
+    "modal": "modal",
+    "buckling": "buckling",
+    "unknown": "unknown",
+}
+
+
+def _lean_analysis_kind(k: Any) -> str:
+    if not isinstance(k, str) or k not in ANALYSIS_KIND_MAP:
+        raise ValueError(f"Unknown analysisKind {k!r}; expected one of {sorted(ANALYSIS_KIND_MAP)}")
+    return f".{ANALYSIS_KIND_MAP[k]}"
+
+
+def _normalize_part_group(raw: Any, field_name: str, *, allow_empty_on_invalid: bool = False) -> list[str]:
+    """Triad 1.1 §1.3: Validate non-empty, duplicate-free, trimmed concrete part names (no wildcards `*`), canonically sorted."""
+    if not isinstance(raw, list) or len(raw) == 0:
+        if allow_empty_on_invalid:
+            return []
+        raise ValueError(f"{field_name} must be a non-empty list of concrete CAD part names, got {raw!r}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or item != item.strip() or "*" in item:
+            if allow_empty_on_invalid:
+                return []
+            raise ValueError(
+                f"Invalid part name {item!r} in {field_name}; must be a trimmed concrete STEP solid name (no wildcards)."
+            )
+        if item in seen:
+            if allow_empty_on_invalid:
+                return []
+            raise ValueError(f"Duplicate part name {item!r} in {field_name}.")
+        seen.add(item)
+        out.append(item)
+    return sorted(out)
+
+
 def _lean_requirement(req: dict[str, Any]) -> str:
     t = req["type"]
     rid = _lean_str(str(req["reqId"]))
@@ -314,8 +356,12 @@ def _lean_requirement(req: dict[str, Any]) -> str:
         )
     if t == "workingClearance":
         kinds = req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))
+        solver_run_id = str(req.get("solverRunId") or "")
+        exp_a = _normalize_part_group(req.get("expectedGroupA"), f"requirements[{req['reqId']}].expectedGroupA", allow_empty_on_invalid=True)
+        exp_b = _normalize_part_group(req.get("expectedGroupB"), f"requirements[{req['reqId']}].expectedGroupB", allow_empty_on_invalid=True)
         return (
             f".workingClearance {rid} {_lean_str(req['mode'])} {_lean_str(req['clearanceId'])} "
+            f"{_lean_str(solver_run_id)} {_lean_str_list(exp_a)} {_lean_str_list(exp_b)} "
             f"{_lean_int(req['gReqUm'])} {_lean_uncertainty_kind_list(kinds)}"
         )
     if t == "cadLowerBound":
@@ -410,6 +456,10 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
 def _lean_working_clearance(wc: dict[str, Any]) -> str:
     c = wc["cad"]
     f = wc["fem"]
+    cad_ga = _normalize_part_group(c.get("groupA"), "cad.groupA", allow_empty_on_invalid=True)
+    cad_gb = _normalize_part_group(c.get("groupB"), "cad.groupB", allow_empty_on_invalid=True)
+    fem_ga = _normalize_part_group(f.get("groupA"), "fem.groupA", allow_empty_on_invalid=True)
+    fem_gb = _normalize_part_group(f.get("groupB"), "fem.groupB", allow_empty_on_invalid=True)
     return (
         "    {\n"
         f"      clearanceId := {_lean_str(wc['clearanceId'])},\n"
@@ -418,6 +468,8 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
         f"        cadSha256 := {_lean_str(c['cadSha256'])},\n"
         f"        reportSha256 := {_lean_str(c['reportSha256'])},\n"
         f"        revision := {_lean_str(str(c.get('revision', '')).strip())},\n"
+        f"        groupA := {_lean_str_list(cad_ga)},\n"
+        f"        groupB := {_lean_str_list(cad_gb)},\n"
         f"        gCadMinUm := {_lean_int(c['gCadMinUm'])},\n"
         f"        dgMfgUm := {_lean_int(c['dgMfgUm'])},\n"
         f"        dgAsmUm := {_lean_int(c['dgAsmUm'])},\n"
@@ -433,6 +485,9 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
         f"        reportSha256 := {_lean_str(f['reportSha256'])},\n"
         f"        revision := {_lean_str(str(f.get('revision', '')).strip())},\n"
         f"        mode := {_lean_str(f['mode'])},\n"
+        f"        groupA := {_lean_str_list(fem_ga)},\n"
+        f"        groupB := {_lean_str_list(fem_gb)},\n"
+        f"        analysisKind := {_lean_analysis_kind(f.get('analysisKind', 'unknown'))},\n"
         f"        dgThermalUm := {_lean_int(f['dgThermalUm'])},\n"
         f"        dgMechUm := {_lean_int(f['dgMechUm'])},\n"
         f"        uNumUm := {_lean_int(f['uNumUm'])},\n"
@@ -478,7 +533,9 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         f"      solver := {_lean_str(r['solver'])},\n"
         f"      unitSystem := {_lean_unit_system(r['unitSystem'])},\n"
         f"      bundleSha256 := {_lean_str(r['bundleSha256'])},\n"
+        f"      primaryFileSha256 := {_lean_str(str(r.get('primaryFileSha256', '')))},\n"
         f"      cadHash := {_lean_str(r['cadHash'])},\n"
+        f"      analysisKind := {_lean_analysis_kind(r.get('analysisKind', 'unknown'))},\n"
         f"      runCompleted := {_lean_bool(_strict_bool(r['runCompleted'], 'runCompleted'))},\n"
         f"      solverErrors := {_lean_nat(r['solverErrors'])},\n"
         f"      metrics := {_lean_metrics(r.get('metrics', []))},\n"
@@ -575,6 +632,7 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
     arts_body = ",\n".join(art_lines)
     exts_body = ",\n".join(ext_lines)
     wcs_body = ",\n".join(wc_lines)
+    failed_hw_reqs = collect_failed_experimental_reqs(charter)
     header_comment = f"/- Frozen Charter SHA-256: {charter_sha256} -/\n" if charter_sha256 else ""
     return f"""{header_comment}import EngCert
 
@@ -592,7 +650,8 @@ def charter : Charter := {{
   allowedCollisions := [{allowed_col_lean}],
   requirements := [
     {reqs_lean}
-  ]
+  ],
+  failedExperimentalReqs := {_lean_str_list(failed_hw_reqs)}
 }}
 
 def evidence : EvidencePackage := {{
@@ -1328,8 +1387,16 @@ _REQUIRED_WC_FEM_QUALIFIED_CHECKS = (
     "load_drift_not_contaminated",
     "gci_positive_bound",
     "vv_qualification_declared",
+    "analysis_kind_valid",
+    "part_pair_declared",
 )
 
+_REQUIRED_WC_CAD_CHECKS = (
+    "g_cad_min_um",
+    "dg_mfg_um",
+    "dg_asm_um",
+    "part_pair_binding",
+)
 
 _WC_FEM_ALLOWED_TOP_KEYS = frozenset({
     "schema",
@@ -1337,6 +1404,9 @@ _WC_FEM_ALLOWED_TOP_KEYS = frozenset({
     "cad_sha256",
     "solver_sha256",
     "mode",
+    "group_a",
+    "group_b",
+    "analysis_kind",
     "dg_thermal_um",
     "dg_mech_um",
     "u_num_um",
@@ -1344,6 +1414,7 @@ _WC_FEM_ALLOWED_TOP_KEYS = frozenset({
     "provenance",
     "status",
     "triad_envelope",
+    "source_nsets",
 })
 
 
@@ -1410,11 +1481,19 @@ def _validate_working_clearance_envelope(
         return False, top_st
     if env_rev_raw is not None and top_rev_raw is not None and env_rev_raw.strip() != top_rev_raw.strip():
         return False, top_st
+    if expected_check_type == "working_clearance_cad":
+        # Triad 1.1 §1.1: require concrete disjoint group_a/group_b and `"part_pair_binding"` in checked_items
+        if not set(_REQUIRED_WC_CAD_CHECKS).issubset(set(checked_items)):
+            return False, top_st
+        cad_ga = _normalize_part_group(payload.get("group_a"), "group_a", allow_empty_on_invalid=True)
+        cad_gb = _normalize_part_group(payload.get("group_b"), "group_b", allow_empty_on_invalid=True)
+        if not cad_ga or not cad_gb or (set(cad_ga) & set(cad_gb)):
+            return False, top_st
     if expected_check_type == "working_clearance_fem" and top_st == "QUALIFIED":
-        # N8: Strict top-level key allowlist for QUALIFIED working_clearance_fem.v1 (blocks stray blocker flags!)
+        # N8 + Triad 1.1 §1.2: Strict top-level key allowlist for QUALIFIED working_clearance_fem.v1
         if any(k not in _WC_FEM_ALLOWED_TOP_KEYS for k in payload):
             return False, top_st
-        # N8: Exact 7 unique canonical checked_items (no extras, no duplicates, no whitespace!)
+        # Exact 9 unique canonical checked_items (no extras, no duplicates, no whitespace!)
         if (
             len(checked_items) != len(_REQUIRED_WC_FEM_QUALIFIED_CHECKS)
             or len(set(checked_items)) != len(_REQUIRED_WC_FEM_QUALIFIED_CHECKS)
@@ -1431,6 +1510,21 @@ def _validate_working_clearance_envelope(
         u_val = payload.get("u_num_um")
         if u_kind == "gci_bound" and (isinstance(u_val, bool) or not isinstance(u_val, int) or u_val <= 0):
             return False, top_st
+        # Triad 1.1 §§1.2–2.1: validate group_a, group_b, analysis_kind, and optional source_nsets
+        fem_ga = _normalize_part_group(payload.get("group_a"), "group_a", allow_empty_on_invalid=True)
+        fem_gb = _normalize_part_group(payload.get("group_b"), "group_b", allow_empty_on_invalid=True)
+        if not fem_ga or not fem_gb or (set(fem_ga) & set(fem_gb)):
+            return False, top_st
+        ak_raw = payload.get("analysis_kind")
+        if not isinstance(ak_raw, str) or ak_raw not in ANALYSIS_KIND_MAP:
+            return False, top_st
+        if "source_nsets" in payload:
+            sn = payload.get("source_nsets")
+            if not isinstance(sn, dict):
+                return False, top_st
+            for sk, sv in sn.items():
+                if not isinstance(sk, str) or not isinstance(sv, str) or not sv.strip():
+                    return False, top_st
     env_in_sha = str(env_obj.get("input_sha256") or "").strip()
     if not _is_hex64(env_in_sha):
         return False, top_st
@@ -1508,11 +1602,20 @@ def _extract_working_clearance_record(
     cad_rev = cad_rev_raw.strip() if isinstance(cad_rev_raw, str) else ""
     fem_rev = fem_rev_raw.strip() if isinstance(fem_rev_raw, str) else ""
 
+    cad_ga = _normalize_part_group(cad_raw.get("group_a"), f"{cad_path.name}.group_a", allow_empty_on_invalid=True)
+    cad_gb = _normalize_part_group(cad_raw.get("group_b"), f"{cad_path.name}.group_b", allow_empty_on_invalid=True)
+    fem_ga = _normalize_part_group(fem_raw.get("group_a"), f"{fem_path.name}.group_a", allow_empty_on_invalid=True)
+    fem_gb = _normalize_part_group(fem_raw.get("group_b"), f"{fem_path.name}.group_b", allow_empty_on_invalid=True)
+    fem_ak_raw = fem_raw.get("analysis_kind")
+    fem_ak = ANALYSIS_KIND_MAP.get(fem_ak_raw.strip(), "unknown") if isinstance(fem_ak_raw, str) else "unknown"
+
     cad_rec = {
         "clearanceId": str(cad_raw.get("clearance_id") or ""),
         "cadSha256": str(cad_raw.get("cad_sha256") or "").strip(),
         "reportSha256": cad_rep_sha,
         "revision": cad_rev,
+        "groupA": cad_ga,
+        "groupB": cad_gb,
         "gCadMinUm": _strict_int(cad_raw["g_cad_min_um"], f"{cad_path.name}.g_cad_min_um"),
         "dgMfgUm": _strict_int(cad_raw["dg_mfg_um"], f"{cad_path.name}.dg_mfg_um"),
         "dgAsmUm": _strict_int(cad_raw["dg_asm_um"], f"{cad_path.name}.dg_asm_um"),
@@ -1528,6 +1631,9 @@ def _extract_working_clearance_record(
         "reportSha256": fem_rep_sha,
         "revision": fem_rev,
         "mode": str(fem_raw.get("mode") or ""),
+        "groupA": fem_ga,
+        "groupB": fem_gb,
+        "analysisKind": fem_ak,
         "dgThermalUm": _strict_int(fem_raw["dg_thermal_um"], f"{fem_path.name}.dg_thermal_um"),
         "dgMechUm": _strict_int(fem_raw["dg_mech_um"], f"{fem_path.name}.dg_mech_um"),
         "uNumUm": _strict_int(fem_raw["u_num_um"], f"{fem_path.name}.u_num_um"),
@@ -1666,21 +1772,30 @@ def audit_project(
     part_vols = step_report.get("part_volumes_mm3", {})
     part_vol_mm3_bounds = step_report.get("part_volumes_mm3_bounds") or {}
     part_vol_milli_bounds = step_report.get("part_volumes_milli_mm3_bounds") or {}
+    referenced_parts: set[str] = set()
     for req in charter["requirements"]:
         if req.get("type") == "submodelMassParity":
             for pm in req.get("parts", []):
                 pname = str(pm["partName"])
-                if pname == "*":
-                    continue
-                if pname in part_vol_mm3_bounds:
-                    lo_v, hi_v = part_vol_mm3_bounds[pname]
-                    cad_bounds_map[f"part_vol_mm3:{pname}"] = (int(lo_v), int(hi_v))
-                elif pname in part_vols:
-                    iv = int(round(float(part_vols[pname])))
-                    cad_bounds_map[f"part_vol_mm3:{pname}"] = (iv, iv)
-                if pname in part_vol_milli_bounds:
-                    lo_m, hi_m = part_vol_milli_bounds[pname]
-                    cad_bounds_map[f"part_vol_milli_mm3:{pname}"] = (int(lo_m), int(hi_m))
+                if pname != "*":
+                    referenced_parts.add(pname)
+        elif req.get("type") == "workingClearance":
+            for gk in ("expectedGroupA", "expectedGroupB"):
+                glist = req.get(gk)
+                if isinstance(glist, list):
+                    for pname in glist:
+                        if isinstance(pname, str) and pname.strip():
+                            referenced_parts.add(pname.strip())
+    for pname in sorted(referenced_parts):
+        if pname in part_vol_mm3_bounds:
+            lo_v, hi_v = part_vol_mm3_bounds[pname]
+            cad_bounds_map[f"part_vol_mm3:{pname}"] = (int(lo_v), int(hi_v))
+        elif pname in part_vols:
+            iv = int(round(float(part_vols[pname])))
+            cad_bounds_map[f"part_vol_mm3:{pname}"] = (iv, iv)
+        if pname in part_vol_milli_bounds:
+            lo_m, hi_m = part_vol_milli_bounds[pname]
+            cad_bounds_map[f"part_vol_milli_mm3:{pname}"] = (int(lo_m), int(hi_m))
 
     cad_measurements_list: list[dict[str, Any]] = []
     for k, (lo_i, hi_i) in sorted(cad_bounds_map.items()):

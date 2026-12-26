@@ -205,3 +205,49 @@ def test_selective_invalidation_all_facets_and_fail_closed():
     imp_bad_lc = compute_invalidation_impact(charter, ["load_case:nonexistent_99g"])
     assert imp_bad_lc["fail_closed_full_invalidation"] is True
     assert imp_bad_lc["affected_count"] == len(charter["requirements"])
+
+
+def test_triad11_experimental_status_failed_and_wc_solver_run_invalidation():
+    """Triad 1.1 Hole #3 & solverRunId invalidation closure."""
+    treq_fail = _sample_treq()
+    treq_fail["experimental_status"] = "FAILED"
+    assert validate_triad_requirement(treq_fail)["experimental_status"] == "FAILED"
+
+    ch_fail = {
+        "projectName": "Cryo_HW_Fail",
+        "triadRequirements": [treq_fail],
+        "requirements": [
+            {
+                "reqId": "TH-014",
+                "type": "intervalUpperBound",
+                "mode": "cryo_4K_70K",
+                "runId": "s1_thermal",
+                "metric": "max_temp_mK",
+                "limit": 70000,
+                "allowedUncertaintyKinds": ["gci_bound"],
+            },
+            {
+                "reqId": "CLR-001",
+                "type": "workingClearance",
+                "mode": "cryo_4K_70K",
+                "clearanceId": "s1_gap",
+                "solverRunId": "s1_thermal",
+                "expectedGroupA": ["Shield_S1"],
+                "expectedGroupB": ["Vacuum_Vessel"],
+                "gReqUm": 1000,
+                "allowedUncertaintyKinds": ["gci_bound"],
+                "experimentalStatus": "FAIL",
+            },
+        ],
+    }
+    ws = compute_completeness_warnings(ch_fail)
+    err_ws = [w for w in ws if w["code"] == "EXPERIMENTAL_VERIFICATION_FAILED"]
+    assert len(err_ws) == 2
+    assert all(w["severity"] == "ERROR" for w in err_ws)
+    assert {w["requirement_id"] for w in err_ws} == {"TH-014", "CLR-001"}
+
+    # Changing material:S1 on TH-014 transitively invalidates CLR-001 via solverRunId == s1_thermal!
+    imp = compute_invalidation_impact(ch_fail, ["material:S1"])
+    assert not imp["fail_closed_full_invalidation"]
+    assert "s1_thermal" in imp["rerun_checks"]["solver_runs"]
+    assert "s1_gap" in imp["rerun_checks"]["working_clearances"]

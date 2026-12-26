@@ -1,5 +1,5 @@
 {
-  "projectName": "Cryostat Shield S1 Working Clearance Demo (Triad 1.0)",
+  "projectName": "Cryostat Shield S1 Working Clearance Demo (Triad 1.1)",
   "geometryPolicy": {
     "volTolMm3": 0.001,
     "contactTolMm": 0.2
@@ -55,6 +55,13 @@
         "material:Shield_S1",
         "wall_thickness:Shield_S1",
         "load_case:cryo_4K_70K"
+      ],
+      "solverRunId": "shield_s1_thermo",
+      "expectedGroupA": [
+        "Shield_S1"
+      ],
+      "expectedGroupB": [
+        "Vacuum_Vessel"
       ]
     }
   ]

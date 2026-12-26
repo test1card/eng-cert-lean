@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""eng-cert v4.3 (Triad 1.0) — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
+"""eng-cert v4.4 (Triad 1.1) — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
 
 Subcommands:
-  check-spec   Build EngCert v4.3 and verify all universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool).
+  check-spec   Build EngCert v4.4 and verify all universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool).
   init         Auto-scan a project directory into 3 separate files:
                `charter.draft.json` (zero observed values), `manifest.draft.json`, `scan_report.json`.
   audit        Run end-to-end verification on physically separated `--charter` + `--manifest`.
@@ -59,12 +59,15 @@ UNIVERSAL_THEOREMS = [
     "EngCert.Core.rkd_qty_kind_discipline",
     "EngCert.Core.rkd_schematic_designators_closed",
     "EngCert.Core.rkd_all_source_digests_verified",
+    "EngCert.qualified_forbids_failed_hardware_test",
     "EngCert.qualified_physics_modes_backed_by_solver_physics",
     "EngCert.qualified_unifies_all_revisions",
     "EngCert.qualified_gci_bound_to_run_and_monotone",
     "EngCert.qualified_cross_solver_truly_independent",
     "EngCert.qualified_forbids_unauthorized_cad_defects",
     "EngCert.qualified_working_clearance_guaranteed",
+    "EngCert.qualified_working_clearance_bound_to_verified_run_and_pair",
+    "EngCert.qualified_thermal_bound_forbids_modal_or_unknown",
     "EngCert.qualified_external_check_content_verified",
     "EngCert.package_indeterminate_implies_not_qualified",
     "EngCert.diagnose_iff_qualified",
@@ -94,7 +97,7 @@ def cmd_check_spec() -> int:
             if bad:
                 print(f"ERROR: non-standard axioms detected: {bad}\n{res.stdout}", file=sys.stderr)
                 return 2
-    print(f"OK: EngCert v4.3 (Triad 1.0) compiled and all {len(UNIVERSAL_THEOREMS)} universal theorems verified ({dt:.2f}s).")
+    print(f"OK: EngCert v4.4 (Triad 1.1) compiled and all {len(UNIVERSAL_THEOREMS)} universal theorems verified ({dt:.2f}s).")
     print(res.stdout.strip())
     return 0
 

@@ -14,7 +14,7 @@
   "triad_envelope": {
     "schema": "triad_envelope.v1",
     "tool": "mechdfx",
-    "tool_version": "0.5.0",
+    "tool_version": "0.6.0",
     "check_type": "working_clearance_cad",
     "revision": "Rev 1",
     "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
@@ -25,10 +25,17 @@
     "checked_items": [
       "g_cad_min_um",
       "dg_mfg_um",
-      "dg_asm_um"
+      "dg_asm_um",
+      "part_pair_binding"
     ],
     "skipped_checks": [],
     "open_limitations": [],
     "status": "PASS"
-  }
+  },
+  "group_a": [
+    "Shield_S1"
+  ],
+  "group_b": [
+    "Vacuum_Vessel"
+  ]
 }

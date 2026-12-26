@@ -50,6 +50,90 @@ _UNIT_ALIASES = {
 }
 
 
+_ANALYSIS_KIND_MAP = {
+    "static": "static",
+    "thermal": "thermal",
+    "thermo_mechanical": "thermoMechanical",
+    "thermoMechanical": "thermoMechanical",
+    "modal": "modal",
+    "buckling": "buckling",
+    "unknown": "unknown",
+}
+
+_FAILED_EXPERIMENTAL_STATUSES = {"FAIL", "FAILED"}
+
+
+def _norm_ak(k: Any) -> str:
+    return _ANALYSIS_KIND_MAP[k] if isinstance(k, str) and k in _ANALYSIS_KIND_MAP else "unknown"
+
+
+def metric_allowed_for_analysis_kind(metric: str, ak_raw: Any) -> bool:
+    ak = _norm_ak(ak_raw)
+    if ak == "unknown":
+        return False
+    if metric == "mesh_mass_g":
+        return True
+    if metric in ("max_temp_mK", "min_temp_mK") or metric.startswith(("temp_", "heat_")):
+        return ak in ("thermal", "thermoMechanical")
+    if metric.startswith("mode_"):
+        return ak == "modal"
+    if metric.startswith(("buckling_", "min_signed_buckling")) or metric == "has_negative_buckling":
+        return ak == "buckling"
+    if metric.startswith("reaction_"):
+        return ak in ("static", "thermoMechanical", "buckling")
+    if metric in (
+        "max_disp_um", "max_mises_kPa", "stress_elset_coverage_permille", "rf_boundary_coverage_permille"
+    ) or metric.startswith("applied_pressure_kPa"):
+        return ak in ("static", "thermoMechanical")
+    return True
+
+
+def _norm_part_group(raw: Any) -> list[str]:
+    if not isinstance(raw, list) or not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or item != item.strip() or "*" in item or item in seen:
+            return []
+        seen.add(item)
+        out.append(item)
+    return sorted(out)
+
+
+def _group_pair_valid(ga: list[str], gb: list[str]) -> bool:
+    return bool(ga) and bool(gb) and _all_distinct(ga) and _all_distinct(gb) and not (set(ga) & set(gb))
+
+
+def _group_pair_matches(ga1: list[str], gb1: list[str], ga2: list[str], gb2: list[str]) -> bool:
+    return (ga1 == ga2 and gb1 == gb2) or (ga1 == gb2 and gb1 == ga2)
+
+
+def _has_part_volume_key(cad: dict[str, Any], part_name: str) -> bool:
+    ms = cad.get("measurements", [])
+    return (
+        _lookup_metric_bounds(ms, f"part_vol_milli_mm3:{part_name}") is not None
+        or _lookup_metric_bounds(ms, f"part_vol_mm3:{part_name}") is not None
+    )
+
+
+def _collect_failed_experimental_reqs(charter: dict[str, Any]) -> list[str]:
+    failed: set[str] = set()
+    for raw in charter.get("triadRequirements", []):
+        if isinstance(raw, dict) and str(raw.get("experimental_status") or "").strip().upper() in _FAILED_EXPERIMENTAL_STATUSES:
+            rid = str(raw.get("id") or "").strip()
+            if rid:
+                failed.add(rid)
+    for req in charter.get("requirements", []):
+        if isinstance(req, dict):
+            st_raw = req.get("experimentalStatus") if req.get("experimentalStatus") is not None else req.get("experimental_status")
+            if str(st_raw or "").strip().upper() in _FAILED_EXPERIMENTAL_STATUSES:
+                rid = str(req.get("reqId") or "").strip()
+                if rid:
+                    failed.add(rid)
+    return sorted(failed)
+
+
 def _norm_unit(u: str) -> str:
     return _UNIT_ALIASES.get(u, u)
 
@@ -267,6 +351,12 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
 def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
     c = wc["cad"]
     f = wc["fem"]
+    c_ga = _norm_part_group(c.get("groupA"))
+    c_gb = _norm_part_group(c.get("groupB"))
+    f_ga = _norm_part_group(f.get("groupA"))
+    f_gb = _norm_part_group(f.get("groupB"))
+    f_ak = _norm_ak(f.get("analysisKind"))
+    ak_ok = (f_ak == "thermoMechanical") or (f["dgThermalUm"] == 0 and f_ak == "static")
     provs = [
         _norm_prov(c["provGCad"]), _norm_prov(c["provDgMfg"]), _norm_prov(c["provDgAsm"]),
         _norm_prov(f["provDgThermal"]), _norm_prov(f["provDgMech"]), _norm_prov(f["provUNum"]),
@@ -288,6 +378,10 @@ def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
             or not str(f.get("revision") or "").strip()
             or str(c.get("revision")).strip() == str(f.get("revision")).strip()
         )
+        and _group_pair_valid(c_ga, c_gb)
+        and _group_pair_valid(f_ga, f_gb)
+        and _group_pair_matches(c_ga, c_gb, f_ga, f_gb)
+        and ak_ok
         and c["dgMfgUm"] >= 0
         and c["dgAsmUm"] >= 0
         and f["dgThermalUm"] >= 0
@@ -319,7 +413,7 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
 
     if t == "runParity":
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if r and r["mode"] == req["mode"]:
+        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")):
             b = _lookup_metric_bounds(r["metrics"], req["metric"])
             if b is not None:
                 lo, hi = b
@@ -328,13 +422,13 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                     return "proved"
     elif t == "runLowerBound":
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if r and r["mode"] == req["mode"]:
+        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")):
             b = _lookup_metric_bounds(r["metrics"], req["metric"])
             if b is not None and b[0] >= req["minVal"]:
                 return "proved"
     elif t == "runUpperBound":
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if r and r["mode"] == req["mode"]:
+        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")):
             b = _lookup_metric_bounds(r["metrics"], req["metric"])
             if b is not None and b[1] <= req["maxVal"]:
                 return "proved"
@@ -352,7 +446,7 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
             and (("*" not in pnames) or len(parts) == 1)
         )
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if dom_ok and r and r["mode"] == req["mode"]:
+        if dom_ok and r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind("mesh_mass_g", r.get("analysisKind")):
             b = _lookup_metric_bounds(r["metrics"], "mesh_mass_g")
             exp_lo = 0
             exp_hi = 0
@@ -380,7 +474,16 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
     elif t == "crossSolver":
         rA = _lookup_by_id(runs, "runId", req["runA"])
         rB = _lookup_by_id(runs, "runId", req["runB"])
-        if req["runA"] != req["runB"] and rA and rB and rA["mode"] == req["mode"] and rB["mode"] == req["mode"] and rA["solver"] != rB["solver"] and rA["bundleSha256"] != rB["bundleSha256"]:
+        if (
+            req["runA"] != req["runB"]
+            and rA and rB
+            and rA["mode"] == req["mode"]
+            and rB["mode"] == req["mode"]
+            and rA["solver"] != rB["solver"]
+            and rA["bundleSha256"] != rB["bundleSha256"]
+            and metric_allowed_for_analysis_kind(req["metric"], rA.get("analysisKind"))
+            and metric_allowed_for_analysis_kind(req["metric"], rB.get("analysisKind"))
+        ):
             bA = _lookup_metric_bounds(rA["metrics"], req["metric"])
             bB = _lookup_metric_bounds(rB["metrics"], req["metric"])
             at, rt = req.get("absTol", 0), req.get("relTolPermille", 0)
@@ -411,17 +514,28 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
     elif t in ("intervalUpperBound", "intervalLowerBound"):
         r = _lookup_by_id(runs, "runId", req["runId"])
         kinds = [_norm_uk(k) for k in req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))]
-        if r and r["mode"] == req["mode"] and kinds:
+        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")) and kinds:
             im = _lookup_interval(r.get("intervals", []), req["metric"])
             if im and im["halfWidth"] >= 0 and _norm_prov(im["provenance"]) != "agentAssumption" and _norm_uk(im["uncertaintyKind"]) in kinds:
                 return _eval_upper(im["nominal"], im["halfWidth"], req["limit"]) if t == "intervalUpperBound" else _eval_lower(im["nominal"], im["halfWidth"], req["limit"])
     elif t == "workingClearance":
         wc = _lookup_by_id(wcs, "clearanceId", req["clearanceId"])
+        run = _lookup_by_id(runs, "runId", str(req.get("solverRunId") or ""))
         kinds = [_norm_uk(k) for k in req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))]
+        exp_a = _norm_part_group(req.get("expectedGroupA"))
+        exp_b = _norm_part_group(req.get("expectedGroupB"))
         if (
             wc
+            and run
             and _wc_integrity(cad_hash, wc)
             and wc["fem"]["mode"] == req["mode"]
+            and run["mode"] == req["mode"]
+            and wc["fem"]["solverSha256"] in (str(run.get("primaryFileSha256") or ""), str(run.get("bundleSha256") or ""))
+            and _norm_ak(run.get("analysisKind")) == _norm_ak(wc["fem"].get("analysisKind"))
+            and _group_pair_valid(exp_a, exp_b)
+            and _group_pair_matches(_norm_part_group(wc["cad"].get("groupA")), _norm_part_group(wc["cad"].get("groupB")), exp_a, exp_b)
+            and _group_pair_matches(_norm_part_group(wc["fem"].get("groupA")), _norm_part_group(wc["fem"].get("groupB")), exp_a, exp_b)
+            and all(_has_part_volume_key(cad, part) for part in (exp_a + exp_b))
             and kinds
             and all(k in _DETERMINISTIC_UNCERTAINTY_KINDS for k in kinds)
             and _norm_uk(wc["fem"]["uncertaintyKind"]) in kinds
@@ -498,6 +612,9 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         errs.append("[CHARTER] Empty requirements")
     if not _all_distinct([r["reqId"] for r in reqs]):
         errs.append("[CHARTER] Duplicate reqId")
+    failed_hw = _collect_failed_experimental_reqs(charter)
+    if failed_hw:
+        errs.append(f"[CHARTER/HARDWARE] Failed physical hardware test(s): {failed_hw}")
     for ms in charter.get("requiredModes", []):
         if not any(_req_covers_mode(r, ms) for r in reqs):
             errs.append(f"[CHARTER/MODE] Uncovered {ms['kind']} mode: {ms['name']}")
@@ -543,9 +660,11 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         errs.append("[FEM] Duplicate runId")
     for r in runs:
         ims = r.get("intervals", [])
+        pf_sha = str(r.get("primaryFileSha256") or "")
         if not (
             r["cadHash"] == cad_hash
             and is_valid_sha256_hex(r["bundleSha256"])
+            and (pf_sha == "" or is_valid_sha256_hex(pf_sha))
             and r["runCompleted"] is True
             and r["solverErrors"] == 0
             and _all_distinct([m["key"] for m in r.get("metrics", [])])

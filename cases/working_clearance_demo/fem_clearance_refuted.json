@@ -2,11 +2,18 @@
   "schema": "working_clearance_fem.v1",
   "clearance_id": "shield_s1_to_vessel_radial",
   "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
-  "solver_sha256": "8a01a6bc1e21daa1a195c3dd51b443cfd6321815fe1bce40d59f9a4af7909665",
+  "solver_sha256": "5a8f81b7b063ce841bb0964b9a5be08b0ca7d483780f35a480edfd43b977508c",
   "mode": "cryo_4K_70K",
-  "dg_thermal_um": 900,
-  "dg_mech_um": 250,
-  "u_num_um": 100,
+  "group_a": [
+    "Shield_S1"
+  ],
+  "group_b": [
+    "Vacuum_Vessel"
+  ],
+  "analysis_kind": "thermo_mechanical",
+  "dg_thermal_um": 1000,
+  "dg_mech_um": 150,
+  "u_num_um": 50,
   "uncertainty_kind": "gci_bound",
   "provenance": {
     "dg_thermal_um": "computed_solver",
@@ -17,11 +24,11 @@
   "triad_envelope": {
     "schema": "triad_envelope.v1",
     "tool": "femis",
-    "tool_version": "1.3.0",
+    "tool_version": "1.5.0",
     "check_type": "working_clearance_fem",
     "revision": "Rev 1",
     "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
-    "input_sha256": "8a01a6bc1e21daa1a195c3dd51b443cfd6321815fe1bce40d59f9a4af7909665",
+    "input_sha256": "5a8f81b7b063ce841bb0964b9a5be08b0ca7d483780f35a480edfd43b977508c",
     "modes_checked": [
       "cryo_4K_70K"
     ],
@@ -29,9 +36,11 @@
       "clearance_penalties_nonnegative",
       "uncertainty_kind_valid",
       "hash_binding",
+      "part_pair_declared",
       "provenance_non_agent_assumption",
       "load_drift_not_contaminated",
       "gci_positive_bound",
+      "analysis_kind_valid",
       "vv_qualification_declared"
     ],
     "skipped_checks": [],

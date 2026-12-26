@@ -1,0 +1,22 @@
+
+                        S T E P       1
+
+
+                                INCREMENT     1
+
+
+ displacements (vx,vy,vz) for set SHIELD_OUTER and time  0.1000000E+01
+
+        75  3.013298E-04  5.120978E-05 -5.473818E-04
+        78  3.014570E-04 -8.130545E-17 -5.473690E-04
+        81  3.013298E-04 -5.120978E-05 -5.473818E-04
+
+ displacements (vx,vy,vz) for set VESSEL_INNER and time  0.1000000E+01
+
+       154 -1.393394E-04 -2.423680E-08 -6.349028E-06
+       157 -1.393867E-04 -1.571331E-17 -6.347245E-06
+       160 -1.393394E-04  2.423680E-08 -6.349028E-06
+
+ total force (fx,fy,fz) for set VESSEL_BASE and time  0.1000000E+01
+
+        3.000000E+01  2.196998E-11  7.210588E-11

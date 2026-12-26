@@ -1,0 +1,88 @@
+{
+  "projectName": "Triad 1.1 Public Cryo Shield Demo (CAD -> FEM -> Lean 4)",
+  "geometryPolicy": {
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
+  "requiredModes": [
+    {
+      "name": "cryo_4K_70K",
+      "kind": "physics"
+    }
+  ],
+  "allowedDetachedParts": [
+    "Shield_S1"
+  ],
+  "allowedCollisions": [],
+  "artifactPolicies": {},
+  "runAuditPolicies": {},
+  "triadRequirements": [
+    {
+      "schema": "triad_requirement.v1",
+      "id": "CLR-001",
+      "statement": "Guaranteed radial working clearance between Shield_S1 and Vacuum_Vessel >= 1.0 mm (1000 um) under 70 K cooldown + 1 bar vacuum load",
+      "source_ref": "Cryo-Shield TZ §3.2",
+      "mode": "cryo_4K_70K",
+      "load_spec": "70 K cooldown + 1 bar external vacuum",
+      "target_object": "Shield_S1 <-> Vacuum_Vessel",
+      "verification_method": "analysis+test",
+      "owner_tool": "engcert",
+      "criterion": {
+        "metric": "g_work_min_um",
+        "op": ">=",
+        "limit": 1000.0,
+        "unit": "um"
+      },
+      "depends_on": [
+        "material:Shield_S1",
+        "wall_thickness:Shield_S1",
+        "load_case:cryo_4K_70K"
+      ],
+      "analysis_status": "PENDING",
+      "experimental_status": "PENDING_HARDWARE"
+    }
+  ],
+  "requirements": [
+    {
+      "reqId": "U0_units",
+      "type": "runUnitSystem",
+      "mode": "cryo_4K_70K",
+      "runId": "thermo_fine",
+      "expectedUnits": "SI_m_kg_s"
+    },
+    {
+      "reqId": "GCI-001",
+      "type": "gciConverged",
+      "mode": "cryo_4K_70K",
+      "studyId": "cryo_disp_gci",
+      "targetRunId": "thermo_fine",
+      "qoiKey": "max_disp_um",
+      "formalOrderMilli": 2000,
+      "maxGciPermille": 50,
+      "allowMarginal": false
+    },
+    {
+      "reqId": "CLR-001",
+      "type": "workingClearance",
+      "mode": "cryo_4K_70K",
+      "clearanceId": "shield_s1_to_vessel_radial",
+      "solverRunId": "thermo_fine",
+      "expectedGroupA": [
+        "Shield_S1"
+      ],
+      "expectedGroupB": [
+        "Vacuum_Vessel"
+      ],
+      "gReqUm": 1000,
+      "allowedUncertaintyKinds": [
+        "gci_bound",
+        "interval_bound"
+      ],
+      "dependsOn": [
+        "material:Shield_S1",
+        "wall_thickness:Shield_S1",
+        "load_case:cryo_4K_70K"
+      ]
+    }
+  ]
+}

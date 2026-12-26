@@ -1751,6 +1751,202 @@ def _inspect_single_solver_bundle(
     }
 
 
+ANALYSIS_KIND_MAP: dict[str, str] = {
+    "static": "static",
+    "thermal": "thermal",
+    "thermo_mechanical": "thermoMechanical",
+    "thermoMechanical": "thermoMechanical",
+    "modal": "modal",
+    "buckling": "buckling",
+    "unknown": "unknown",
+}
+
+
+def detect_analysis_kind(
+    ev: dict[str, Any],
+    *,
+    solver: str,
+    solver_path: Path,
+    inp_path: Path | None,
+    include_files: list[Path],
+    is_json_report: bool,
+) -> str:
+    """Triad 1.1 §2.1: Deterministically derive `AnalysisKind` from raw solver files / FEMis evidence.
+    NEVER accepts manifest overrides; fails closed to `'unknown'` on missing or conflicting step headers.
+    """
+    if is_json_report:
+        raw_ak = ev.get("analysis_kind")
+        if isinstance(raw_ak, str) and raw_ak.strip():
+            return ANALYSIS_KIND_MAP.get(raw_ak.strip(), "unknown")
+        atypes = ev.get("analysis_types")
+        if isinstance(atypes, list) and atypes:
+            low = {str(t).strip().lower() for t in atypes if isinstance(t, str) and t.strip()}
+            has_b = any("buckl" in s for s in low)
+            has_m = any("modal" in s or "freq" in s for s in low)
+            has_t = any("therm" in s or "heat" in s for s in low)
+            has_s = any("static" in s for s in low)
+            has_c = any("coupl" in s or "thermo" in s for s in low)
+            if has_m and (has_t or has_c or has_b):
+                return "unknown"
+            if has_b:
+                return "buckling"
+            if has_m:
+                return "modal"
+            if has_c or (has_t and has_s):
+                return "thermoMechanical"
+            if has_t:
+                return "thermal"
+            if has_s:
+                return "static"
+        # Legacy pre-v1.5 FEMis JSON fallback (infer from emitted quantity_ids; reject conflicting mixes)
+        raw_qs = ev.get("quantities")
+        if isinstance(raw_qs, list) and raw_qs:
+            has_m = has_b = has_t = has_s = has_mass = False
+            for q in raw_qs:
+                if not isinstance(q, dict):
+                    continue
+                qid = str(q.get("quantity_id") or "").strip().lower()
+                if qid.startswith("mode_") or qid in ("modal_freq_1", "freq_mode_1"):
+                    has_m = True
+                elif qid.startswith("buckling_"):
+                    has_b = True
+                elif qid.startswith(("temp_", "heat_", "max_temp", "min_temp", "temperature_")):
+                    has_t = True
+                elif qid.startswith(("reaction_", "max_disp", "disp_max", "max_mises", "mises_max", "stress_")):
+                    has_s = True
+                elif qid in ("total_mass", "mesh_mass", "model_mass") or qid.startswith("total_mass_"):
+                    has_mass = True
+            if has_m and (has_t or has_b):
+                return "unknown"
+            if has_b:
+                return "buckling"
+            if has_m:
+                return "modal"
+            if has_t and has_s:
+                return "thermoMechanical"
+            if has_t:
+                return "thermal"
+            if has_s or has_mass:
+                return "static"
+        return "unknown"
+
+    # Prefer FEMis v1.5.0 explicit `ev["analysis_kind"]` when extracted from the raw solver file,
+    # cross-checked against our direct raw `.inp`/`.dat`/`.out` header inspection below.
+    femis_ak_raw = ev.get("analysis_kind")
+    femis_ak = ANALYSIS_KIND_MAP.get(str(femis_ak_raw).strip(), "") if isinstance(femis_ak_raw, str) and femis_ak_raw.strip() else ""
+
+    if solver == "CalculiX":
+        has_coupled = has_static = has_temp_load = has_heat = has_freq = has_buckle = False
+        if inp_path is not None and inp_path.is_file():
+            in_step = False
+            for raw_ln in _iter_inp_lines(inp_path):
+                s = raw_ln.strip()
+                if not s or s.startswith("**"):
+                    continue
+                up = s.upper()
+                if up.startswith("*STEP"):
+                    in_step = True
+                elif up.startswith("*END STEP"):
+                    in_step = False
+                elif up.startswith("*COUPLED TEMPERATURE-DISPLACEMENT") or up.startswith("*UNCOUPLED TEMPERATURE-DISPLACEMENT"):
+                    has_coupled = True
+                elif up.startswith("*STATIC"):
+                    has_static = True
+                elif up.startswith("*HEAT TRANSFER"):
+                    has_heat = True
+                elif up.startswith("*FREQUENCY"):
+                    has_freq = True
+                elif up.startswith("*BUCKLE"):
+                    has_buckle = True
+                elif up.startswith("*TEMPERATURE") and in_step:
+                    has_temp_load = True
+
+        dat_modal = bool((ev.get("results") or {}).get("modes_hz"))
+        dat_buckle = bool((ev.get("results") or {}).get("buckling_factors"))
+        dat_heat = bool((ev.get("results") or {}).get("heat_flows")) or bool((ev.get("results") or {}).get("temperature_bounds"))
+        dat_struct = bool((ev.get("results") or {}).get("reactions"))
+        if solver_path.is_file():
+            with solver_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    low = ln.lower()
+                    if "eigenvalue output" in low or "t o t a l   e f f e c t i v e   m a s s" in low:
+                        dat_modal = True
+                    elif "buckling factor" in low or "b u c k l i n g   f a c t o r" in low:
+                        dat_buckle = True
+                    elif "total heat generation for set" in low or "temperatures (" in low:
+                        dat_heat = True
+                    elif "displacements (" in low or "stresses (" in low or "total force (" in low:
+                        dat_struct = True
+
+        if has_freq and (has_heat or has_coupled):
+            return "unknown"
+        if has_buckle or dat_buckle:
+            return "buckling"
+        if has_freq:
+            return "modal"
+        if has_coupled or (has_static and (has_temp_load or has_heat or dat_heat)):
+            return "thermoMechanical"
+        if has_heat and not has_static:
+            return "thermal"
+        if has_static:
+            return "static"
+        # Minimal synthetic .inp without explicit step header: derive from raw .dat headers
+        if dat_modal and dat_heat:
+            return "unknown"
+        if dat_modal and not dat_struct:
+            return "modal"
+        if dat_heat and dat_struct:
+            return "thermoMechanical"
+        if dat_heat:
+            return "thermal"
+        if dat_struct:
+            return "static"
+        return femis_ak or "unknown"
+
+    # Ansys MAPDL or other solvers
+    atypes = ev.get("analysis_types") or []
+    low_types = {str(t).strip().lower() for t in atypes if isinstance(t, str) and t.strip()}
+    has_b = any("buckl" in s for s in low_types) or bool((ev.get("results") or {}).get("buckling_factors"))
+    has_m = any("modal" in s for s in low_types) or bool((ev.get("results") or {}).get("modes_hz"))
+    has_t = any("therm" in s for s in low_types) or bool((ev.get("results") or {}).get("heat_flows"))
+    has_s = any("static" in s for s in low_types)
+    has_thermal_load = False
+    if solver_path.is_file() and not (has_b or has_m):
+        with solver_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for i, ln in enumerate(fh):
+                if i > 20000:
+                    break
+                up = ln.strip().upper()
+                if "ANTYPE" in up:
+                    if "BUCKL" in up:
+                        has_b = True
+                    elif "MODAL" in up:
+                        has_m = True
+                    elif "STATIC" in up:
+                        has_s = True
+                if up.startswith(("TUNIF", "BF,ALL,TEMP", "BF,", "TREF")) and "TEMP" in up:
+                    has_thermal_load = True
+                elif "THERMAL ANALYSIS" in up:
+                    has_t = True
+                elif "STATIC ANALYSIS" in up:
+                    has_s = True
+    if has_m and has_t:
+        return "unknown"
+    if has_b:
+        return "buckling"
+    if has_m:
+        return "modal"
+    if has_t and (has_s or bool((ev.get("results") or {}).get("reactions"))):
+        return "thermoMechanical"
+    if has_s and has_thermal_load:
+        return "thermoMechanical"
+    if has_t:
+        return "thermal"
+    if has_s:
+        return "static"
+    return femis_ak or "unknown"
+
+
 def extract_solver_run(
     spec: dict[str, Any],
     *,
@@ -1760,6 +1956,7 @@ def extract_solver_run(
     for forbidden in (
         "massUnitToG", "lengthUnitToUm", "stressUnitToKPa", "forceUnitToMN", "heatUnitToMW",
         "modeIndex", "singleLayerWallPct", "cadHashOverride", "includeSiblings", "singleLayerAuditKey",
+        "analysisKind", "analysis_kind",
     ):
         if forbidden in spec:
             raise ValueError(
@@ -2066,6 +2263,15 @@ def extract_solver_run(
         metrics["single_layer_pct"] = int(math.ceil(raw_pct))
 
     bundle_sha = _bundle_sha256(bundle_files)
+    primary_file_sha = json_env_input_sha if (is_json_report and json_env_input_sha) else sha256_file(solver_path)
+    analysis_kind = detect_analysis_kind(
+        ev,
+        solver=solver,
+        solver_path=solver_path,
+        inp_path=inp_path,
+        include_files=include_files,
+        is_json_report=is_json_report,
+    )
 
     eb_map: dict[str, tuple[int, int]] = dict(q_meta.get("exact_bounds") or {})
     if all_buckling_vals:
@@ -2092,7 +2298,9 @@ def extract_solver_run(
         "solver": solver,
         "unitSystem": unit_sys,
         "bundleSha256": bundle_sha,
+        "primaryFileSha256": primary_file_sha,
         "cadHash": cad_hash,
+        "analysisKind": analysis_kind,
         "runCompleted": run_completed,
         "solverErrors": solver_errors,
         "metrics": run_metrics_list,
@@ -2105,6 +2313,8 @@ def extract_solver_run(
         "unitSystem": unit_sys,
         "path": str(solver_path),
         "bundleSha256": bundle_sha,
+        "primaryFileSha256": primary_file_sha,
+        "analysisKind": analysis_kind,
         "cadHashSource": prov_source,
         "missingCcxRoles": info["missing_ccx_roles"],
         "journalConflict": bool(ev.get("diagnostics", {}).get("journal_conflict")),

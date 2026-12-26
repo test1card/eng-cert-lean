@@ -96,7 +96,9 @@ inductive Requirement where
   | gciConverged        (reqId mode studyId targetRunId qoiKey : String) (formalOrderMilli maxGciPermille : Nat) (allowMarginal : Bool)
   | intervalUpperBound  (reqId mode runId metric : String) (limit : Int) (allowedKinds : List UncertaintyKind)
   | intervalLowerBound  (reqId mode runId metric : String) (limit : Int) (allowedKinds : List UncertaintyKind)
-  | workingClearance    (reqId mode clearanceId : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind)
+  | workingClearance    (reqId mode clearanceId solverRunId : String)
+      (expectedGroupA expectedGroupB : List String)
+      (gReqUm : Int) (allowedKinds : List UncertaintyKind)
   | cadLowerBound       (reqId metric : String) (minVal : Int)
   | cadUpperBound       (reqId metric : String) (maxVal : Int)
   | rkdPackage          (reqId mode packageId : String) (rkdCharter : RkdCharter)
@@ -148,13 +150,14 @@ instance (ms : ModeSpec) (r : Requirement) : Decidable (r.coversMode ms) := by
 
 /-- Stage 1: Frozen Charter (stored & hashed separately from evidence/extraction manifests). -/
 structure Charter where
-  projectName          : String
-  maxVolTolMilliMm3    : Nat     -- max allowed STEP collision threshold (e.g. 1 = 0.001 mm^3)
-  maxContactTolUm      : Nat     -- max allowed STEP contact graph tolerance (e.g. 200 = 0.20 mm)
-  requiredModes        : List ModeSpec
-  allowedDetachedParts : List String
-  allowedCollisions    : List AllowedCollision
-  requirements         : List Requirement
+  projectName            : String
+  maxVolTolMilliMm3      : Nat     -- max allowed STEP collision threshold (e.g. 1 = 0.001 mm^3)
+  maxContactTolUm        : Nat     -- max allowed STEP contact graph tolerance (e.g. 200 = 0.20 mm)
+  requiredModes          : List ModeSpec
+  allowedDetachedParts   : List String
+  allowedCollisions      : List AllowedCollision
+  requirements           : List Requirement
+  failedExperimentalReqs : List String := []  -- Triad 1.1 §3: any failed hardware test forces NO-GO!
   deriving Repr, DecidableEq
 
 /-- Stage 2: Raw STEP geometry evidence extracted via isolated FreeCAD/OpenCASCADE. -/
@@ -174,16 +177,18 @@ structure CadEvidence where
 
 /-- Stage 3a: Raw FEM solver run extracted from a complete hashed solver bundle. -/
 structure SolverRun where
-  runId          : String
-  mode           : String
-  solver         : String
-  unitSystem     : UnitSystem
-  bundleSha256   : String          -- valid 64-hex SHA-256 of complete solver bundle (including *INCLUDEs)
-  cadHash        : String          -- verified STEP SHA-256 from run/mesh provenance manifest
-  runCompleted   : Bool
-  solverErrors   : Nat
-  metrics        : List MetricValue
-  intervals      : List IntervalMeasurement := []
+  runId             : String
+  mode              : String
+  solver            : String
+  unitSystem        : UnitSystem
+  bundleSha256      : String          -- valid 64-hex SHA-256 of complete solver bundle (including *INCLUDEs)
+  primaryFileSha256 : String := ""    -- valid 64-hex SHA-256 of primary raw solver file (.dat/.out)
+  cadHash           : String          -- verified STEP SHA-256 from run/mesh provenance manifest
+  analysisKind      : AnalysisKind := .unknown
+  runCompleted      : Bool
+  solverErrors      : Nat
+  metrics           : List MetricValue
+  intervals         : List IntervalMeasurement := []
   deriving Repr, DecidableEq
 
 /-- Stage 4: Raw hashed external JSON artifact with verified CAD revision provenance. -/
@@ -209,16 +214,6 @@ structure EvidencePackage where
 
 /-! ### Deterministic lookups & uniqueness -/
 
-def allDistinctList {α : Type} [DecidableEq α] : List α → Prop
-  | []      => True
-  | x :: xs => (x ∉ xs) ∧ allDistinctList xs
-
-instance instDecAllDistinctList {α : Type} [DecidableEq α] : (xs : List α) → Decidable (allDistinctList xs)
-  | []      => isTrue trivial
-  | x :: xs =>
-    letI : Decidable (allDistinctList xs) := instDecAllDistinctList xs
-    inferInstanceAs (Decidable ((x ∉ xs) ∧ allDistinctList xs))
-
 def lookupMetric (ms : List MetricValue) (k : String) : Option Int :=
   match ms.find? (fun m => m.key == k) with
   | some m => some m.value
@@ -229,6 +224,11 @@ def lookupMetricBounds (ms : List MetricValue) (k : String) : Option (Int × Int
   match ms.find? (fun m => m.key == k) with
   | some m => if m.value ≤ m.hiVal then some (m.value, m.hiVal) else none
   | none   => none
+
+/-- Triad 1.1 §1.3: Verify that a named CAD solid exists with valid volume bounds in the live STEP extraction. -/
+def hasPartVolumeKey (cad : CadEvidence) (partName : String) : Bool :=
+  (lookupMetricBounds cad.measurements ("part_vol_milli_mm3:" ++ partName)).isSome ||
+  (lookupMetricBounds cad.measurements ("part_vol_mm3:" ++ partName)).isSome
 
 private def fmtMetricBounds (ms : List MetricValue) (k : String) : String :=
   match lookupMetricBounds ms k with
@@ -285,6 +285,7 @@ instance (c : Charter) (cad : CadEvidence) : Decidable (CadIntegrity c cad) := b
 def RunIntegrity (cadHash : String) (r : SolverRun) : Prop :=
   r.cadHash = cadHash ∧
   isValidSha256Hex r.bundleSha256 = true ∧
+  (r.primaryFileSha256 = "" ∨ isValidSha256Hex r.primaryFileSha256 = true) ∧
   r.runCompleted = true ∧
   r.solverErrors = 0 ∧
   allDistinctList (r.metrics.map (·.key)) ∧
@@ -441,6 +442,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
           match lookupMetricBounds r.metrics metric with
           | none          => False
           | some (lo, hi) =>
@@ -451,6 +453,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
           match lookupMetricBounds r.metrics metric with
           | none         => False
           | some (lo, _) => lo ≥ minVal
@@ -459,6 +462,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
           match lookupMetricBounds r.metrics metric with
           | none         => False
           | some (_, hi) => hi ≤ maxVal
@@ -471,6 +475,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       match lookupRun p.runs runId, resolvePartVolumes p.cad parts with
       | some r, some resolved =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind "mesh_mass_g" r.analysisKind = true ∧
           match lookupMetricBounds r.metrics "mesh_mass_g" with
           | none          => False
           | some (lo, hi) => multiMaterialMassParityBounds lo hi resolved tol
@@ -483,6 +488,8 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           rB.mode = mode ∧
           rA.solver ≠ rB.solver ∧
           rA.bundleSha256 ≠ rB.bundleSha256 ∧
+          metricAllowedForAnalysisKind metric rA.analysisKind = true ∧
+          metricAllowedForAnalysisKind metric rB.analysisKind = true ∧
           match lookupMetricBounds rA.metrics metric, lookupMetricBounds rB.metrics metric with
           | some (loA, hiA), some (loB, hiB) =>
               absOrRelWithin loA loB absTol relTol ∧ absOrRelWithin loB loA absTol relTol ∧
@@ -505,6 +512,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -517,6 +525,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -524,10 +533,15 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
               im.isValid ∧
               im.uncertaintyKind ∈ allowedKinds ∧
               evalLowerBound im.toInterval limit = .proved
-  | .workingClearance _ mode clearanceId gReqUm allowedKinds =>
-      match lookupWorkingClearance p.workingClearances clearanceId with
-      | none    => False
-      | some wc => WorkingClearanceSound p.cad.cadHash wc mode gReqUm allowedKinds
+  | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds =>
+      match lookupWorkingClearance p.workingClearances clearanceId, lookupRun p.runs solverRunId with
+      | some wc, some run =>
+          WorkingClearanceSound p.cad.cadHash wc mode expA expB gReqUm allowedKinds ∧
+          run.mode = mode ∧
+          (wc.fem.solverSha256 = run.primaryFileSha256 ∨ wc.fem.solverSha256 = run.bundleSha256) ∧
+          run.analysisKind = wc.fem.analysisKind ∧
+          (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true)
+      | _, _ => False
   | .cadLowerBound _ metric minVal =>
       match lookupMetricBounds p.cad.measurements metric with
       | none         => False
@@ -616,9 +630,11 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
       | some r => dsimp only; cases lookupInterval r.intervals metric <;> (dsimp only; infer_instance)
-  | workingClearance _ _ cid _ _ =>
+  | workingClearance _ _ cid solverRunId _ _ _ _ =>
       dsimp only [RequirementSatisfied]
-      cases lookupWorkingClearance p.workingClearances cid <;> (dsimp only; infer_instance)
+      cases lookupWorkingClearance p.workingClearances cid with
+      | none => dsimp only; infer_instance
+      | some _ => cases lookupRun p.runs solverRunId <;> (dsimp only; infer_instance)
   | cadLowerBound _ metric _ =>
       dsimp only [RequirementSatisfied]
       cases lookupMetricBounds p.cad.measurements metric <;> (dsimp only; infer_instance)
@@ -646,6 +662,7 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -658,6 +675,7 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
+          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -665,10 +683,15 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
               im.isValid ∧
               im.uncertaintyKind ∈ allowedKinds ∧
               evalLowerBound im.toInterval limit = .indeterminate
-  | .workingClearance _ mode clearanceId gReqUm allowedKinds =>
-      match lookupWorkingClearance p.workingClearances clearanceId with
-      | none    => False
-      | some wc => WorkingClearanceIndeterminate p.cad.cadHash wc mode gReqUm allowedKinds
+  | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds =>
+      match lookupWorkingClearance p.workingClearances clearanceId, lookupRun p.runs solverRunId with
+      | some wc, some run =>
+          WorkingClearanceIndeterminate p.cad.cadHash wc mode expA expB gReqUm allowedKinds ∧
+          run.mode = mode ∧
+          (wc.fem.solverSha256 = run.primaryFileSha256 ∨ wc.fem.solverSha256 = run.bundleSha256) ∧
+          run.analysisKind = wc.fem.analysisKind ∧
+          (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true)
+      | _, _ => False
   | _ => False
 
 instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementIndeterminate p req) := by
@@ -683,9 +706,11 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementIndet
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
       | some r => dsimp only; cases lookupInterval r.intervals metric <;> (dsimp only; infer_instance)
-  | workingClearance _ _ cid _ _ =>
+  | workingClearance _ _ cid solverRunId _ _ _ _ =>
       dsimp only [RequirementIndeterminate]
-      cases lookupWorkingClearance p.workingClearances cid <;> (dsimp only; infer_instance)
+      cases lookupWorkingClearance p.workingClearances cid with
+      | none => dsimp only; infer_instance
+      | some _ => cases lookupRun p.runs solverRunId <;> (dsimp only; infer_instance)
   | _ => dsimp only [RequirementIndeterminate]; infer_instance
 
 /-- Every required mode must be covered by a requirement matching its `ModeKind`. -/
@@ -695,10 +720,11 @@ def ModeHasRequirement (reqs : List Requirement) (ms : ModeSpec) : Prop :=
 instance (reqs : List Requirement) (ms : ModeSpec) : Decidable (ModeHasRequirement reqs ms) := by
   unfold ModeHasRequirement; infer_instance
 
-/-- MASTER QUALIFICATION PROPOSITION (v4.3 / Triad 1.0). -/
+/-- MASTER QUALIFICATION PROPOSITION (v4.4 / Triad 1.1). -/
 def QualifiedPackage (c : Charter) (p : EvidencePackage) : Prop :=
   c.requirements ≠ [] ∧
   allDistinctList (c.requirements.map Requirement.id) ∧
+  c.failedExperimentalReqs = [] ∧
   (∀ ms ∈ c.requiredModes, ModeHasRequirement c.requirements ms) ∧
   CadIntegrity c p.cad ∧
   allDistinctList (p.runs.map (·.runId)) ∧
@@ -718,11 +744,13 @@ instance (c : Charter) (p : EvidencePackage) : Decidable (QualifiedPackage c p) 
   unfold QualifiedPackage; infer_instance
 
 /-- Kernel-decidable 3-valued `INDETERMINATE` package state:
-    every integrity invariant holds, zero requirements are strictly refuted, and at least one
-    interval / working-clearance requirement straddles its bound (`IntervalVerdict.indeterminate`). -/
+    every integrity invariant holds (including zero failed physical hardware tests),
+    zero requirements are strictly refuted, and at least one interval / working-clearance
+    requirement straddles its bound (`IntervalVerdict.indeterminate`). -/
 def PackageIndeterminate (c : Charter) (p : EvidencePackage) : Prop :=
   c.requirements ≠ [] ∧
   allDistinctList (c.requirements.map Requirement.id) ∧
+  c.failedExperimentalReqs = [] ∧
   (∀ ms ∈ c.requiredModes, ModeHasRequirement c.requirements ms) ∧
   CadIntegrity c p.cad ∧
   allDistinctList (p.runs.map (·.runId)) ∧
@@ -818,13 +846,16 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
                 let v := evalLowerBound im.toInterval limit
                 s!"mode={r.mode}, val={im.nominal}±{im.halfWidth}, kind={im.uncertaintyKind.label}, prov={im.provenance.label}, verdict={repr v}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
       s!"[REQ/{id}] intervalLowerBound({runId}.{metric} >= {limit}, mode={mode}): {found}"
-  | .workingClearance id mode cid gReqUm allowedKinds =>
-      let found := match lookupWorkingClearance p.workingClearances cid with
-        | none => "working_clearance_missing"
-        | some wc =>
+  | .workingClearance id mode cid solverRunId expA expB gReqUm allowedKinds =>
+      let found := match lookupWorkingClearance p.workingClearances cid, lookupRun p.runs solverRunId with
+        | none, _ => "working_clearance_missing"
+        | some _, none => s!"solver_run_missing({solverRunId})"
+        | some wc, some run =>
             let v := evalWorkingClearance wc gReqUm
-            s!"mode={wc.fem.mode}, g_work=[{wc.minUm},{wc.maxUm}]um (nom={wc.nominalUm}±{wc.fem.uNumUm}um) vs g_req={gReqUm}um, kind={wc.fem.uncertaintyKind.label}, verdict={repr v}, cadMatch={wc.cad.cadSha256 == p.cad.cadHash && wc.fem.cadSha256 == p.cad.cadHash}, femQual={wc.fem.femQualified}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
-      s!"[REQ/{id}] workingClearance({cid} >= {gReqUm}um, mode={mode}): {found}"
+            let shaBound := wc.fem.solverSha256 == run.primaryFileSha256 || wc.fem.solverSha256 == run.bundleSha256
+            let partsExist := (expA ++ expB).all (hasPartVolumeKey p.cad)
+            s!"mode={wc.fem.mode}/{run.mode}, run={solverRunId}({run.analysisKind.label}), femKind={wc.fem.analysisKind.label}, shaBound={shaBound}, cadPair=({wc.cad.groupA},{wc.cad.groupB}), femPair=({wc.fem.groupA},{wc.fem.groupB}), expPair=({expA},{expB}), partsExist={partsExist}, g_work=[{wc.minUm},{wc.maxUm}]um (nom={wc.nominalUm}±{wc.fem.uNumUm}um) vs g_req={gReqUm}um, kind={wc.fem.uncertaintyKind.label}, verdict={repr v}, cadMatch={wc.cad.cadSha256 == p.cad.cadHash && wc.fem.cadSha256 == p.cad.cadHash}, femQual={wc.fem.femQualified}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
+      s!"[REQ/{id}] workingClearance({cid} -> {solverRunId} >= {gReqUm}um, mode={mode}): {found}"
   | .cadLowerBound id metric minVal =>
       s!"[REQ/{id}] cadLowerBound({metric} >= {minVal}): val={lookupMetric p.cad.measurements metric}"
   | .cadUpperBound id metric maxVal =>
@@ -851,6 +882,8 @@ def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
   let charterErrs :=
     (checkObligation (c.requirements ≠ []) "[CHARTER] Empty requirements list (vacuous charter forbidden)") ++
     (checkObligation (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs") ++
+    (checkObligation (c.failedExperimentalReqs = [])
+      s!"[CHARTER/HARDWARE] Failed physical hardware test(s): {c.failedExperimentalReqs}") ++
     (checkAll c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
       s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   let cadErrs :=
@@ -897,12 +930,19 @@ def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
 
 /-! ### Universal anti-gaming meta-theorems -/
 
+/-- Triad 1.1 §3: No package with any failed physical hardware verification test (`experimental_status == "FAILED"` / `"FAIL"`)
+    can EVER satisfy `QualifiedPackage` or `PackageIndeterminate`. -/
+theorem qualified_forbids_failed_hardware_test (c : Charter) (p : EvidencePackage)
+    (h : QualifiedPackage c p) :
+    c.failedExperimentalReqs = [] :=
+  h.2.2.1
+
 /-- Every required `.physics` mode MUST be backed by an actually satisfied physical FEM/clearance requirement (never RKD/unit/CAD!). -/
 theorem qualified_physics_modes_backed_by_solver_physics (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p) (m : String) (hm : ModeSpec.mk m .physics ∈ c.requiredModes) :
     ∃ req ∈ c.requirements, req.coversMode ⟨m, .physics⟩ ∧ RequirementSatisfied p req := by
-  have ⟨req, hreq, hcov⟩ := h.2.2.1 ⟨m, .physics⟩ hm
-  exact ⟨req, hreq, hcov, h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
+  have ⟨req, hreq, hcov⟩ := h.2.2.2.1 ⟨m, .physics⟩ hm
+  exact ⟨req, hreq, hcov, h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
 
 /-- Every solver run and external artifact shares the exact live STEP SHA-256 and valid 64-hex digests. -/
 theorem qualified_unifies_all_revisions (c : Charter) (p : EvidencePackage)
@@ -910,8 +950,8 @@ theorem qualified_unifies_all_revisions (c : Charter) (p : EvidencePackage)
     (r : SolverRun) (hr : r ∈ p.runs)
     (a : ArtifactRecord) (ha : a ∈ p.artifacts) :
     r.cadHash = a.cadHash ∧ isValidSha256Hex r.bundleSha256 = true ∧ isValidSha256Hex a.artifactSha256 = true := by
-  have hrI := h.2.2.2.2.2.1 r hr
-  have haI := h.2.2.2.2.2.2.2.2.2.2.1 a ha
+  have hrI := h.2.2.2.2.2.2.1 r hr
+  have haI := h.2.2.2.2.2.2.2.2.2.2.2.1 a ha
   exact ⟨hrI.1.trans haI.1.symm, hrI.2.1, haI.2.1⟩
 
 /-- Every GCI requirement binds fine mesh & unitSystem to targetRun and proves non-zero fine QoI & non-tied grids. -/
@@ -926,7 +966,7 @@ theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePacka
       g.fineBundleSha256 = tr.bundleSha256 ∧
       g.f1Scaled ≠ 0 ∧
       g.f2Scaled ≠ g.f1Scaled := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hg : lookupGci p.gci studyId with
   | none => rw [hg] at hsat; exact False.elim hsat
@@ -946,7 +986,7 @@ theorem qualified_cross_solver_truly_independent (c : Charter) (p : EvidencePack
     runA ≠ runB ∧
     ∃ rA rB, lookupRun p.runs runA = some rA ∧ lookupRun p.runs runB = some rB ∧
       rA.solver ≠ rB.solver ∧ rA.bundleSha256 ≠ rB.bundleSha256 := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   rcases hsat with ⟨hne, hrest⟩
   cases hA : lookupRun p.runs runA with
@@ -965,19 +1005,25 @@ theorem qualified_forbids_unauthorized_cad_defects (c : Charter) (p : EvidencePa
     p.cad.collisions.length = p.cad.reportedCollisionCount ∧
     (∀ col ∈ p.cad.collisions, CollisionAuthorized c.allowedCollisions col) ∧
     (∀ name ∈ p.cad.detachedParts, name ∈ c.allowedDetachedParts) :=
-  let hc := h.2.2.2.1
+  let hc := h.2.2.2.2.1
   ⟨hc.2.2.2.2.2.1, hc.2.2.2.2.2.2.1, hc.2.2.2.2.2.2.2.1, hc.2.2.2.2.2.2.2.2.1⟩
 
-/-- Every qualified `workingClearance` requirement guarantees CAD↔FEM STEP hash lock, zero `agent_assumption`,
-    authorized deterministic `UncertaintyKind`, and `g_true ≥ gReqUm` for EVERY value inside `[g_work_min, g_work_max]`. -/
+/-- Every qualified `workingClearance` requirement guarantees CAD↔FEM STEP hash lock, part-pair match,
+    admissible analysis kind, zero `agent_assumption`, authorized deterministic `UncertaintyKind`,
+    and `g_true ≥ gReqUm` for EVERY value inside `[g_work_min, g_work_max]`. -/
 theorem qualified_working_clearance_guaranteed (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p)
-    (reqId mode cid : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind)
-    (hreq : Requirement.workingClearance reqId mode cid gReqUm allowedKinds ∈ c.requirements) :
-    ∃ wc,
+    (reqId mode cid solverRunId : String) (expA expB : List String)
+    (gReqUm : Int) (allowedKinds : List UncertaintyKind)
+    (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds ∈ c.requirements) :
+    ∃ wc run,
       lookupWorkingClearance p.workingClearances cid = some wc ∧
+      lookupRun p.runs solverRunId = some run ∧
       wc.cad.cadSha256 = wc.fem.cadSha256 ∧
       wc.cad.cadSha256 = p.cad.cadHash ∧
+      groupPairMatches wc.cad.groupA wc.cad.groupB expA expB ∧
+      groupPairMatches wc.fem.groupA wc.fem.groupB expA expB ∧
+      (wc.fem.analysisKind = .thermoMechanical ∨ (wc.fem.dgThermalUm = 0 ∧ wc.fem.analysisKind = .static)) ∧
       wc.cad.provGCad ≠ .agentAssumption ∧
       wc.cad.provDgMfg ≠ .agentAssumption ∧
       wc.cad.provDgAsm ≠ .agentAssumption ∧
@@ -987,14 +1033,91 @@ theorem qualified_working_clearance_guaranteed (c : Charter) (p : EvidencePackag
       wc.fem.uncertaintyKind ∈ allowedKinds ∧
       wc.fem.uncertaintyKind.isDeterministicBound = true ∧
       (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hwc : lookupWorkingClearance p.workingClearances cid with
   | none => rw [hwc] at hsat; exact False.elim hsat
   | some wc =>
-    rw [hwc] at hsat
-    have hsound := working_clearance_proved_sound p.cad.cadHash wc mode gReqUm allowedKinds hsat
-    exact ⟨wc, rfl, hsound⟩
+    cases hrun : lookupRun p.runs solverRunId with
+    | none => rw [hwc, hrun] at hsat; exact False.elim hsat
+    | some run =>
+      rw [hwc, hrun] at hsat
+      have hsound := working_clearance_proved_sound p.cad.cadHash wc mode expA expB gReqUm allowedKinds hsat.1
+      exact ⟨wc, run, rfl, rfl, hsound⟩
+
+/-- Triad 1.1 §§1–2 anti-part-swap & anti-modal-swap theorem:
+    every qualified `workingClearance` is cryptographically bound to a verified `SolverRun` matching
+    `mode`, `solverSha256`, and `analysisKind`, forbids `.modal`/`.thermal`/`.buckling`/`.unknown`,
+    matches the Charter's `(expA, expB)` part pair on BOTH CAD and FEM, and verifies every part exists
+    in live STEP `CadEvidence.measurements`! -/
+theorem qualified_working_clearance_bound_to_verified_run_and_pair (c : Charter) (p : EvidencePackage)
+    (h : QualifiedPackage c p)
+    (reqId mode cid solverRunId : String) (expA expB : List String)
+    (gReqUm : Int) (allowedKinds : List UncertaintyKind)
+    (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds ∈ c.requirements) :
+    ∃ wc run,
+      lookupWorkingClearance p.workingClearances cid = some wc ∧
+      lookupRun p.runs solverRunId = some run ∧
+      run.mode = mode ∧
+      (wc.fem.solverSha256 = run.primaryFileSha256 ∨ wc.fem.solverSha256 = run.bundleSha256) ∧
+      run.analysisKind = wc.fem.analysisKind ∧
+      run.analysisKind ≠ .modal ∧
+      run.analysisKind ≠ .thermal ∧
+      run.analysisKind ≠ .buckling ∧
+      run.analysisKind ≠ .unknown ∧
+      groupPairMatches wc.cad.groupA wc.cad.groupB expA expB ∧
+      groupPairMatches wc.fem.groupA wc.fem.groupB expA expB ∧
+      (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true) := by
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  dsimp only [RequirementSatisfied] at hsat
+  cases hwc : lookupWorkingClearance p.workingClearances cid with
+  | none => rw [hwc] at hsat; exact False.elim hsat
+  | some wc =>
+    cases hrun : lookupRun p.runs solverRunId with
+    | none => rw [hwc, hrun] at hsat; exact False.elim hsat
+    | some run =>
+      rw [hwc, hrun] at hsat
+      rcases hsat with ⟨hSound, hMode, hSha, hAkEq, hParts⟩
+      have hProved := working_clearance_proved_sound p.cad.cadHash wc mode expA expB gReqUm allowedKinds hSound
+      rcases hProved with ⟨_, _, hPairCad, hPairFem, hAk, _⟩
+      have hNeModal : run.analysisKind ≠ .modal := by
+        rw [hAkEq]; rcases hAk with htm | ⟨_, hst⟩
+        · rw [htm]; decide
+        · rw [hst]; decide
+      have hNeThermal : run.analysisKind ≠ .thermal := by
+        rw [hAkEq]; rcases hAk with htm | ⟨_, hst⟩
+        · rw [htm]; decide
+        · rw [hst]; decide
+      have hNeBuckling : run.analysisKind ≠ .buckling := by
+        rw [hAkEq]; rcases hAk with htm | ⟨_, hst⟩
+        · rw [htm]; decide
+        · rw [hst]; decide
+      have hNeUnknown : run.analysisKind ≠ .unknown := by
+        rw [hAkEq]; rcases hAk with htm | ⟨_, hst⟩
+        · rw [htm]; decide
+        · rw [hst]; decide
+      exact ⟨wc, run, rfl, rfl, hMode, hSha, hAkEq, hNeModal, hNeThermal, hNeBuckling, hNeUnknown,
+        hPairCad, hPairFem, hParts⟩
+
+/-- Triad 1.1 §2.2 anti-modal-swap theorem for thermal bounds:
+    no modal or unknown solver run can satisfy a temperature upper bound (`max_temp_mK`). -/
+theorem qualified_thermal_bound_forbids_modal_or_unknown (c : Charter) (p : EvidencePackage)
+    (h : QualifiedPackage c p)
+    (reqId mode runId : String) (maxVal : Int)
+    (hreq : Requirement.runUpperBound reqId mode runId "max_temp_mK" maxVal ∈ c.requirements) :
+    ∃ r, lookupRun p.runs runId = some r ∧
+      (r.analysisKind = .thermal ∨ r.analysisKind = .thermoMechanical) ∧
+      r.analysisKind ≠ .modal ∧ r.analysisKind ≠ .unknown := by
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  dsimp only [RequirementSatisfied] at hsat
+  cases hr : lookupRun p.runs runId with
+  | none => rw [hr] at hsat; exact False.elim hsat
+  | some r =>
+    rw [hr] at hsat
+    have hAk := hsat.2.1
+    cases hkind : r.analysisKind <;> simp [metricAllowedForAnalysisKind, hkind] at hAk
+    · exact ⟨r, rfl, Or.inl hkind, by rw [hkind]; decide, by rw [hkind]; decide⟩
+    · exact ⟨r, rfl, Or.inr hkind, by rw [hkind]; decide, by rw [hkind]; decide⟩
 
 /-- Every qualified `externalCheckPassed` requirement proves exact owner/scope/mode content match,
     zero `agent_assumption`, no unauthorized `skipped_checks`, and valid `triad_envelope.v1`. -/
@@ -1013,7 +1136,7 @@ theorem qualified_external_check_content_verified (c : Charter) (p : EvidencePac
       (∀ item ∈ reqItems, item ∈ ec.checkedItems ∧ item ∉ ec.skippedChecks) ∧
       CheckStatusAllowed allowWarn ec.status ∧
       SsotInputBoundToRkd p.rkdPackages boundRkdId ec := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hec : lookupExternalCheck p.externalChecks checkId with
   | none => rw [hec] at hsat; exact False.elim hsat
@@ -1026,8 +1149,8 @@ theorem qualified_external_check_content_verified (c : Charter) (p : EvidencePac
 theorem package_indeterminate_implies_not_qualified (c : Charter) (p : EvidencePackage)
     (hInd : PackageIndeterminate c p) : ¬ QualifiedPackage c p := by
   intro hQual
-  have ⟨req, hmem, hReqInd⟩ := hInd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
-  have hReqSat := hQual.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hmem
+  have ⟨req, hmem, hReqInd⟩ := hInd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have hReqSat := hQual.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hmem
   cases req with
   | intervalUpperBound _ _ runId metric limit _ =>
     dsimp only [RequirementIndeterminate] at hReqInd
@@ -1038,12 +1161,12 @@ theorem package_indeterminate_implies_not_qualified (c : Charter) (p : EvidenceP
       rw [hr] at hReqInd hReqSat
       dsimp only at hReqInd hReqSat
       cases him : lookupInterval r.intervals metric with
-      | none => rw [him] at hReqInd; exact False.elim hReqInd.2.2
+      | none => rw [him] at hReqInd; exact False.elim hReqInd.2.2.2
       | some im =>
         rw [him] at hReqInd hReqSat
         dsimp only at hReqInd hReqSat
-        have h1 := hReqInd.2.2.2.2
-        have h2 := hReqSat.2.2.2.2
+        have h1 := hReqInd.2.2.2.2.2
+        have h2 := hReqSat.2.2.2.2.2
         rw [h1] at h2; cases h2
   | intervalLowerBound _ _ runId metric limit _ =>
     dsimp only [RequirementIndeterminate] at hReqInd
@@ -1054,23 +1177,26 @@ theorem package_indeterminate_implies_not_qualified (c : Charter) (p : EvidenceP
       rw [hr] at hReqInd hReqSat
       dsimp only at hReqInd hReqSat
       cases him : lookupInterval r.intervals metric with
-      | none => rw [him] at hReqInd; exact False.elim hReqInd.2.2
+      | none => rw [him] at hReqInd; exact False.elim hReqInd.2.2.2
       | some im =>
         rw [him] at hReqInd hReqSat
         dsimp only at hReqInd hReqSat
-        have h1 := hReqInd.2.2.2.2
-        have h2 := hReqSat.2.2.2.2
+        have h1 := hReqInd.2.2.2.2.2
+        have h2 := hReqSat.2.2.2.2.2
         rw [h1] at h2; cases h2
-  | workingClearance _ _ cid gReqUm _ =>
+  | workingClearance _ _ cid solverRunId _ _ gReqUm _ =>
     dsimp only [RequirementIndeterminate] at hReqInd
     dsimp only [RequirementSatisfied] at hReqSat
     cases hwc : lookupWorkingClearance p.workingClearances cid with
     | none => rw [hwc] at hReqInd; exact False.elim hReqInd
     | some wc =>
-      rw [hwc] at hReqInd hReqSat
-      have h1 := hReqInd.2.2.2.2.2
-      have h2 := hReqSat.2.2.2.2.2
-      rw [h1] at h2; cases h2
+      cases hrun : lookupRun p.runs solverRunId with
+      | none => rw [hwc, hrun] at hReqInd; exact False.elim hReqInd
+      | some run =>
+        rw [hwc, hrun] at hReqInd hReqSat
+        have h1 := hReqInd.1.2.2.2.2.2.2.2.2
+        have h2 := hReqSat.1.2.2.2.2.2.2.2.2
+        rw [h1] at h2; cases h2
   | _ => exact False.elim hReqInd
 
 /-! ### Exact diagnostic completeness & soundness theorem -/
@@ -1122,8 +1248,11 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
   have hcharter :=
     append_iff
       (append_iff
-        (checkObligation_nil_iff (c.requirements ≠ []) "[CHARTER] Empty requirements list (vacuous charter forbidden)")
-        (checkObligation_nil_iff (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs"))
+        (append_iff
+          (checkObligation_nil_iff (c.requirements ≠ []) "[CHARTER] Empty requirements list (vacuous charter forbidden)")
+          (checkObligation_nil_iff (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs"))
+        (checkObligation_nil_iff (c.failedExperimentalReqs = [])
+          s!"[CHARTER/HARDWARE] Failed physical hardware test(s): {c.failedExperimentalReqs}"))
       (checkAll_nil_iff c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
         s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   have hcad :=
@@ -1198,13 +1327,13 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
       hreq
   refine Iff.intro (fun h => ?_) (fun h => ?_)
   · rcases hall.mp h with
-      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, hhw⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
           ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, ⟨he1, he2⟩⟩, ⟨hw1, hw2⟩⟩, h12⟩
-    exact ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
+    exact ⟨h1, h2, hhw, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
   · rcases h with
-      ⟨h1, h2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
+      ⟨h1, h2, hhw, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
     exact hall.mpr
-      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, hhw⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
           ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, ⟨he1, he2⟩⟩, ⟨hw1, hw2⟩⟩, h12⟩
 
 end EngCert

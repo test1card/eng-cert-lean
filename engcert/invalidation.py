@@ -109,6 +109,7 @@ def _req_search_blob(req: dict[str, Any]) -> str:
         str(req.get("runB", "")),
         str(req.get("studyId", "")),
         str(req.get("targetRunId", "")),
+        str(req.get("solverRunId", "")),
         str(req.get("clearanceId", "")),
         str(req.get("packageId", "")),
         str(req.get("artifactId", "")),
@@ -117,6 +118,9 @@ def _req_search_blob(req: dict[str, Any]) -> str:
         str(req.get("qoiKey", "")),
         str(req.get("expectedScope", "")),
     ]
+    for grp_k in ("expectedGroupA", "expectedGroupB"):
+        for gpart in req.get(grp_k, []):
+            parts.append(str(gpart))
     for pm in req.get("parts", []):
         if isinstance(pm, dict):
             parts.append(str(pm.get("partName", "")))
@@ -125,7 +129,7 @@ def _req_search_blob(req: dict[str, Any]) -> str:
 
 def _req_run_ids(req: dict[str, Any]) -> set[str]:
     ids: set[str] = set()
-    for k in ("runId", "runA", "runB", "targetRunId"):
+    for k in ("runId", "runA", "runB", "targetRunId", "solverRunId"):
         if req.get(k):
             ids.add(str(req[k]))
     return ids
@@ -194,7 +198,7 @@ def _build_manifest_file_map(
 
 def _req_entities(req: dict[str, Any]) -> set[tuple[str, str]]:
     ents: set[tuple[str, str]] = set()
-    for k in ("runId", "runA", "runB", "targetRunId"):
+    for k in ("runId", "runA", "runB", "targetRunId", "solverRunId"):
         if req.get(k):
             ents.add(("run", str(req[k])))
     if req.get("studyId"):
@@ -486,6 +490,8 @@ def compute_invalidation_impact(
             solver_runs.add(str(req["targetRunId"]))
         elif t == "workingClearance":
             working_clearances.add(str(req["clearanceId"]))
+            if req.get("solverRunId"):
+                solver_runs.add(str(req["solverRunId"]))
         elif t == "rkdPackage":
             rkd_packages.add(str(req["packageId"]))
         elif t == "externalCheckPassed":

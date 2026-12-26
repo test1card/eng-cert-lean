@@ -36,7 +36,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
 
-      - name: Build Lean 4 kernel library & verify all 29 universal theorems (0 sorryAx, 0 ofReduceBool)
+      - name: Build Lean 4 kernel library & verify all 32 universal theorems (0 sorryAx, 0 ofReduceBool)
         run: |
           lake build
           ./bin/eng-cert check-spec
@@ -52,18 +52,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout sibling FEMis repo for live Triad 1.0 E2E
+      - name: Checkout sibling FEMis repo for live Triad 1.1 E2E
         uses: actions/checkout@v4
         with:
           repository: test1card/femis-skill
-          ref: v1.4.0
+          ref: main
           path: _deps/femis-skill
 
-      - name: Checkout sibling MechDfX repo for live Triad 1.0 E2E
+      - name: Checkout sibling MechDfX repo for live Triad 1.1 E2E
         uses: actions/checkout@v4
         with:
           repository: test1card/mechdfx-skill
-          ref: v0.5.0
+          ref: main
           path: _deps/mechdfx-skill
 
       - name: Set up Python 3.12
@@ -96,7 +96,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
 
-      - name: Build Lean 4 and run full pytest suite (live OCCT STEP + live 3-repo Triad 1.0 E2E)
+      - name: Build Lean 4 and run full pytest suite + Triad 1.1 E2E demo
         env:
           FEMIS_SCRIPTS_DIR: ${{ github.workspace }}/_deps/femis-skill/scripts
           MECHDFX_SCRIPTS_DIR: ${{ github.workspace }}/_deps/mechdfx-skill/scripts
@@ -104,3 +104,4 @@ jobs:
         run: |
           lake build
           python -m pytest tests/ -rs -v
+          python examples/triad_cryo_shield_demo/run_demo.py

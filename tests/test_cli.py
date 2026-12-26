@@ -32,7 +32,7 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_check_spec_v43_all_29_theorems():
+def test_check_spec_v44_all_32_theorems():
     res = _run_cli("check-spec")
     assert res.returncode == 0, res.stderr + res.stdout
     for thm in (
@@ -63,6 +63,9 @@ def test_check_spec_v43_all_29_theorems():
         "EngCert.qualified_forbids_unauthorized_cad_defects",
         "EngCert.qualified_working_clearance_guaranteed",
         "EngCert.qualified_external_check_content_verified",
+        "EngCert.qualified_forbids_failed_hardware_test",
+        "EngCert.qualified_working_clearance_bound_to_verified_run_and_pair",
+        "EngCert.qualified_thermal_bound_forbids_modal_or_unknown",
         "EngCert.package_indeterminate_implies_not_qualified",
         "EngCert.diagnose_iff_qualified",
     ):
@@ -416,8 +419,10 @@ def test_triad10_live_mechdfx_femis_engcert_e2e(tmp_path):
     from engcert.step_extractor import sha256_file
 
     step_path = ROOT / "cases/working_clearance_demo/shield_s1_vessel.step"
+    thermo_dat = ROOT / "cases/working_clearance_demo/shield_s1_thermo.dat"
+    thermo_mm = ROOT / "cases/working_clearance_demo/shield_s1_thermo_mesh_manifest.json"
     cad_sha = sha256_file(step_path)
-    sol_sha = "1" * 64
+    sol_sha = sha256_file(thermo_dat)
 
     # 1. Live MechDfX OCCT working_clearance_cad.v1 + Live FEMis working_clearance_fem.v1 -> Lean 4 PROVED / INDETERMINATE / REFUTED
     cad_rec = triad_contract.build_working_clearance_cad(
@@ -451,6 +456,9 @@ def test_triad10_live_mechdfx_femis_engcert_e2e(tmp_path):
             cad_sha256=cad_sha,
             solver_sha256=sol_sha,
             mode="cryo_4K_70K",
+            group_a=["Shield_S1"],
+            group_b=["Vacuum_Vessel"],
+            analysis_kind="thermo_mechanical",
             dg_thermal_um=dg_th,
             dg_mech_um=150,
             u_num_um=u_num,
@@ -466,7 +474,15 @@ def test_triad10_live_mechdfx_femis_engcert_e2e(tmp_path):
                 {
                     "revision": f"Live E2E {label}",
                     "geometry": {"stepPath": str(step_path)},
-                    "runs": [],
+                    "runs": [
+                        {
+                            "runId": "shield_s1_thermo",
+                            "mode": "cryo_4K_70K",
+                            "unitSystem": "SI_m_kg_s",
+                            "path": str(thermo_dat),
+                            "meshManifestPath": str(thermo_mm),
+                        }
+                    ],
                     "gciStudies": [],
                     "rkdPackages": [],
                     "artifacts": [],

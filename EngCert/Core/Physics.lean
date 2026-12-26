@@ -12,6 +12,68 @@ import EngCert.Core.Units
 
 namespace EngCert.Core
 
+/-- Deterministic uniqueness predicate on lists (shared across `Core` and `Spec`). -/
+def allDistinctList {α : Type} [DecidableEq α] : List α → Prop
+  | []      => True
+  | x :: xs => (x ∉ xs) ∧ allDistinctList xs
+
+instance instDecAllDistinctList {α : Type} [DecidableEq α] : (xs : List α) → Decidable (allDistinctList xs)
+  | []      => isTrue trivial
+  | x :: xs =>
+    letI : Decidable (allDistinctList xs) := instDecAllDistinctList xs
+    inferInstanceAs (Decidable ((x ∉ xs) ∧ allDistinctList xs))
+
+/-- Canonical solver analysis kind derived deterministically from raw solver headers (Triad 1.1 §2.1). -/
+inductive AnalysisKind where
+  | static
+  | thermal
+  | thermoMechanical
+  | modal
+  | buckling
+  | unknown
+  deriving Repr, DecidableEq
+
+def AnalysisKind.label : AnalysisKind → String
+  | .static           => "static"
+  | .thermal          => "thermal"
+  | .thermoMechanical => "thermo_mechanical"
+  | .modal            => "modal"
+  | .buckling         => "buckling"
+  | .unknown          => "unknown"
+
+/-- Pure kernel-reducible string prefix check (reduces cleanly inside Lean 4 `decide` with 0 `ofReduceBool`). -/
+def strStartsWith (s pre : String) : Bool :=
+  List.isPrefixOf pre.toList s.toList
+
+/-- Metric-to-analysis-kind admissibility check (Triad 1.1 §2.2, Anti-Modal-Swap):
+    - Thermal metrics (`max_temp_mK`, `min_temp_mK`, `temp_*`, `heat_*`) require `.thermal` or `.thermoMechanical`.
+    - Modal metrics (`mode_*`) require `.modal`.
+    - Buckling metrics (`buckling_*`, `has_negative_buckling`, `min_signed_buckling_*`) require `.buckling`.
+    - Reaction forces (`reaction_*`) allow `.static`, `.thermoMechanical`, or prestressed `.buckling` (forbids `.modal`/`.thermal`/`.unknown`).
+    - Structural response metrics (`max_disp_um`, `max_mises_kPa`, `stress_elset_coverage_permille`,
+      `rf_boundary_coverage_permille`, `applied_pressure_kPa*`) require `.static` or `.thermoMechanical`.
+    - Mass and general mesh checks (`mesh_mass_g`, etc.) require any known non-`.unknown` kind. -/
+def metricAllowedForAnalysisKind (metric : String) (ak : AnalysisKind) : Bool :=
+  if ak == .unknown then false
+  else if metric == "mesh_mass_g" then true
+  else if metric == "max_temp_mK" || metric == "min_temp_mK" ||
+          strStartsWith metric "temp_" || strStartsWith metric "heat_" then
+    ak == .thermal || ak == .thermoMechanical
+  else if strStartsWith metric "mode_" then
+    ak == .modal
+  else if strStartsWith metric "buckling_" || metric == "has_negative_buckling" ||
+          strStartsWith metric "min_signed_buckling" then
+    ak == .buckling
+  else if strStartsWith metric "reaction_" then
+    ak == .static || ak == .thermoMechanical || ak == .buckling
+  else if metric == "max_disp_um" || metric == "max_mises_kPa" ||
+          metric == "stress_elset_coverage_permille" ||
+          metric == "rf_boundary_coverage_permille" ||
+          strStartsWith metric "applied_pressure_kPa" then
+    ak == .static || ak == .thermoMechanical
+  else
+    true
+
 /-- Check whether a single character is an ASCII hexadecimal digit. -/
 def isHexChar (c : Char) : Bool :=
   ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')

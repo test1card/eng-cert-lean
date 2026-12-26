@@ -3,7 +3,15 @@
   "geometry": {
     "stepPath": "shield_s1_vessel.step"
   },
-  "runs": [],
+  "runs": [
+    {
+      "runId": "shield_s1_thermo",
+      "mode": "cryo_4K_70K",
+      "unitSystem": "SI_m_kg_s",
+      "path": "shield_s1_thermo.dat",
+      "meshManifestPath": "shield_s1_thermo_mesh_manifest.json"
+    }
+  ],
   "gciStudies": [],
   "rkdPackages": [],
   "artifacts": [],

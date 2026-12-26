@@ -237,7 +237,21 @@ instance (im : IntervalMeasurement) : Decidable im.isValid := by
 def IntervalMeasurement.toInterval (im : IntervalMeasurement) : IntervalValue :=
   { nominal := im.nominal, halfWidth := im.halfWidth.toNat, kind := im.uncertaintyKind }
 
-/-! ### Cross-disciplinary Working Clearance proof (`working_clearance.v1`, Triad 1.0 §7) -/
+/-! ### Cross-disciplinary Working Clearance proof (`working_clearance.v1`, Triad 1.0 §7 + Triad 1.1 §1–§2) -/
+
+/-- Part-pair validity invariant (Triad 1.1 §1.3): non-empty, duplicate-free, strictly disjoint part groups. -/
+def groupPairValid (ga gb : List String) : Prop :=
+  ga ≠ [] ∧ gb ≠ [] ∧ allDistinctList ga ∧ allDistinctList gb ∧ (∀ x ∈ ga, x ∉ gb)
+
+instance (ga gb : List String) : Decidable (groupPairValid ga gb) := by
+  unfold groupPairValid; infer_instance
+
+/-- Symmetric part-pair equality (A↔B equals B↔A). -/
+def groupPairMatches (ga1 gb1 ga2 gb2 : List String) : Prop :=
+  (ga1 = ga2 ∧ gb1 = gb2) ∨ (ga1 = gb2 ∧ gb1 = ga2)
+
+instance (ga1 gb1 ga2 gb2 : List String) : Decidable (groupPairMatches ga1 gb1 ga2 gb2) := by
+  unfold groupPairMatches; infer_instance
 
 /-- CAD & tolerance contribution from `MechDfX` (`working_clearance_cad.v1`, exact micrometers). -/
 structure WorkingClearanceCad where
@@ -245,6 +259,8 @@ structure WorkingClearanceCad where
   cadSha256     : String
   reportSha256  : String
   revision      : String := ""
+  groupA        : List String := []
+  groupB        : List String := []
   gCadMinUm     : Int
   dgMfgUm       : Int
   dgAsmUm       : Int
@@ -262,6 +278,9 @@ structure WorkingClearanceFem where
   reportSha256    : String
   revision        : String := ""
   mode            : String
+  groupA          : List String := []
+  groupB          : List String := []
+  analysisKind    : AnalysisKind := .unknown
   dgThermalUm     : Int
   dgMechUm        : Int
   uNumUm          : Int
@@ -297,10 +316,13 @@ def evalWorkingClearance (wc : WorkingClearanceRecord) (gReqUm : Int) : Interval
   else if wc.maxUm < gReqUm then .refuted
   else .indeterminate
 
-/-- Integrity predicate for a `working_clearance.v1` record:
+/-- Integrity predicate for a `working_clearance.v1` record (Triad 1.1 §1–§2):
     - Matching clearance IDs and live STEP SHA-256 across CAD and FEM
     - Valid 64-hex digests on reports and solver evidence
     - Verified `triad_envelope.v1` on both CAD and FEM + `QUALIFIED` FEM status
+    - Valid non-empty disjoint part pairs (`groupA`, `groupB`) matching symmetrically between CAD and FEM
+    - Admissible physics analysis kind (`.thermoMechanical`, or `.static` ONLY when `dgThermalUm = 0`;
+      `.modal`, `.buckling`, `.thermal`, and `.unknown` are strictly rejected!)
     - Non-negative penalties & numerical uncertainty (prevents negative-penalty gaming!)
     - ZERO `agent_assumption` provenance across all 6 physical parameters! -/
 def WorkingClearanceIntegrity (liveCadHash : String) (wc : WorkingClearanceRecord) : Prop :=
@@ -316,6 +338,10 @@ def WorkingClearanceIntegrity (liveCadHash : String) (wc : WorkingClearanceRecor
   wc.fem.envelopeValid = true ∧
   wc.fem.femQualified = true ∧
   (wc.cad.revision ≠ "" → wc.fem.revision ≠ "" → wc.cad.revision = wc.fem.revision) ∧
+  groupPairValid wc.cad.groupA wc.cad.groupB ∧
+  groupPairValid wc.fem.groupA wc.fem.groupB ∧
+  groupPairMatches wc.cad.groupA wc.cad.groupB wc.fem.groupA wc.fem.groupB ∧
+  (wc.fem.analysisKind = .thermoMechanical ∨ (wc.fem.dgThermalUm = 0 ∧ wc.fem.analysisKind = .static)) ∧
   wc.cad.dgMfgUm ≥ 0 ∧
   wc.cad.dgAsmUm ≥ 0 ∧
   wc.fem.dgThermalUm ≥ 0 ∧
@@ -333,48 +359,64 @@ instance (h : String) (wc : WorkingClearanceRecord) : Decidable (WorkingClearanc
   unfold WorkingClearanceIntegrity; infer_instance
 
 /-- Soundness predicate for a Charter working-clearance requirement (`PROVED`).
-    Enforces that ALL allowed uncertainty kinds are deterministic bounds (`isDeterministicBound = true`)
-    so statistical CI / empirical spread can NEVER be treated as a guaranteed clearance bound. -/
+    Enforces part-pair binding to `expectedGroupA` / `expectedGroupB` and that ALL allowed
+    uncertainty kinds are deterministic bounds (`isDeterministicBound = true`). -/
 def WorkingClearanceSound (liveCadHash : String) (wc : WorkingClearanceRecord)
-    (mode : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind) : Prop :=
+    (mode : String) (expectedGroupA expectedGroupB : List String)
+    (gReqUm : Int) (allowedKinds : List UncertaintyKind) : Prop :=
   WorkingClearanceIntegrity liveCadHash wc ∧
   wc.fem.mode = mode ∧
+  groupPairValid expectedGroupA expectedGroupB ∧
+  groupPairMatches wc.cad.groupA wc.cad.groupB expectedGroupA expectedGroupB ∧
+  groupPairMatches wc.fem.groupA wc.fem.groupB expectedGroupA expectedGroupB ∧
   allowedKinds ≠ [] ∧
   (∀ k ∈ allowedKinds, k.isDeterministicBound = true) ∧
   wc.fem.uncertaintyKind ∈ allowedKinds ∧
   evalWorkingClearance wc gReqUm = .proved
 
-instance (h : String) (wc : WorkingClearanceRecord) (m : String) (g : Int) (ks : List UncertaintyKind) :
-    Decidable (WorkingClearanceSound h wc m g ks) := by
+instance (h : String) (wc : WorkingClearanceRecord) (m : String) (ea eb : List String)
+    (g : Int) (ks : List UncertaintyKind) :
+    Decidable (WorkingClearanceSound h wc m ea eb g ks) := by
   unfold WorkingClearanceSound; infer_instance
 
-/-- Indeterminacy predicate: all provenance/hash/mode/deterministic-uncertainty-kind checks pass,
-    but `u_num_um` straddles `g_req_um` (`g_work_min < g_req ≤ g_work_max`). -/
+/-- Indeterminacy predicate: all provenance/hash/part-pair/analysis-kind/mode/deterministic-uncertainty-kind
+    checks pass, but `u_num_um` straddles `g_req_um` (`g_work_min < g_req ≤ g_work_max`). -/
 def WorkingClearanceIndeterminate (liveCadHash : String) (wc : WorkingClearanceRecord)
-    (mode : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind) : Prop :=
+    (mode : String) (expectedGroupA expectedGroupB : List String)
+    (gReqUm : Int) (allowedKinds : List UncertaintyKind) : Prop :=
   WorkingClearanceIntegrity liveCadHash wc ∧
   wc.fem.mode = mode ∧
+  groupPairValid expectedGroupA expectedGroupB ∧
+  groupPairMatches wc.cad.groupA wc.cad.groupB expectedGroupA expectedGroupB ∧
+  groupPairMatches wc.fem.groupA wc.fem.groupB expectedGroupA expectedGroupB ∧
   allowedKinds ≠ [] ∧
   (∀ k ∈ allowedKinds, k.isDeterministicBound = true) ∧
   wc.fem.uncertaintyKind ∈ allowedKinds ∧
   evalWorkingClearance wc gReqUm = .indeterminate
 
-instance (h : String) (wc : WorkingClearanceRecord) (m : String) (g : Int) (ks : List UncertaintyKind) :
-    Decidable (WorkingClearanceIndeterminate h wc m g ks) := by
+instance (h : String) (wc : WorkingClearanceRecord) (m : String) (ea eb : List String)
+    (g : Int) (ks : List UncertaintyKind) :
+    Decidable (WorkingClearanceIndeterminate h wc m ea eb g ks) := by
   unfold WorkingClearanceIndeterminate; infer_instance
 
 /-! ### Universal cross-disciplinary Working Clearance theorems -/
 
 /-- Universal theorem: a `WorkingClearanceSound` proof guarantees:
     1. CAD and FEM are cryptographically locked to the identical live STEP revision,
-    2. ZERO physical inputs originate from unconfirmed `agent_assumption`,
-    3. `uncertaintyKind` is explicitly authorized by the frozen Charter AND deterministic, and
-    4. EVERY true clearance `g_true ∈ [g_work_min, g_work_max]` satisfies `g_true ≥ gReqUm`. -/
+    2. CAD and FEM part pairs are valid, disjoint, and match the Charter's `(expectedGroupA, expectedGroupB)`,
+    3. `analysisKind` is admissible (`.thermoMechanical`, or `.static` with `dgThermalUm = 0`),
+    4. ZERO physical inputs originate from unconfirmed `agent_assumption`,
+    5. `uncertaintyKind` is explicitly authorized by the frozen Charter AND deterministic, and
+    6. EVERY true clearance `g_true ∈ [g_work_min, g_work_max]` satisfies `g_true ≥ gReqUm`. -/
 theorem working_clearance_proved_sound (liveCadHash : String) (wc : WorkingClearanceRecord)
-    (mode : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind)
-    (h : WorkingClearanceSound liveCadHash wc mode gReqUm allowedKinds) :
+    (mode : String) (expectedGroupA expectedGroupB : List String)
+    (gReqUm : Int) (allowedKinds : List UncertaintyKind)
+    (h : WorkingClearanceSound liveCadHash wc mode expectedGroupA expectedGroupB gReqUm allowedKinds) :
     wc.cad.cadSha256 = wc.fem.cadSha256 ∧
     wc.cad.cadSha256 = liveCadHash ∧
+    groupPairMatches wc.cad.groupA wc.cad.groupB expectedGroupA expectedGroupB ∧
+    groupPairMatches wc.fem.groupA wc.fem.groupB expectedGroupA expectedGroupB ∧
+    (wc.fem.analysisKind = .thermoMechanical ∨ (wc.fem.dgThermalUm = 0 ∧ wc.fem.analysisKind = .static)) ∧
     wc.cad.provGCad ≠ .agentAssumption ∧
     wc.cad.provDgMfg ≠ .agentAssumption ∧
     wc.cad.provDgAsm ≠ .agentAssumption ∧
@@ -384,11 +426,11 @@ theorem working_clearance_proved_sound (liveCadHash : String) (wc : WorkingClear
     wc.fem.uncertaintyKind ∈ allowedKinds ∧
     wc.fem.uncertaintyKind.isDeterministicBound = true ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
-  rcases h with ⟨hInt, _, _, hAllDet, hKind, hEval⟩
-  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
+  rcases h with ⟨hInt, _, _, hPairCad, hPairFem, _, hAllDet, hKind, hEval⟩
+  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, hAk, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
   have hNe : ∀ p : ProvenanceKind, p.isQualified = true → p ≠ .agentAssumption := by
     intro p hp heq; subst heq; cases hp
-  refine ⟨hCadSha.trans hFemSha.symm, hCadSha,
+  refine ⟨hCadSha.trans hFemSha.symm, hCadSha, hPairCad, hPairFem, hAk,
     hNe _ hP1, hNe _ hP2, hNe _ hP3, hNe _ hP4, hNe _ hP5, hNe _ hP6, hKind, hAllDet _ hKind, ?_⟩
   intro gTrue ⟨hLo, _⟩
   unfold evalWorkingClearance at hEval
@@ -405,7 +447,7 @@ theorem working_clearance_refuted_sound (liveCadHash : String) (wc : WorkingClea
     (hRef : evalWorkingClearance wc gReqUm = .refuted) :
     wc.minUm ≤ wc.maxUm ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → ¬ (gTrue ≥ gReqUm)) := by
-  have hUNonNeg : wc.fem.uNumUm ≥ 0 := hInt.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  rcases hInt with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUNonNeg, _, _, _, _, _, _, _⟩
   refine ⟨?_, ?_⟩
   · unfold WorkingClearanceRecord.minUm WorkingClearanceRecord.maxUm; omega
   · intro gTrue ⟨_, hHi⟩

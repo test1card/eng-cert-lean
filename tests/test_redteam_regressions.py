@@ -3044,3 +3044,298 @@ def test_rt37_astra_round7_w1_w2_cad_exact_bounds(tmp_path: Path) -> None:
             next(m for m in v_ok["cad"]["measurements"] if m["key"] == f"part_vol_mm3:{part_over}").update(value=125, hiVal=125)
             assert check_package_outcome(ch_ov, v_ok)[0] == "PROVED"
             assert verify_package(ch_ov, v_ok)["outcome"] == "PROVED"
+
+
+def test_rt38_triad11_holes_1_2_3_and_solver_binding(tmp_path):
+    """Triad 1.1 Red-Team regressions for all 3 closed external-review holes:
+      - Hole #1: Part-pair binding (`groupA`/`groupB` symmetric match, disjointness, STEP existence, `part_pair_binding`)
+      - Hole #2: `SolverRun` + raw `analysisKind` binding (forbids modal swap on clearance & thermal metrics,
+                 forbids `dg_thermal_um > 0` on static-only run, allows `dg_thermal_um == 0` on static run,
+                 forbids unbound `solver_sha256`, forbids manifest `analysisKind` override, enforces 9 FEM checks)
+      - Hole #3: Fail-closed `experimental_status == "FAILED"` / `"FAIL"` across `audit`, `verify`, `python_gate`
+    """
+    from bridge.python_gate import check_package_outcome
+    from engcert.pipeline import verify_package
+    from engcert.step_extractor import sha256_file
+
+    demo = ROOT / "cases" / "working_clearance_demo"
+    step_p = demo / "shield_s1_vessel.step"
+    step_sha = sha256_file(step_p)
+    base_ch = json.loads((demo / "charter.json").read_text(encoding="utf-8"))
+    base_cad = json.loads((demo / "cad_clearance_ok.json").read_text(encoding="utf-8"))
+    base_fem = json.loads((demo / "fem_clearance_proved.json").read_text(encoding="utf-8"))
+    thermo_dat = demo / "shield_s1_thermo.dat"
+    thermo_mm = demo / "shield_s1_thermo_mesh_manifest.json"
+
+    def _make_ccx_run(sub: Path, *, kind: str) -> tuple[Path, Path]:
+        sub.mkdir(parents=True, exist_ok=True)
+        inp = sub / f"{kind}.inp"
+        dat = sub / f"{kind}.dat"
+        sta = sub / f"{kind}.sta"
+        log = sub / f"{kind}.log"
+        if kind == "modal":
+            inp.write_text("*HEADING\nModal spoof\n*STEP\n*FREQUENCY\n3\n*END STEP\n", encoding="utf-8")
+            dat.write_text(
+                "     E I G E N V A L U E   O U T P U T\n"
+                "     MODE NO    EIGENVALUE                       FREQUENCY\n"
+                "                                     (RAD/TIME)      (CYCLES/TIME)\n"
+                "        1   0.1579137E+06   0.3973835E+03   0.6324555E+02\n",
+                encoding="utf-8",
+            )
+        elif kind == "static_only":
+            inp.write_text("*HEADING\nStatic only\n*STEP\n*STATIC\n*CLOAD\n1, 1, 100.\n*END STEP\n", encoding="utf-8")
+            dat.write_text(
+                " total force (fx,fy,fz) for set FIXED and time  0.1000000E+01\n"
+                "        -1.000000E+02  0.000000E+00  0.000000E+00\n",
+                encoding="utf-8",
+            )
+        else:
+            raise ValueError(kind)
+        sta.write_text("SUMMARY OF JOB INFORMATION\n  STEP INC ATT ITRS TOT STEP INC\n", encoding="utf-8")
+        log.write_text(" Job finished\n", encoding="utf-8")
+        mm = sub / f"{kind}_mesh_manifest.json"
+        mm.write_text(
+            json.dumps({"step_sha256": step_sha, "inp_sha256": sha256_file(inp), "dat_sha256": sha256_file(dat)}),
+            encoding="utf-8",
+        )
+        return dat, mm
+
+    modal_dat, modal_mm = _make_ccx_run(tmp_path / "run_modal", kind="modal")
+    static_dat, static_mm = _make_ccx_run(tmp_path / "run_static", kind="static_only")
+
+    def _run_wc(
+        tag: str,
+        *,
+        ch_d: dict | None = None,
+        cad_d: dict | None = None,
+        fem_d: dict | None = None,
+        run_dat: Path = thermo_dat,
+        run_mm: Path = thermo_mm,
+        want: str,
+    ) -> dict:
+        ch_use = copy.deepcopy(base_ch if ch_d is None else ch_d)
+        cad_use = copy.deepcopy(base_cad if cad_d is None else cad_d)
+        fem_use = copy.deepcopy(base_fem if fem_d is None else fem_d)
+        cp = tmp_path / f"ch_{tag}.json"
+        cadp = tmp_path / f"cad_{tag}.json"
+        femp = tmp_path / f"fem_{tag}.json"
+        mp = tmp_path / f"mf_{tag}.json"
+        ep = tmp_path / f"ev_{tag}.json"
+        cp.write_text(json.dumps(ch_use), encoding="utf-8")
+        cadp.write_text(json.dumps(cad_use), encoding="utf-8")
+        femp.write_text(json.dumps(fem_use), encoding="utf-8")
+        mp.write_text(
+            json.dumps(
+                {
+                    "revision": "Rev 1",
+                    "geometry": {"stepPath": str(step_p)},
+                    "runs": [
+                        {
+                            "runId": "shield_s1_thermo",
+                            "mode": "cryo_4K_70K",
+                            "unitSystem": "SI_m_kg_s",
+                            "path": str(run_dat),
+                            "meshManifestPath": str(run_mm),
+                        }
+                    ],
+                    "gciStudies": [],
+                    "rkdPackages": [],
+                    "artifacts": [],
+                    "externalChecks": [],
+                    "workingClearances": [
+                        {
+                            "clearanceId": "shield_s1_to_vessel_radial",
+                            "cadReportPath": str(cadp),
+                            "femReportPath": str(femp),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rep_a = audit_project(cp, mp, out_evidence=ep, cache_dir=tmp_path / "cache")
+        pkg = json.loads(ep.read_text(encoding="utf-8"))["evidence"]
+        rep_v = verify_package(ch_use, pkg, charter_sha256=sha256_file(cp))
+        py_out = check_package_outcome(ch_use, pkg)[0]
+        assert rep_a["outcome"] == rep_v["outcome"] == py_out == want, (
+            tag,
+            rep_a["outcome"],
+            rep_v["outcome"],
+            py_out,
+            rep_a["open_obligations"],
+        )
+        assert rep_a["kernel_verified"] is True
+        return rep_a
+
+    # --- Hole #1: Part-Pair Binding ---
+    # 1a. Symmetric order swap (A <-> B) in CAD & FEM MUST be PROVED
+    cad_sym = copy.deepcopy(base_cad)
+    cad_sym["group_a"], cad_sym["group_b"] = ["Vacuum_Vessel"], ["Shield_S1"]
+    fem_sym = copy.deepcopy(base_fem)
+    fem_sym["group_a"], fem_sym["group_b"] = ["Vacuum_Vessel"], ["Shield_S1"]
+    _run_wc("h1_symmetric_ok", cad_d=cad_sym, fem_d=fem_sym, want="PROVED")
+
+    # 1b. Part-pair swap (both CAD and FEM silently report Support_Ring instead of Vacuum_Vessel) -> REFUTED
+    cad_swap = copy.deepcopy(base_cad)
+    cad_swap["group_b"] = ["Support_Ring"]
+    fem_swap = copy.deepcopy(base_fem)
+    fem_swap["group_b"] = ["Support_Ring"]
+    _run_wc("h1_part_swap", cad_d=cad_swap, fem_d=fem_swap, want="REFUTED")
+
+    # 1c. Overlapping groups (Shield_S1 vs Shield_S1) -> REFUTED
+    cad_ov = copy.deepcopy(base_cad)
+    cad_ov["group_b"] = ["Shield_S1"]
+    fem_ov = copy.deepcopy(base_fem)
+    fem_ov["group_b"] = ["Shield_S1"]
+    _run_wc("h1_overlap", cad_d=cad_ov, fem_d=fem_ov, want="REFUTED")
+
+    # 1d. Ghost part not present in STEP (even if Charter, CAD, and FEM all agree on Ghost_Part!) -> REFUTED
+    ch_ghost = copy.deepcopy(base_ch)
+    ch_ghost["requirements"][0]["expectedGroupB"] = ["Ghost_Part_Not_In_STEP"]
+    cad_ghost = copy.deepcopy(base_cad)
+    cad_ghost["group_b"] = ["Ghost_Part_Not_In_STEP"]
+    fem_ghost = copy.deepcopy(base_fem)
+    fem_ghost["group_b"] = ["Ghost_Part_Not_In_STEP"]
+    _run_wc("h1_ghost_part", ch_d=ch_ghost, cad_d=cad_ghost, fem_d=fem_ghost, want="REFUTED")
+
+    # 1e. Missing `part_pair_binding` in CAD checked_items -> REFUTED
+    cad_no_ppb = copy.deepcopy(base_cad)
+    cad_no_ppb["triad_envelope"]["checked_items"] = [
+        x for x in cad_no_ppb["triad_envelope"]["checked_items"] if x != "part_pair_binding"
+    ]
+    _run_wc("h1_cad_missing_ppb", cad_d=cad_no_ppb, want="REFUTED")
+
+    # --- Hole #2: SolverRun + raw analysisKind binding ---
+    # 2a. Modal run bound to workingClearance (even with matching solver_sha256!) -> REFUTED
+    fem_modal_sha = copy.deepcopy(base_fem)
+    fem_modal_sha["solver_sha256"] = sha256_file(modal_dat)
+    fem_modal_sha["triad_envelope"]["input_sha256"] = sha256_file(modal_dat)
+    _run_wc("h2_modal_spoof_claimed_tm", fem_d=fem_modal_sha, run_dat=modal_dat, run_mm=modal_mm, want="REFUTED")
+    fem_modal_honest = copy.deepcopy(fem_modal_sha)
+    fem_modal_honest["analysis_kind"] = "modal"
+    _run_wc("h2_modal_honest", fem_d=fem_modal_honest, run_dat=modal_dat, run_mm=modal_mm, want="REFUTED")
+
+    # 2b. Static-only run with dg_thermal_um > 0 -> REFUTED; with dg_thermal_um == 0 -> PROVED
+    fem_static_bad = copy.deepcopy(base_fem)
+    fem_static_bad["analysis_kind"] = "static"
+    fem_static_bad["solver_sha256"] = sha256_file(static_dat)
+    fem_static_bad["triad_envelope"]["input_sha256"] = sha256_file(static_dat)
+    _run_wc("h2_static_with_thermal_penalty", fem_d=fem_static_bad, run_dat=static_dat, run_mm=static_mm, want="REFUTED")
+
+    fem_static_ok = copy.deepcopy(fem_static_bad)
+    fem_static_ok["dg_thermal_um"] = 0
+    _run_wc("h2_static_zero_thermal_ok", fem_d=fem_static_ok, run_dat=static_dat, run_mm=static_mm, want="PROVED")
+
+    # 2c. Unbound solver_sha256 (wrong hash) -> REFUTED
+    fem_unbound = copy.deepcopy(base_fem)
+    fem_unbound["solver_sha256"] = "9" * 64
+    fem_unbound["triad_envelope"]["input_sha256"] = "9" * 64
+    _run_wc("h2_unbound_solver_sha", fem_d=fem_unbound, want="REFUTED")
+
+    # 2d. Missing 1 of the 9 required FEM checked_items -> REFUTED
+    fem_8chk = copy.deepcopy(base_fem)
+    fem_8chk["triad_envelope"]["checked_items"] = [
+        x for x in fem_8chk["triad_envelope"]["checked_items"] if x != "analysis_kind_valid"
+    ]
+    assert len(fem_8chk["triad_envelope"]["checked_items"]) == 8
+    _run_wc("h2_fem_missing_9th_check", fem_d=fem_8chk, want="REFUTED")
+
+    # 2e. Manifest override for `analysisKind` MUST raise ValueError!
+    mf_override = tmp_path / "mf_analysis_kind_override.json"
+    mf_override.write_text(
+        json.dumps(
+            {
+                "revision": "Rev 1",
+                "geometry": {"stepPath": str(step_p)},
+                "runs": [
+                    {
+                        "runId": "shield_s1_thermo",
+                        "mode": "cryo_4K_70K",
+                        "unitSystem": "SI_m_kg_s",
+                        "analysisKind": "thermo_mechanical",
+                        "path": str(modal_dat),
+                        "meshManifestPath": str(modal_mm),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="analysisKind"):
+        audit_project(demo / "charter.json", mf_override, cache_dir=tmp_path / "cache")
+
+    # 2f. Modal run checked under a thermal metric (`max_temp_mK`) -> REFUTED by `metricAllowedForAnalysisKind`
+    ch_th_modal = {
+        "projectName": "Modal_Under_Thermal_Metric",
+        "requiredModes": [{"name": "cryo_4K_70K", "kind": "physics"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [
+            {
+                "reqId": "TH-MODAL",
+                "type": "runUpperBound",
+                "mode": "cryo_4K_70K",
+                "runId": "modal_spoof",
+                "metric": "max_temp_mK",
+                "maxVal": 70000,
+            }
+        ],
+    }
+    cp_tm = tmp_path / "ch_th_modal.json"
+    cp_tm.write_text(json.dumps(ch_th_modal), encoding="utf-8")
+    mp_tm = tmp_path / "mf_th_modal.json"
+    mp_tm.write_text(
+        json.dumps(
+            {
+                "revision": "Rev 1",
+                "geometry": {"stepPath": str(step_p)},
+                "runs": [
+                    {
+                        "runId": "modal_spoof",
+                        "mode": "cryo_4K_70K",
+                        "unitSystem": "SI_m_kg_s",
+                        "path": str(modal_dat),
+                        "meshManifestPath": str(modal_mm),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ep_tm = tmp_path / "ev_th_modal.json"
+    rep_tm = audit_project(cp_tm, mp_tm, out_evidence=ep_tm, cache_dir=tmp_path / "cache")
+    pkg_tm = json.loads(ep_tm.read_text(encoding="utf-8"))["evidence"]
+    # Even if someone injects a fake max_temp_mK=65000 into the modal run in verify, Lean rejects analysisKind=modal!
+    pkg_tm_inj = copy.deepcopy(pkg_tm)
+    pkg_tm_inj["runs"][0]["metrics"].append({"key": "max_temp_mK", "value": 65000, "hiVal": 65000})
+    assert rep_tm["outcome"] == "REFUTED"
+    assert verify_package(ch_th_modal, pkg_tm_inj)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_th_modal, pkg_tm_inj)[0] == "REFUTED"
+
+    # --- Hole #3: Failed Physical Hardware Test (`experimental_status == "FAILED"` / `"FAIL"`) ---
+    ch_hw_failed = copy.deepcopy(base_ch)
+    ch_hw_failed["triadRequirements"][0]["experimental_status"] = "FAILED"
+    rep_hw1 = _run_wc("h3_treq_failed", ch_d=ch_hw_failed, want="REFUTED")
+    assert any(
+        w["code"] == "EXPERIMENTAL_VERIFICATION_FAILED" and w["severity"] == "ERROR"
+        for w in rep_hw1["completeness_warnings"]
+    )
+    assert any("[CHARTER/HARDWARE] Failed physical hardware test(s):" in ob for ob in rep_hw1["open_obligations"])
+
+    ch_hw_req_fail = copy.deepcopy(base_ch)
+    ch_hw_req_fail.pop("triadRequirements", None)
+    ch_hw_req_fail["requirements"][0]["experimentalStatus"] = "FAIL"
+    rep_hw2 = _run_wc("h3_req_fail", ch_d=ch_hw_req_fail, want="REFUTED")
+    assert any(
+        w["code"] == "EXPERIMENTAL_VERIFICATION_FAILED" and w["severity"] == "ERROR"
+        for w in rep_hw2["completeness_warnings"]
+    )
+
+    # IN_PROGRESS remains non-blocking INFO warning -> PROVED
+    ch_hw_ip = copy.deepcopy(base_ch)
+    ch_hw_ip["triadRequirements"][0]["experimental_status"] = "IN_PROGRESS"
+    rep_hw3 = _run_wc("h3_in_progress_ok", ch_d=ch_hw_ip, want="PROVED")
+    assert any(
+        w["code"] == "EXPERIMENTAL_VERIFICATION_OPEN" and w["severity"] == "INFO"
+        for w in rep_hw3["completeness_warnings"]
+    )
