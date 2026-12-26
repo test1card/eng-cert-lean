@@ -107,9 +107,38 @@ def normalize_unit_system(raw: Any) -> str:
         raise ValueError(f"Invalid unitSystem {raw!r}; expected one of {sorted(UNIT_SCALES)} or {sorted(UNIT_SYSTEM_ALIASES)}")
     return mapped
 
-_CCX_DISP_HDR_RE = re.compile(r"^\s*displacements\s*\(vx,vy,vz\)\s+for\s+set\s+(\S+)\s+and\s+time", re.IGNORECASE)
+_CCX_DISP_HDR_RE = re.compile(r"^\s*displacements\s*\(vx,vy,vz\)\s+for\s+set\s+(\S+)\s+and\s+time\s+(\S+)", re.IGNORECASE)
 _CCX_STRESS_HDR_RE = re.compile(r"^\s*stresses\s*\(elem,\s*integ\.pnt\.,sxx,syy,szz,sxy,sxz,syz\)\s+for\s+set\s+(\S+)\s+and\s+time", re.IGNORECASE)
 _CCX_STEP_HDR_RE = re.compile(r"^\s*S\s+T\s+E\s+P\s+(\d+)\s*$")
+_CCX_INC_HDR_RE = re.compile(r"^\s*I\s*N\s*C\s*R\s*E\s*M\s*E\s*N\s*T\s+(\d+)\s*$", re.IGNORECASE)
+_CCX_ANY_OUTPUT_HDR_RE = re.compile(
+    r"^\s*(?:forces|stresses|strains|temperatures|heat\s+flux|total\s+force|total\s+heat|internal\s+energy|"
+    r"contact\s+elements|surface\s+traction|normal\s+surface|shear\s+surface|relative\s+contact)"
+    r"[^\n]*\band\s+time\s+(\S+)",
+    re.IGNORECASE,
+)
+_CCX_NON_NODAL_SECTION_RE = re.compile(
+    r"^\s*(?:E\s*I\s*G\s*E\s*N\s*V\s*A\s*L\s*U\s*E|B\s*U\s*C\s*K\s*L\s*I\s*N\s*G|"
+    r"T\s*O\s*T\s*A\s*L\s+E\s*F\s*F\s*E\s*C\s*T\s*I\s*V\s*E\s+M\s*A\s*S\s*S|"
+    r"P\s*A\s*R\s*T\s*I\s*C\s*I\s*P\s*A\s*T\s*I\s*O\s*N|"
+    r"M\s*O\s*D\s*A\s*L\s+M\s*A\s*S\s*S)",
+    re.IGNORECASE,
+)
+_MAPDL_CMSEL_RE = re.compile(
+    r"(?:CMSEL\s*,\s*[SRUA]\s*,\s*([A-Za-z0-9_]+)|SELECT\s+COMPONENT\s+([A-Za-z0-9_]+)|"
+    r"NODAL\s+COMPONENT\s+([A-Za-z0-9_]+))",
+    re.IGNORECASE,
+)
+_MAPDL_PRINT_U_RE = re.compile(r"(?:PRINT\s+U\s+NODAL\s+SOLUTION|\bPRNSOL\s*,\s*U\b)", re.IGNORECASE)
+_MAPDL_NODE_HDR_RE = re.compile(r"^\s*NODE\s+UX\s+UY\s+UZ\b", re.IGNORECASE)
+_MAPDL_STEP_SUBSTEP_RE = re.compile(
+    r"\bLOAD\s+STEP\s*=\s*(\d+)(?:\s+SUBSTEP\s*=\s*(\d+))?",
+    re.IGNORECASE,
+)
+_MAPDL_SUBSTEP_ONLY_RE = re.compile(r"\bSUBSTEP\s*=\s*(\d+)", re.IGNORECASE)
+_MAPDL_INLINE_TIME_RE = re.compile(r"\bTIME(?:/FREQUENCY)?\s*=\s*(\S+)", re.IGNORECASE)
+_MAPDL_SOL_TIME_RE = re.compile(r"^\s*TIME(?:/FREQUENCY)?\s*=\s*(\S+)", re.IGNORECASE)
+_MAPDL_WALLCLOCK_TOK_RE = re.compile(r"^\d{1,2}:\d{2}:\d{2}$")
 
 _ELEM_NODE_COUNTS: dict[str, int] = {
     "C3D4": 4, "C3D6": 6, "C3D8": 8, "C3D8R": 8, "C3D8I": 8,
@@ -1679,6 +1708,475 @@ def _infer_element_count(ev: dict[str, Any]) -> int | None:
     return None
 
 
+def _parse_exact_dec_frac(tok: str) -> Fraction | None:
+    s = tok.strip()
+    if not s:
+        return None
+    # Handle Fortran 'D' exponent notation if present
+    if "D" in s or "d" in s:
+        s = s.replace("D", "E").replace("d", "e")
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not d.is_finite():
+        return None
+    return Fraction(d)
+
+
+def _norm_exact_time_key(tok: str) -> str | None:
+    f = _parse_exact_dec_frac(tok)
+    if f is None:
+        return None
+    return f"{f.numerator}/{f.denominator}"
+
+
+def _ceil_fraction(f: Fraction) -> int:
+    return math.ceil(f)
+
+
+def _ceil_sqrt_fraction(f: Fraction) -> int:
+    if f <= 0:
+        return 0
+    num, den = f.numerator, f.denominator
+    # Find least integer k >= 0 such that k^2 * den >= num
+    k = math.isqrt((num + den - 1) // den)
+    while k * k * den < num:
+        k += 1
+    while k > 0 and (k - 1) * (k - 1) * den >= num:
+        k -= 1
+    return k
+
+
+def _ceil_sum_of_sqrts(a_sq: Fraction, b_sq: Fraction) -> int:
+    """Exact integer ceiling of sqrt(a_sq) + sqrt(b_sq) using pure integer arithmetic."""
+    if a_sq <= 0 and b_sq <= 0:
+        return 0
+    if a_sq <= 0:
+        return _ceil_sqrt_fraction(b_sq)
+    if b_sq <= 0:
+        return _ceil_sqrt_fraction(a_sq)
+    # Candidate via float lower estimate, then refine strictly with exact rational inequalities:
+    # sqrt(a) + sqrt(b) <= k  <=>  k^2 >= a + b  AND  (k^2 - a - b)^2 >= 4*a*b
+    est = max(0, int(math.sqrt(float(a_sq)) + math.sqrt(float(b_sq))) - 2)
+
+    def _le_k(k: int) -> bool:
+        rem = Fraction(k * k) - a_sq - b_sq
+        if rem < 0:
+            return False
+        return rem * rem >= Fraction(4) * a_sq * b_sq
+
+    k = est
+    while not _le_k(k):
+        k += 1
+    while k > 0 and _le_k(k - 1):
+        k -= 1
+    return k
+
+
+def _parse_ccx_sta_last_converged(sta_path: Path) -> tuple[int, int] | None:
+    last: tuple[int, int] | None = None
+    with sta_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) == 7:
+                try:
+                    step = int(parts[0])
+                    inc = int(parts[1])
+                    int(parts[2])
+                    int(parts[3])
+                    float(parts[4])
+                    float(parts[5])
+                    float(parts[6])
+                except ValueError:
+                    continue
+                last = (step, inc)
+    return last
+
+
+def _parse_ccx_displacements_strict(
+    dat_path: Path,
+) -> tuple[dict[str, list[tuple[Fraction, Fraction, Fraction]]], dict[str, int]]:
+    """Q10: Unified strict CalculiX nodal displacement parser (1:1 with FEMis clearance_evidence.py).
+
+    - Never silently truncates a displacement block on malformed/corrupted rows (`***`, `*****`, NaN/Inf).
+    - Requires the final (step, increment, time) in `.dat` AND sibling `.sta` (when present) to carry
+      the displacement tables (rejects stale `U` from earlier steps/increments!).
+    - Rejects duplicate or empty displacement blocks for the same set in the final snapshot.
+    """
+    step = 0
+    inc = 0
+    latest_step_inc: tuple[int, int] = (0, 0)
+    latest_output_key: tuple[int, int, str] | None = None
+    blocks: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    with dat_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            s = raw.strip()
+            m_st = _CCX_STEP_HDR_RE.match(raw)
+            if m_st:
+                step = int(m_st.group(1))
+                inc = 0
+                if (step, inc) > latest_step_inc:
+                    latest_step_inc = (step, inc)
+                cur = None
+                continue
+            m_in = _CCX_INC_HDR_RE.match(raw)
+            if m_in:
+                inc = int(m_in.group(1))
+                if (step, inc) > latest_step_inc:
+                    latest_step_inc = (step, inc)
+                cur = None
+                continue
+            m_dh = _CCX_DISP_HDR_RE.match(raw)
+            if m_dh:
+                tk = _norm_exact_time_key(m_dh.group(2))
+                if tk is None:
+                    raise ValueError(
+                        f"Malformed/non-finite timestamp in CalculiX displacement header at {dat_path.name}:{lineno}"
+                    )
+                latest_output_key = (step, inc, tk)
+                cur = {
+                    "step": step,
+                    "increment": inc,
+                    "time_key": tk,
+                    "set": m_dh.group(1),
+                    "nodes": [],
+                    "line": lineno,
+                }
+                blocks.append(cur)
+                continue
+            m_any = _CCX_ANY_OUTPUT_HDR_RE.match(raw)
+            if m_any:
+                tk_any = _norm_exact_time_key(m_any.group(1))
+                if tk_any is not None:
+                    latest_output_key = (step, inc, tk_any)
+                cur = None
+                continue
+            if _CCX_NON_NODAL_SECTION_RE.match(raw):
+                cur = None
+                continue
+            if cur is None:
+                continue
+            if not s:
+                continue
+            parts = s.split()
+            if len(parts) == 4 and parts[0].isdigit():
+                vx = _parse_exact_dec_frac(parts[1])
+                vy = _parse_exact_dec_frac(parts[2])
+                vz = _parse_exact_dec_frac(parts[3])
+                if vx is None or vy is None or vz is None:
+                    raise ValueError(
+                        f"Malformed or non-finite displacement value at {dat_path.name}:{lineno}: {s!r}"
+                    )
+                cur["nodes"].append((vx, vy, vz))
+            else:
+                # Q10: NEVER silently truncate a CalculiX displacement block on corrupted rows (e.g. '***' / '*****')!
+                raise ValueError(
+                    f"Malformed or truncated CalculiX displacement row in set {cur['set']!r} "
+                    f"at {dat_path.name}:{lineno}: {s!r}"
+                )
+
+    if not blocks:
+        raise ValueError(f"No displacement blocks found in CalculiX output: {dat_path}")
+
+    final_key = (blocks[-1]["step"], blocks[-1]["increment"], blocks[-1]["time_key"])
+    final_step_inc = (blocks[-1]["step"], blocks[-1]["increment"])
+
+    if latest_step_inc > final_step_inc:
+        raise ValueError(
+            f"Stale CalculiX displacement snapshot {final_step_inc}: later step/increment "
+            f"{latest_step_inc} in {dat_path.name} has no displacement table"
+        )
+    if latest_output_key is not None and latest_output_key != final_key:
+        raise ValueError(
+            f"Stale CalculiX displacement snapshot {final_key}: later output header "
+            f"{latest_output_key} in {dat_path.name} has no displacement table"
+        )
+
+    sta_path = dat_path.with_suffix(".sta")
+    if sta_path.is_file():
+        sta_last = _parse_ccx_sta_last_converged(sta_path)
+        if sta_last is not None and final_step_inc != sta_last:
+            raise ValueError(
+                f"Stale CalculiX displacement snapshot {final_step_inc}: sibling .sta final "
+                f"converged (step, increment) is {sta_last} without matching U output"
+            )
+
+    scoped = [b for b in blocks if (b["step"], b["increment"], b["time_key"]) == final_key]
+    by_set: dict[str, list[tuple[Fraction, Fraction, Fraction]]] = {}
+    lines_by_set: dict[str, int] = {}
+    for b in scoped:
+        sname = str(b["set"])
+        if sname in by_set:
+            raise ValueError(
+                f"Duplicate displacement block for set {sname!r} in final snapshot {final_key} of {dat_path.name}"
+            )
+        if not b["nodes"]:
+            raise ValueError(f"Empty displacement block for set {sname!r} in {dat_path.name}:{b['line']}")
+        by_set[sname] = b["nodes"]
+        lines_by_set[sname] = int(b["line"])
+    return by_set, lines_by_set
+
+
+def _parse_mapdl_displacements_strict(
+    out_path: Path,
+) -> tuple[dict[str, list[tuple[Fraction, Fraction, Fraction]]], dict[str, int]]:
+    """Q10: Strict MAPDL nodal displacement parser matching FEMis clearance_evidence.py 1:1."""
+    cur_step: int | None = None
+    cur_substep: int | None = None
+    cur_time_key: str | None = None
+    cur_tag = "ALL"
+    in_u_block = False
+    in_table = False
+    blocks: list[dict[str, Any]] = []
+    cur_blk: dict[str, Any] | None = None
+
+    with out_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            s = raw.strip()
+            m_cm = _MAPDL_CMSEL_RE.search(raw)
+            if m_cm:
+                tag = m_cm.group(1) or m_cm.group(2) or m_cm.group(3)
+                if tag:
+                    cur_tag = tag.strip()
+                in_table = False
+                cur_blk = None
+
+            m_step = _MAPDL_STEP_SUBSTEP_RE.search(raw)
+            m_sub_only = _MAPDL_SUBSTEP_ONLY_RE.search(raw) if not m_step else None
+            m_time = (
+                _MAPDL_INLINE_TIME_RE.search(raw)
+                if (m_step or m_sub_only)
+                else _MAPDL_SOL_TIME_RE.search(raw)
+            )
+            if m_time and _MAPDL_WALLCLOCK_TOK_RE.fullmatch(m_time.group(1)):
+                m_time = None
+            if m_step:
+                cur_step = int(m_step.group(1))
+                cur_substep = int(m_step.group(2)) if m_step.group(2) is not None else None
+                cur_time_key = None
+                if m_time:
+                    tk = _norm_exact_time_key(m_time.group(1))
+                    if tk is None:
+                        raise ValueError(f"Malformed MAPDL TIME at {out_path.name}:{lineno}")
+                    cur_time_key = tk
+                in_table = False
+                cur_blk = None
+            elif m_sub_only:
+                cur_substep = int(m_sub_only.group(1))
+                if m_time:
+                    tk = _norm_exact_time_key(m_time.group(1))
+                    if tk is None:
+                        raise ValueError(f"Malformed MAPDL TIME at {out_path.name}:{lineno}")
+                    cur_time_key = tk
+                in_table = False
+                cur_blk = None
+            elif m_time:
+                tk = _norm_exact_time_key(m_time.group(1))
+                if tk is None:
+                    raise ValueError(f"Malformed MAPDL TIME at {out_path.name}:{lineno}")
+                cur_time_key = tk
+
+            if _MAPDL_PRINT_U_RE.search(raw):
+                in_u_block = True
+                in_table = False
+                cur_blk = None
+                continue
+
+            if in_u_block and _MAPDL_NODE_HDR_RE.match(raw):
+                in_table = True
+                cur_blk = {
+                    "step": cur_step,
+                    "increment": cur_substep,
+                    "time_key": cur_time_key,
+                    "set": cur_tag,
+                    "nodes": [],
+                    "line": lineno,
+                }
+                blocks.append(cur_blk)
+                continue
+
+            if in_table and cur_blk is not None:
+                if not s:
+                    continue
+                up = s.upper()
+                parts = s.split()
+                if len(parts) >= 4 and parts[0].isdigit():
+                    vx = _parse_exact_dec_frac(parts[1])
+                    vy = _parse_exact_dec_frac(parts[2])
+                    vz = _parse_exact_dec_frac(parts[3])
+                    if vx is None or vy is None or vz is None:
+                        raise ValueError(
+                            f"Malformed or non-finite MAPDL displacement at {out_path.name}:{lineno}: {s!r}"
+                        )
+                    cur_blk["nodes"].append((vx, vy, vz))
+                elif parts and set(parts[0]) == {"*"} and len(parts) >= 4 and any(
+                    _parse_exact_dec_frac(tok) is not None for tok in parts[1:4]
+                ):
+                    raise ValueError(
+                        f"Corrupted/overflowed MAPDL displacement row at {out_path.name}:{lineno}: {s!r}"
+                    )
+                elif up.startswith((
+                    "MAXIMUM", "MINIMUM", "VALUE", "PRINT ", "PRNSOL", "CMSEL",
+                    "RUN COMPLETED", "FINISH", "/EXIT", "NUMBER OF ", "*****",
+                )):
+                    in_table = False
+                    cur_blk = None
+                    continue
+                else:
+                    raise ValueError(
+                        f"Malformed MAPDL displacement row in set {cur_blk['set']!r} "
+                        f"at {out_path.name}:{lineno}: {s!r}"
+                    )
+
+    if not blocks:
+        raise ValueError(f"No MAPDL displacement blocks (`PRINT U` / `PRNSOL,U`) found in: {out_path}")
+
+    final_key = (blocks[-1]["step"], blocks[-1]["increment"], blocks[-1]["time_key"])
+    latest_epoch = (cur_step, cur_substep, cur_time_key)
+    if latest_epoch != final_key:
+        raise ValueError(
+            f"Stale MAPDL displacement snapshot {final_key}: final load step/substep/time "
+            f"{latest_epoch} in {out_path.name} has no displacement table"
+        )
+
+    scoped = [b for b in blocks if (b["step"], b["increment"], b["time_key"]) == final_key]
+    by_set: dict[str, list[tuple[Fraction, Fraction, Fraction]]] = {}
+    lines_by_set: dict[str, int] = {}
+    for b in scoped:
+        sname = str(b["set"])
+        if not b["nodes"]:
+            raise ValueError(f"Empty MAPDL displacement block for set {sname!r} in {out_path.name}:{b['line']}")
+        if sname in by_set:
+            raise ValueError(
+                f"Duplicate MAPDL displacement block for set {sname!r} in final snapshot {final_key}"
+            )
+        by_set[sname] = b["nodes"]
+        lines_by_set[sname] = int(b["line"])
+    return by_set, lines_by_set
+
+
+def _lookup_nset_strict(
+    by_set: dict[str, list[tuple[Fraction, Fraction, Fraction]]],
+    requested: str,
+    path_name: str,
+) -> tuple[str, list[tuple[Fraction, Fraction, Fraction]]]:
+    if requested in by_set:
+        return requested, by_set[requested]
+    low = requested.strip().lower()
+    matches = [k for k in by_set if k.strip().lower() == low]
+    if len(matches) == 1:
+        return matches[0], by_set[matches[0]]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous case-insensitive match for nset {requested!r} in {path_name}: {matches}")
+    raise ValueError(
+        f"Requested node set {requested!r} not found in final displacement snapshot of {path_name}; "
+        f"available={sorted(by_set.keys())}"
+    )
+
+
+def extract_solver_clearance_closure_strict(
+    solver_path: Path,
+    *,
+    solver: str,
+    nset_a: str,
+    nset_b: str,
+    length_to_um: float | Fraction,
+    closure_mode: str,
+    direction: str | None = None,
+) -> tuple[Fraction, int, int | None]:
+    """Q7 + Q10: Unified strict clearance closure extraction returning `(exact_um_frac, ceil_um_int, line)`.
+
+    Supports `directional` (`±x/±y/±z` or `nx,ny,nz`), `radial_xy`, `radial_xz`, `radial_yz`, `omnidirectional`.
+    """
+    na = nset_a.strip()
+    nb = nset_b.strip()
+    if not na or not nb or na.upper() == nb.upper():
+        raise ValueError(f"Invalid clearance closure node sets: {nset_a!r}, {nset_b!r}")
+    scale = length_to_um if isinstance(length_to_um, Fraction) else _to_exact_fraction(length_to_um, field="length_to_um")
+
+    if solver == "CalculiX":
+        by_set, lines_by_set = _parse_ccx_displacements_strict(solver_path)
+    elif solver in ("MAPDL", "ANSYS", "Ansys MAPDL"):
+        by_set, lines_by_set = _parse_mapdl_displacements_strict(solver_path)
+    else:
+        raise ValueError(f"Unsupported solver {solver!r} for strict clearance closure extraction")
+
+    actual_a, nodes_a = _lookup_nset_strict(by_set, na, solver_path.name)
+    actual_b, nodes_b = _lookup_nset_strict(by_set, nb, solver_path.name)
+    if actual_a.upper() == actual_b.upper():
+        raise ValueError(f"Resolved node sets A ({actual_a!r}) and B ({actual_b!r}) are identical")
+
+    cm = closure_mode.strip().lower()
+    if cm == "directional":
+        dir_s = (direction or "").strip().lower()
+        axis_map = {
+            "x": (Fraction(1), Fraction(0), Fraction(0)),
+            "+x": (Fraction(1), Fraction(0), Fraction(0)),
+            "-x": (Fraction(-1), Fraction(0), Fraction(0)),
+            "y": (Fraction(0), Fraction(1), Fraction(0)),
+            "+y": (Fraction(0), Fraction(1), Fraction(0)),
+            "-y": (Fraction(0), Fraction(-1), Fraction(0)),
+            "z": (Fraction(0), Fraction(0), Fraction(1)),
+            "+z": (Fraction(0), Fraction(0), Fraction(1)),
+            "-z": (Fraction(0), Fraction(0), Fraction(-1)),
+        }
+        if dir_s in axis_map:
+            nx, ny, nz = axis_map[dir_s]
+        elif "," in dir_s:
+            parts = [p.strip() for p in dir_s.split(",")]
+            if len(parts) != 3:
+                raise ValueError(f"Invalid directional normal {direction!r}")
+            vals = [_parse_exact_dec_frac(p) for p in parts]
+            if any(v is None for v in vals):
+                raise ValueError(f"Non-finite directional normal {direction!r}")
+            nx, ny, nz = vals[0], vals[1], vals[2]  # type: ignore[assignment]
+        else:
+            raise ValueError(f"Unsupported directional closure direction: {direction!r}")
+        norm_sq = nx * nx + ny * ny + nz * nz
+        if norm_sq <= 0:
+            raise ValueError("Directional closure normal must be non-zero")
+        max_a = max((ux * nx + uy * ny + uz * nz) * scale for ux, uy, uz in nodes_a)
+        min_b = min((ux * nx + uy * ny + uz * nz) * scale for ux, uy, uz in nodes_b)
+        raw = max_a - min_b
+        if raw <= 0:
+            return Fraction(0), 0, lines_by_set.get(actual_a)
+        if norm_sq == 1:
+            return raw, _ceil_fraction(raw), lines_by_set.get(actual_a)
+        ceil_val = _ceil_sqrt_fraction((raw * raw) / norm_sq)
+        exact_approx = _to_exact_fraction(float(raw) / math.sqrt(float(norm_sq)), field="closure_um")
+        return exact_approx, ceil_val, lines_by_set.get(actual_a)
+
+    scale_sq = scale * scale
+    if cm == "radial_xy":
+        a_sq = max((ux * ux + uy * uy) * scale_sq for ux, uy, _ in nodes_a)
+        b_sq = max((ux * ux + uy * uy) * scale_sq for ux, uy, _ in nodes_b)
+        ceil_val = _ceil_sum_of_sqrts(a_sq, b_sq)
+        exact_approx = _to_exact_fraction(math.sqrt(float(a_sq)) + math.sqrt(float(b_sq)), field="closure_um")
+        return exact_approx, ceil_val, lines_by_set.get(actual_a)
+    if cm == "radial_xz":
+        a_sq = max((ux * ux + uz * uz) * scale_sq for ux, _, uz in nodes_a)
+        b_sq = max((ux * ux + uz * uz) * scale_sq for ux, _, uz in nodes_b)
+        ceil_val = _ceil_sum_of_sqrts(a_sq, b_sq)
+        exact_approx = _to_exact_fraction(math.sqrt(float(a_sq)) + math.sqrt(float(b_sq)), field="closure_um")
+        return exact_approx, ceil_val, lines_by_set.get(actual_a)
+    if cm == "radial_yz":
+        a_sq = max((uy * uy + uz * uz) * scale_sq for _, uy, uz in nodes_a)
+        b_sq = max((uy * uy + uz * uz) * scale_sq for _, uy, uz in nodes_b)
+        ceil_val = _ceil_sum_of_sqrts(a_sq, b_sq)
+        exact_approx = _to_exact_fraction(math.sqrt(float(a_sq)) + math.sqrt(float(b_sq)), field="closure_um")
+        return exact_approx, ceil_val, lines_by_set.get(actual_a)
+    if cm == "omnidirectional":
+        a_sq = max((ux * ux + uy * uy + uz * uz) * scale_sq for ux, uy, uz in nodes_a)
+        b_sq = max((ux * ux + uy * uy + uz * uz) * scale_sq for ux, uy, uz in nodes_b)
+        ceil_val = _ceil_sum_of_sqrts(a_sq, b_sq)
+        exact_approx = _to_exact_fraction(math.sqrt(float(a_sq)) + math.sqrt(float(b_sq)), field="closure_um")
+        return exact_approx, ceil_val, lines_by_set.get(actual_a)
+    raise ValueError(f"Unsupported clearance closure_mode: {closure_mode!r}")
+
+
 def _parse_ccx_directional_closure_last_step(
     dat_path: Path,
     *,
@@ -1686,57 +2184,17 @@ def _parse_ccx_directional_closure_last_step(
     nset_b: str,
     axis: str,
 ) -> tuple[float, int | None]:
-    """E6: Extract exact directional gap closure `max(u_axis[A]) - min(u_axis[B])` on the LAST step of a CalculiX `.dat`."""
-    axis_l = axis.strip().lower()
-    sign = -1.0 if axis_l.startswith("-") else 1.0
-    comp = axis_l.lstrip("+-")
-    if comp not in ("x", "y", "z"):
-        raise ValueError(f"Unsupported clearance closure axis: {axis!r}")
-    idx = {"x": 0, "y": 1, "z": 2}[comp]
-    ta, tb = nset_a.strip().upper(), nset_b.strip().upper()
-    if not ta or not tb or ta == tb:
-        raise ValueError(f"Invalid clearance closure node sets: {nset_a!r}, {nset_b!r}")
-
-    # Collect per-step nodal displacement blocks, taking the LAST block for each set in the final step.
-    latest_vals: dict[str, list[float]] = {}
-    latest_line: dict[str, int] = {}
-    cur_set: str | None = None
-    with dat_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for lineno, raw in enumerate(fh, 1):
-            s = raw.strip()
-            if _CCX_STEP_HDR_RE.match(s):
-                latest_vals.clear()
-                latest_line.clear()
-                cur_set = None
-                continue
-            m = _CCX_DISP_HDR_RE.match(raw)
-            if m:
-                sname = m.group(1).strip().upper()
-                cur_set = sname if sname in (ta, tb) else None
-                if cur_set is not None:
-                    latest_vals[cur_set] = []
-                    latest_line[cur_set] = lineno
-                continue
-            if cur_set is not None:
-                if not s:
-                    continue
-                parts = s.split()
-                if len(parts) >= 4:
-                    try:
-                        int(parts[0])
-                        vals = [float(parts[1]), float(parts[2]), float(parts[3])]
-                    except ValueError:
-                        cur_set = None
-                        continue
-                    if not all(math.isfinite(x) for x in vals):
-                        raise ValueError(f"Non-finite displacement at {dat_path}:{lineno}")
-                    latest_vals[cur_set].append(sign * vals[idx])
-                else:
-                    cur_set = None
-    if ta not in latest_vals or not latest_vals[ta] or tb not in latest_vals or not latest_vals[tb]:
-        raise ValueError(f"Missing displacement block for {nset_a!r} or {nset_b!r} in {dat_path}")
-    closure = max(0.0, max(latest_vals[ta]) - min(latest_vals[tb]))
-    return closure, latest_line.get(ta)
+    """E6 + Q10: Strict directional gap closure `max(u_axis[A]) - min(u_axis[B])` on final converged step of CalculiX `.dat`."""
+    exact_native, _, ln = extract_solver_clearance_closure_strict(
+        dat_path,
+        solver="CalculiX",
+        nset_a=nset_a,
+        nset_b=nset_b,
+        length_to_um=Fraction(1),
+        closure_mode="directional",
+        direction=axis,
+    )
+    return float(exact_native), ln
 
 
 def _extract_qoi_scaled(
@@ -1746,16 +2204,28 @@ def _extract_qoi_scaled(
     scales: dict[str, float],
 ) -> tuple[float, int, int | None]:
     if qoi.startswith("clearance_closure_"):
-        # Format: clearance_closure_<axis>_um:<NSET_A>:<NSET_B>
+        # Format: clearance_closure_<axis_or_mode>_um:<NSET_A>:<NSET_B>
         parts = qoi.split(":")
         if len(parts) != 3 or not parts[0].endswith("_um"):
-            raise ValueError(f"Invalid clearance_closure qoiKey {qoi!r}; expected clearance_closure_<axis>_um:<A>:<B>")
-        axis = parts[0][len("clearance_closure_") : -len("_um")]
-        closure_native, ln = _parse_ccx_directional_closure_last_step(
-            solver_path, nset_a=parts[1], nset_b=parts[2], axis=axis
+            raise ValueError(f"Invalid clearance_closure qoiKey {qoi!r}; expected clearance_closure_<axis|mode>_um:<A>:<B>")
+        spec_tok = parts[0][len("clearance_closure_") : -len("_um")].strip().lower()
+        solver = str(ev.get("solver") or "CalculiX")
+        if spec_tok in ("radial_xy", "radial_xz", "radial_yz", "omnidirectional"):
+            cm = spec_tok
+            direction = None
+        else:
+            cm = "directional"
+            direction = spec_tok
+        exact_um, _, ln = extract_solver_clearance_closure_strict(
+            solver_path,
+            solver=solver,
+            nset_a=parts[1],
+            nset_b=parts[2],
+            length_to_um=scales["length_to_um"],
+            closure_mode=cm,
+            direction=direction,
         )
-        val = float(closure_native) * scales["length_to_um"]
-        return val, int(round(val * 1000.0)), ln
+        return float(exact_um), int(round(float(exact_um * 1000))), ln
     if qoi == "max_disp_um":
         peaks = _parse_ccx_field_peaks_last_step(solver_path)
         if peaks["max_disp"] is None:
@@ -1799,12 +2269,23 @@ def _extract_qoi_scaled(
     raise ValueError(f"Unsupported GCI qoiKey: {qoi!r}")
 
 
+def _is_json_disguised_as_raw(solver_path: Path) -> bool:
+    """Q7 (`rawSpoof`): Detect JSON payload disguised under a raw solver extension (`.dat`/`.out`)."""
+    try:
+        with solver_path.open("r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(4096).lstrip("\ufeff \t\r\n")
+        return head.startswith(("{", "["))
+    except OSError:
+        return False
+
+
 def _inspect_single_solver_bundle(
     solver_path: Path,
     *,
     extract_solver: Any,
 ) -> dict[str, Any]:
     """Stream one solver file + mandatory siblings and compute complete bundle SHA-256."""
+    is_spoofed_json = _is_json_disguised_as_raw(solver_path)
     ev = extract_solver.extract_solver_evidence(solver_path, include_siblings=True)
     solver = str(ev["solver"])
     bundle_files: list[tuple[str, Path]] = [("primary", solver_path)]
@@ -1835,8 +2316,19 @@ def _inspect_single_solver_bundle(
     ccx_all_siblings = (len(missing_ccx_roles) == 0) if solver == "CalculiX" else True
     journal_conflict = bool(ev["diagnostics"].get("journal_conflict", False))
     heat_time_mismatch = bool(ev["diagnostics"].get("heat_time_mismatch", False))
-    run_completed = bool(ev["diagnostics"]["run_completed"]) and ccx_all_siblings and (not journal_conflict) and (not heat_time_mismatch)
-    solver_errors = int(ev["diagnostics"]["errors"]) + (1 if journal_conflict else 0) + (1 if heat_time_mismatch else 0)
+    run_completed = (
+        bool(ev["diagnostics"]["run_completed"])
+        and ccx_all_siblings
+        and (not journal_conflict)
+        and (not heat_time_mismatch)
+        and (not is_spoofed_json)
+    )
+    solver_errors = (
+        int(ev["diagnostics"]["errors"])
+        + (1 if journal_conflict else 0)
+        + (1 if heat_time_mismatch else 0)
+        + (1 if is_spoofed_json else 0)
+    )
     return {
         "ev": ev,
         "solver": solver,
@@ -1845,6 +2337,7 @@ def _inspect_single_solver_bundle(
         "bundle_files": bundle_files,
         "missing_ccx_roles": missing_ccx_roles,
         "journal_conflict": journal_conflict,
+        "is_spoofed_json": is_spoofed_json,
         "run_completed": run_completed,
         "solver_errors": solver_errors,
     }
@@ -1994,12 +2487,18 @@ def detect_analysis_kind_details(
         return "unknown", False, False
 
     if solver == "CalculiX":
-        # X1: Parse raw .inp steps (ignoring ** comments) and normalized .dat headers; check ALL conflicts BEFORE priorities!
+        if _is_json_disguised_as_raw(solver_path):
+            return "unknown", False, False
+        # X1 + Q8: Parse raw .inp steps in chronological order (ignoring ** comments) and normalized .dat headers;
+        # check ALL conflicts BEFORE priorities and verify prestress chronology!
         has_coupled = has_static = has_temp_load = has_heat = has_freq = has_buckle = False
         has_non_comment_inp_kw = False
+        ccx_steps: list[dict[str, Any]] = []
         if inp_path is not None and inp_path.is_file():
             in_step = False
             step_is_static = False
+            cur_step_rec: dict[str, Any] | None = None
+            step_seq = 0
             for raw_ln in _iter_inp_lines(inp_path):
                 s = raw_ln.strip()
                 if not s or s.startswith("**"):
@@ -2008,22 +2507,42 @@ def detect_analysis_kind_details(
                 if up.startswith("*"):
                     has_non_comment_inp_kw = True
                 if up.startswith("*STEP"):
+                    step_seq += 1
                     in_step = True
                     step_is_static = False
+                    cur_step_rec = {
+                        "idx": step_seq,
+                        "kinds": set(),
+                        "perturbation": "PERTURBATION" in up,
+                    }
+                    ccx_steps.append(cur_step_rec)
                 elif up.startswith("*END STEP"):
                     in_step = False
                     step_is_static = False
+                    cur_step_rec = None
                 elif up.startswith("*COUPLED TEMPERATURE-DISPLACEMENT") or up.startswith("*UNCOUPLED TEMPERATURE-DISPLACEMENT"):
                     has_coupled = True
+                    if cur_step_rec is not None:
+                        cur_step_rec["kinds"].add("coupled")
                 elif up.startswith("*STATIC"):
                     has_static = True
                     step_is_static = True
+                    if cur_step_rec is not None:
+                        cur_step_rec["kinds"].add("static")
                 elif up.startswith("*HEAT TRANSFER"):
                     has_heat = True
+                    if cur_step_rec is not None:
+                        cur_step_rec["kinds"].add("heat")
                 elif up.startswith("*FREQUENCY"):
                     has_freq = True
+                    if cur_step_rec is not None:
+                        cur_step_rec["kinds"].add("freq")
                 elif up.startswith("*BUCKLE"):
                     has_buckle = True
+                    if cur_step_rec is not None:
+                        cur_step_rec["kinds"].add("buckle")
+                        if "PERTURBATION" in up:
+                            cur_step_rec["perturbation"] = True
                 elif up.startswith("*TEMPERATURE") and in_step and step_is_static:
                     has_temp_load = True
 
@@ -2034,9 +2553,14 @@ def detect_analysis_kind_details(
         dat_heat = bool((ev.get("results") or {}).get("heat_flows")) or bool((ev.get("results") or {}).get("temperature_bounds"))
         dat_struct = bool((ev.get("results") or {}).get("reactions"))
         dat_mass_only = False
+        dat_reaction_steps: list[int] = []
         if solver_path.is_file():
+            cur_dat_step = 0
             with solver_path.open("r", encoding="utf-8", errors="replace") as fh:
                 for ln in fh:
+                    m_st_dat = _CCX_STEP_HDR_RE.match(ln)
+                    if m_st_dat:
+                        cur_dat_step = int(m_st_dat.group(1))
                     low = ln.lower()
                     compact = re.sub(r"\s+", "", low)
                     if "eigenvalueoutput" in compact:
@@ -2047,7 +2571,10 @@ def detect_analysis_kind_details(
                         dat_mass_only = True
                     elif "total heat generation for set" in low or "temperatures (" in low:
                         dat_heat = True
-                    elif "displacements (" in low or "stresses (" in low or "total force (" in low:
+                    elif "total force (" in low:
+                        dat_struct = True
+                        dat_reaction_steps.append(cur_dat_step)
+                    elif "displacements (" in low or "stresses (" in low:
                         dat_struct = True
 
         # 1. Explicit `.inp` step conflict checks BEFORE any priority!
@@ -2072,8 +2599,23 @@ def detect_analysis_kind_details(
             if has_heat and not (has_static or has_coupled) and dat_struct:
                 return "unknown", False, False
             if has_buckle:
-                # Prestressed buckling in CalculiX: explicit *STATIC + *BUCKLE + reactions
-                prestress = bool(has_static and bool((ev.get("results") or {}).get("reactions")))
+                # Q8: Prestressed buckling in CalculiX requires ALL of:
+                #   1. A `*STATIC` step strictly PRECEDING the `*BUCKLE` step,
+                #   2. NO `*STATIC` step AFTER any `*BUCKLE` step (blocks B2 `after`!),
+                #   3. Explicit `PERTURBATION` transfer on the `*BUCKLE` step (blocks uncoupled B2 `prior`!),
+                #   4. Reactions exist AND every reaction block in `.dat` came from a prior `*STATIC` step!
+                buckle_steps = [st for st in ccx_steps if "buckle" in st["kinds"]]
+                static_steps = [st for st in ccx_steps if "static" in st["kinds"] and "buckle" not in st["kinds"]]
+                prestress = False
+                if buckle_steps and static_steps:
+                    first_buckle_idx = min(st["idx"] for st in buckle_steps)
+                    prior_static_idxs = {st["idx"] for st in static_steps if st["idx"] < first_buckle_idx}
+                    later_static_exists = any(st["idx"] > first_buckle_idx for st in static_steps)
+                    all_buckles_perturbed = all(bool(st["perturbation"]) for st in buckle_steps)
+                    has_rx = bool((ev.get("results") or {}).get("reactions"))
+                    rx_steps_ok = bool(dat_reaction_steps) and all(st_n in prior_static_idxs for st_n in dat_reaction_steps)
+                    if prior_static_idxs and not later_static_exists and all_buckles_perturbed and has_rx and rx_steps_ok:
+                        prestress = True
                 return "buckling", prestress, True
             if has_freq:
                 return "modal", False, True
@@ -2106,8 +2648,11 @@ def detect_analysis_kind_details(
             return "static", False, False
         return "unknown", False, False
 
-    # X2: Ansys MAPDL (strip `!` comments BEFORE parsing; handle numeric ANTYPE,0/1/2, standalone banners, TUNIF, PSTRES!)
-    # Mirrors FEMis extract_solver.py @ 43d7a65 1:1 so EngCert and FEMis agree on every X2 probe.
+    if _is_json_disguised_as_raw(solver_path):
+        return "unknown", False, False
+
+    # X2 + Q8 + Q12: Ansys MAPDL (strip `!` comments BEFORE parsing; handle numeric ANTYPE,0/1/2,
+    # standalone banners, TUNIF, PSTRES chronology, and BUCKLE + PRNSOL,U -> unknown!)
     modes_sorted = (ev.get("results") or {}).get("modes_hz") or []
     buckling_factors = (ev.get("results") or {}).get("buckling_factors") or []
     reactions_m = (ev.get("results") or {}).get("reactions") or []
@@ -2121,10 +2666,14 @@ def detect_analysis_kind_details(
     has_explicit_hdr = False
     last_antype = ""
     last_analysis_type = ""
+    static_antype_lines: list[int] = []
+    buckle_antype_lines: list[int] = []
+    pstres_lines: list[int] = []
+    buckle_exec_lines: list[int] = []
 
     if solver_path.is_file():
         with solver_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for ln in fh:
+            for lineno, ln in enumerate(fh, 1):
                 code = ln.split("!", 1)[0].strip().upper()
                 if not code:
                     continue
@@ -2135,14 +2684,17 @@ def detect_analysis_kind_details(
                     if arg in ("0", "STATIC") or arg.startswith("STAT"):
                         has_s = True
                         last_antype = "static"
+                        static_antype_lines.append(lineno)
                     elif arg in ("1", "BUCKLE") or arg.startswith("BUCK"):
                         has_b = True
                         last_antype = "buckling"
+                        buckle_antype_lines.append(lineno)
                     elif arg in ("2", "MODAL") or arg.startswith("MODA"):
                         has_m = True
                         last_antype = "modal"
                 if _MAPDL_PSTRES_RE.search(code):
                     has_pstres = True
+                    pstres_lines.append(lineno)
                 if _MAPDL_TUNIF_RE.search(code) or _MAPDL_BF_TEMP_RE.search(code):
                     has_thermal_load = True
                 if "PRNSOL,U" in code.replace(" ", "") or "PRINT U NODAL SOLUTION" in code:
@@ -2155,6 +2707,7 @@ def detect_analysis_kind_details(
                     has_b = True
                     has_explicit_hdr = True
                     last_analysis_type = "BUCKLING"
+                    buckle_exec_lines.append(lineno)
                 elif "THERMAL ANALYSIS" in code or "PERFORM A THERMAL ANALYSIS" in code:
                     has_t = True
                     has_explicit_hdr = True
@@ -2167,15 +2720,26 @@ def detect_analysis_kind_details(
                     last_analysis_type = code.split(":", 1)[1].strip()
 
     # Check conflicts BEFORE priorities!
-    # Genuine MAPDL prestressed/1g-checked buckling or modal runs (final ANTYPE/Analysis Type = buckling/modal,
-    # actual extracted factors/modes, NO PRNSOL,U displacement dump) resolve cleanly; all other mixes fail closed to unknown.
+    # Q12: MAPDL `ANTYPE,BUCKLE` + `PRNSOL,U` (without buckling factors) MUST classify as `unknown` (1:1 with FEMis)!
     if has_b and (has_t or has_thermal_load or has_m):
         return "unknown", False, False
     if has_m and (has_t or has_thermal_load or has_b):
         return "unknown", False, False
-    if has_b and has_s:
+    if has_b and (has_s or has_disp_out):
         if bool(buckling_factors) and not has_disp_out and (last_antype == "buckling" or "BUCKL" in last_analysis_type):
-            prestress = bool(has_pstres and bool(reactions_m))
+            # Q8: MAPDL prestress chronology check:
+            # static ANTYPE + PSTRES,ON strictly precede buckling ANTYPE, no static ANTYPE after final buckling,
+            # and every extracted reaction line strictly precedes buckling execution!
+            prestress = False
+            if has_pstres and bool(reactions_m) and static_antype_lines and buckle_antype_lines and pstres_lines:
+                final_buckle_ant = max(buckle_antype_lines)
+                prior_static_ok = max(static_antype_lines) < final_buckle_ant
+                pstres_prior_ok = min(pstres_lines) < final_buckle_ant
+                exec_cutoff = min(buckle_exec_lines) if buckle_exec_lines else final_buckle_ant
+                rx_lines = [int(r["line"]) for r in reactions_m if isinstance(r, dict) and r.get("line") is not None]
+                rx_prior_ok = bool(rx_lines) and all(ln_r < exec_cutoff for ln_r in rx_lines)
+                if prior_static_ok and pstres_prior_ok and rx_prior_ok:
+                    prestress = True
             return "buckling", prestress, has_explicit_hdr
         return "unknown", False, False
     if has_m and (has_s or has_disp_out):
@@ -2650,9 +3214,33 @@ def extract_gci_study(
     )
 
     qoi = str(spec["qoiKey"])
-    f1, f1_sc, ln1 = _extract_qoi_scaled(inf_f["ev"], qoi, p_fine, scales)
-    f2, f2_sc, ln2 = _extract_qoi_scaled(inf_m["ev"], qoi, p_med, scales)
-    f3, f3_sc, ln3 = _extract_qoi_scaled(inf_c["ev"], qoi, p_coarse, scales)
+    med_completed = bool(inf_m["run_completed"])
+    med_errors = int(inf_m["solver_errors"])
+    coarse_completed = bool(inf_c["run_completed"])
+    coarse_errors = int(inf_c["solver_errors"])
+    qoi_parse_errors: list[str] = []
+
+    f1: float | None = None
+    f2: float | None = None
+    f3: float | None = None
+    f1_sc = f2_sc = f3_sc = 0
+    ln1 = ln2 = ln3 = None
+    try:
+        f1, f1_sc, ln1 = _extract_qoi_scaled(inf_f["ev"], qoi, p_fine, scales)
+    except ValueError as exc:
+        qoi_parse_errors.append(f"fine: {exc}")
+    try:
+        f2, f2_sc, ln2 = _extract_qoi_scaled(inf_m["ev"], qoi, p_med, scales)
+    except ValueError as exc:
+        med_completed = False
+        med_errors += 1
+        qoi_parse_errors.append(f"med: {exc}")
+    try:
+        f3, f3_sc, ln3 = _extract_qoi_scaled(inf_c["ev"], qoi, p_coarse, scales)
+    except ValueError as exc:
+        coarse_completed = False
+        coarse_errors += 1
+        qoi_parse_errors.append(f"coarse: {exc}")
 
     if spec.get("hValuesMm") is not None:
         h1_mm, h2_mm, h3_mm = [float(x) for x in spec["hValuesMm"]]
@@ -2675,14 +3263,29 @@ def extract_gci_study(
         h_source = f"inferred_3D_N_elems({n1},{n2},{n3})"
 
     formal_order = float(spec["formalOrder"])
-    gci_res = gci_mod.gci(h1_mm, f1, h2_mm, f2, h3_mm, f3, formal_order=formal_order)
-    gci_pct = gci_res.get("gci_fine_pct")
-    gci_permille = (
-        int(math.ceil(float(gci_pct) * 10.0))
-        if (gci_pct is not None and math.isfinite(float(gci_pct)))
-        else 999999
-    )
-    status_str = _map_gci_status(gci_res.get("status"))
+    gci_abs_um_ceil = 0
+    if qoi_parse_errors or f1 is None or f2 is None or f3 is None:
+        gci_res: dict[str, Any] = {
+            "status": "REJECT",
+            "warnings": qoi_parse_errors,
+        }
+        gci_pct = None
+        gci_permille = 999999
+        status_str = "reject"
+    else:
+        gci_res = gci_mod.gci(h1_mm, f1, h2_mm, f2, h3_mm, f3, formal_order=formal_order)
+        gci_pct = gci_res.get("gci_fine_pct")
+        gci_permille = (
+            int(math.ceil(float(gci_pct) * 10.0))
+            if (gci_pct is not None and math.isfinite(float(gci_pct)))
+            else 999999
+        )
+        status_str = _map_gci_status(gci_res.get("status"))
+        if qoi.startswith("clearance_closure_") or qoi == "max_disp_um":
+            gci_abs_raw = gci_res.get("gci_fine_abs")
+            if gci_abs_raw is not None and math.isfinite(float(gci_abs_raw)) and float(gci_abs_raw) > 0.0:
+                gci_abs_frac = _to_exact_fraction(gci_abs_raw, field="gci_fine_abs")
+                gci_abs_um_ceil = max(1, math.ceil(gci_abs_frac))
 
     record = {
         "studyId": str(spec["studyId"]),
@@ -2695,10 +3298,10 @@ def extract_gci_study(
         "fineBundleSha256": fine_sha,
         "medBundleSha256": med_sha,
         "coarseBundleSha256": coarse_sha,
-        "medCompleted": bool(inf_m["run_completed"]),
-        "medErrors": int(inf_m["solver_errors"]),
-        "coarseCompleted": bool(inf_c["run_completed"]),
-        "coarseErrors": int(inf_c["solver_errors"]),
+        "medCompleted": med_completed,
+        "medErrors": med_errors,
+        "coarseCompleted": coarse_completed,
+        "coarseErrors": coarse_errors,
         "h1Um": h1_um,
         "h2Um": h2_um,
         "h3Um": h3_um,
@@ -2706,6 +3309,7 @@ def extract_gci_study(
         "f2Scaled": f2_sc,
         "f3Scaled": f3_sc,
         "gciFinePermille": gci_permille,
+        "gciFineAbsUmCeil": gci_abs_um_ceil,
         "formalOrderMilli": int(round(formal_order * 1000.0)),
         "status": status_str,
     }
@@ -2725,6 +3329,8 @@ def extract_gci_study(
         "observed_order_p": gci_res.get("observed_order_p"),
         "order_relative_error": gci_res.get("order_relative_error"),
         "gci_fine_pct": gci_pct,
+        "gci_fine_abs": gci_res.get("gci_fine_abs"),
+        "gci_fine_abs_um_ceil": gci_abs_um_ceil,
         "gci_status": status_str,
         "warnings": list(gci_res.get("warnings") or []),
         "files": [str(p_fine), str(p_med), str(p_coarse)],

@@ -4,8 +4,8 @@
 Runs live across all three sibling tools:
   1. MechDfX (`triad_contract.py working-clearance-cad --step ...`) directly on 3-solid OCCT STEP assemblies
      (Shield_S1, Vacuum_Vessel, Sensor_Bracket).
-  2. FEMis (`gci.py` + `clearance_evidence.py --from-solver`) directly on real CalculiX C3D8I
-     thermo-mechanical (coarse/med/fine) and modal `.dat`/`.inp` solver outputs.
+  2. FEMis (`gci.py` + `clearance_evidence.py --from-solver`) directly on real CalculiX C3D20
+     thermo-mechanical (coarse/med/fine) and C3D8I modal `.dat`/`.inp` solver outputs.
   3. EngCert (`bin/eng-cert audit --expected-charter-sha256 ... --json`) Lean 4 kernel verification
      (0 sorryAx, 0 ofReduceBool, standard axioms only) + Python oracle cross-check.
 

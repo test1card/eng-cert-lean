@@ -12,6 +12,7 @@ Closes all Red-Team STEP TCB findings:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -667,6 +668,9 @@ open(out_path, "w", encoding="utf-8").write(json.dumps(res, indent=2) + "\n")
 """
 
 
+_IN_PROCESS_STEP_CLR_CACHE: dict[str, dict[str, Any]] = {}
+
+
 def extract_step_group_clearance_um(
     step_path: str | Path,
     group_a: list[str],
@@ -676,8 +680,14 @@ def extract_step_group_clearance_um(
     cache_dir: str | Path | None = None,
     timeout_s: int = 120,
 ) -> dict[str, Any]:
-    """Triad 1.1 E1: Independently measure exact 3D B-Rep minimum clearance between `group_a` and `group_b`
-    on the live STEP file using isolated FreeCAD/OpenCASCADE (`distToShape` + `common().Volume` collision check)."""
+    """Triad 1.1 E1 + Q6: Independently measure exact 3D B-Rep minimum clearance between `group_a` and `group_b`
+    on the live STEP file using isolated FreeCAD/OpenCASCADE (`distToShape` + `common().Volume` collision check).
+
+    Security (Q6): NEVER reads or writes external `--cache-dir` files on disk (a supplier could pre-seed
+    `step_clr_*.json` with a valid self-computed checksum). Uses ONLY an in-process memory cache populated
+    exclusively by this process's own live OCCT measurements.
+    """
+    _ = cache_dir  # Explicitly ignored for §6.4 security-critical live re-verification (Q6).
     path = Path(step_path).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"STEP file not found: {path}")
@@ -700,26 +710,17 @@ def extract_step_group_clearance_um(
         ).encode("utf-8")
     ).hexdigest()[:24]
 
-    cache_file: Path | None = None
-    if cache_dir is not None:
-        cdir = Path(cache_dir)
-        cdir.mkdir(parents=True, exist_ok=True)
-        cache_file = cdir / f"step_clr_{cache_key}.json"
-        if cache_file.is_file():
-            try:
-                cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                if (
-                    isinstance(cached, dict)
-                    and cached.get("schema") == _CLEARANCE_SCHEMA_VERSION
-                    and cached.get("sha256") == file_hash
-                    and cached.get("pair") == pair_key
-                    and cached.get("vol_tol_mm3") == vol_tol_mm3
-                    and cached.get("cache_digest") == _cache_payload_digest(cached)
-                ):
-                    cached["cached"] = True
-                    return cached
-            except Exception:
-                pass
+    mem_cached = _IN_PROCESS_STEP_CLR_CACHE.get(cache_key)
+    if (
+        isinstance(mem_cached, dict)
+        and mem_cached.get("schema") == _CLEARANCE_SCHEMA_VERSION
+        and mem_cached.get("sha256") == file_hash
+        and mem_cached.get("pair") == pair_key
+        and mem_cached.get("vol_tol_mm3") == vol_tol_mm3
+    ):
+        out_cached = copy.deepcopy(mem_cached)
+        out_cached["cached"] = True
+        return out_cached
 
     freecad = shutil.which("freecadcmd") or shutil.which("FreeCADCmd")
     if not freecad:
@@ -774,8 +775,8 @@ def extract_step_group_clearance_um(
         **raw,
     }
     res["cache_digest"] = _cache_payload_digest(res)
-    if cache_file is not None and res.get("ok") is True:
-        cache_file.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    if res.get("ok") is True:
+        _IN_PROCESS_STEP_CLR_CACHE[cache_key] = copy.deepcopy(res)
     return res
 
 

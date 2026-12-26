@@ -168,6 +168,33 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "status": "pass",
     }
 
+    gci_clr = {
+        "studyId": f"gci_clr_{seed}",
+        "mode": "mode_struct",
+        "qoiKey": "clearance_closure_x_um:NSET_A:NSET_B",
+        "unitSystem": unit_sys,
+        "cadHash": cad_hash,
+        "medCadHash": cad_hash,
+        "coarseCadHash": cad_hash,
+        "fineBundleSha256": run_a["bundleSha256"],
+        "medBundleSha256": _hex64(f"med_clr_{seed}"),
+        "coarseBundleSha256": _hex64(f"coarse_clr_{seed}"),
+        "medCompleted": True,
+        "medErrors": 0,
+        "coarseCompleted": True,
+        "coarseErrors": 0,
+        "h1Um": 1000,
+        "h2Um": 2000,
+        "h3Um": 4000,
+        "f1Scaled": 484391,
+        "f2Scaled": 478976,
+        "f3Scaled": 455297,
+        "gciFinePermille": 5,
+        "gciFineAbsUmCeil": 3,
+        "formalOrderMilli": 2000,
+        "status": "pass",
+    }
+
     wc_rec = {
         "clearanceId": f"wc_{seed}",
         "cad": {
@@ -193,6 +220,11 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
             "groupA": ["Part_A"],
             "groupB": ["Part_B"],
             "analysisKind": "thermoMechanical",
+            "sourceNsetA": "NSET_A",
+            "sourceNsetB": "NSET_B",
+            "sourceMethod": "directional",
+            "sourceDirection": "+x",
+            "liveDgUm": 485,
             "dgThermalUm": 650,
             "dgMechUm": 150,
             "uNumUm": 50,
@@ -285,6 +317,11 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
                 "mode": "mode_struct",
                 "clearanceId": wc_rec["clearanceId"],
                 "solverRunId": run_a["runId"],
+                "gciStudyId": gci_clr["studyId"],
+                "nsetA": "NSET_A",
+                "nsetB": "NSET_B",
+                "closureMode": "directional",
+                "direction": "+x",
                 "expectedGroupA": ["Part_A"],
                 "expectedGroupB": ["Part_B"],
                 "gReqUm": 1000,
@@ -312,7 +349,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
             ],
         },
         "runs": [run_a, run_b],
-        "gci": [gci],
+        "gci": [gci, gci_clr],
         "rkdPackages": [rkd_pkg],
         "artifacts": [art],
         "externalChecks": [ext_chk],
@@ -434,6 +471,12 @@ def test_anti_gaming_exploits_all_blocked_v41():
             e["workingClearances"][0]["fem"].update({"analysisKind": "static", "dgThermalUm": 100}),
         )),
         ("wc_unbound_solver_sha", lambda c, e: e["workingClearances"][0]["fem"].update({"solverSha256": _hex64("other_run")})),
+        ("wc_nset_swap_without_dir_flip_q1", lambda c, e: e["workingClearances"][0]["fem"].update({"sourceNsetA": "NSET_B", "sourceNsetB": "NSET_A"})),
+        ("wc_dir_flip_without_nset_swap_q1", lambda c, e: e["workingClearances"][0]["fem"].update({"sourceDirection": "-x"})),
+        ("wc_u_num_below_live_gci_abs_q2", lambda c, e: e["workingClearances"][0]["fem"].update({"uNumUm": 2})),
+        ("wc_gci_wrong_qoi_q2", lambda c, e: e["gci"][1].update({"qoiKey": "max_disp_um"})),
+        ("wc_gci_abs_tampered_below_permille_q2", lambda c, e: e["gci"][1].update({"gciFineAbsUmCeil": 1})),
+        ("wc_dg_below_live_dg_q7", lambda c, e: e["workingClearances"][0]["fem"].update({"dgThermalUm": 0, "dgMechUm": 100})),
         ("thermal_metric_on_modal_run_blocked", lambda c, e: e["runs"][0].update({"analysisKind": "modal"})),
         ("failed_hardware_test_blocks_go", lambda c, e: c["requirements"][0].update({"experimentalStatus": "FAILED"})),
         ("collision_exceeds_allowed_vol", lambda c, e: e["cad"]["collisions"][0].update({"volumeMilliMm3": 5001})),
@@ -455,6 +498,11 @@ def test_anti_gaming_exploits_all_blocked_v41():
     ch_i2, ev_i2 = copy.deepcopy(base_ch), copy.deepcopy(base_ev)
     ev_i2["workingClearances"][0]["fem"]["uNumUm"] = 200
     _assert_lean_matches_python(ch_i2, ev_i2, expect_go=False, expect_outcome="INDETERMINATE")
+
+    # Positive control (Q1): simultaneous NSET swap + direction inversion MUST still be PROVED
+    ch_rn, ev_rn = copy.deepcopy(base_ch), copy.deepcopy(base_ev)
+    ev_rn["workingClearances"][0]["fem"].update({"sourceNsetA": "NSET_B", "sourceNsetB": "NSET_A", "sourceDirection": "-x"})
+    _assert_lean_matches_python(ch_rn, ev_rn, expect_go=True, expect_outcome="PROVED")
 
 
 def test_500_row_rkd_package_proves_without_timeout():

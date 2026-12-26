@@ -8,11 +8,30 @@
       "runId": "shield_s1_thermo",
       "mode": "cryo_4K_70K",
       "unitSystem": "SI_m_kg_s",
-      "path": "shield_s1_thermo.dat",
-      "meshManifestPath": "shield_s1_thermo_mesh_manifest.json"
+      "path": "../../examples/triad_cryo_shield_demo/fem/thermo_fine.dat",
+      "meshManifestPath": "shield_s1_thermo_fine_mesh_manifest.json"
     }
   ],
-  "gciStudies": [],
+  "gciStudies": [
+    {
+      "studyId": "shield_s1_gci",
+      "mode": "cryo_4K_70K",
+      "qoiKey": "clearance_closure_x_um:SHIELD_OUTER:VESSEL_INNER",
+      "unitSystem": "SI_m_kg_s",
+      "formalOrder": 2.0,
+      "hValuesMm": [
+        1.0,
+        2.0,
+        4.0
+      ],
+      "finePath": "../../examples/triad_cryo_shield_demo/fem/thermo_fine.dat",
+      "medPath": "../../examples/triad_cryo_shield_demo/fem/thermo_med.dat",
+      "coarsePath": "../../examples/triad_cryo_shield_demo/fem/thermo_coarse.dat",
+      "meshManifestPath": "shield_s1_thermo_fine_mesh_manifest.json",
+      "medMeshManifestPath": "shield_s1_thermo_med_mesh_manifest.json",
+      "coarseMeshManifestPath": "shield_s1_thermo_coarse_mesh_manifest.json"
+    }
+  ],
   "rkdPackages": [],
   "artifacts": [],
   "externalChecks": [],

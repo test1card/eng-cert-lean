@@ -2,7 +2,7 @@
   "schema": "working_clearance_fem.v1",
   "clearance_id": "shield_s1_to_vessel_radial",
   "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
-  "solver_sha256": "5a8f81b7b063ce841bb0964b9a5be08b0ca7d483780f35a480edfd43b977508c",
+  "solver_sha256": "f9ef2e0b91a28c34a910ed21d4908f1e93217c894961861211d863047c4fa41b",
   "mode": "cryo_4K_70K",
   "group_a": [
     "Shield_S1"
@@ -28,7 +28,7 @@
     "check_type": "working_clearance_fem",
     "revision": "Rev 1",
     "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
-    "input_sha256": "5a8f81b7b063ce841bb0964b9a5be08b0ca7d483780f35a480edfd43b977508c",
+    "input_sha256": "f9ef2e0b91a28c34a910ed21d4908f1e93217c894961861211d863047c4fa41b",
     "modes_checked": [
       "cryo_4K_70K"
     ],
@@ -46,5 +46,12 @@
     "skipped_checks": [],
     "open_limitations": [],
     "status": "QUALIFIED"
-  }
+  },
+  "source_nsets": {
+    "nset_a": "SHIELD_OUTER",
+    "nset_b": "VESSEL_INNER",
+    "method": "directional",
+    "direction": "+x"
+  },
+  "unit_system": "SI-m"
 }

@@ -99,6 +99,11 @@ inductive Requirement where
   | workingClearance    (reqId mode clearanceId solverRunId : String)
       (expectedGroupA expectedGroupB : List String)
       (gReqUm : Int) (allowedKinds : List UncertaintyKind)
+      (gciStudyId : String := "")
+      (expectedNsetA : String := "")
+      (expectedNsetB : String := "")
+      (expectedClosureMode : String := "")
+      (expectedDirection : String := "")
   | cadLowerBound       (reqId metric : String) (minVal : Int)
   | cadUpperBound       (reqId metric : String) (maxVal : Int)
   | rkdPackage          (reqId mode packageId : String) (rkdCharter : RkdCharter)
@@ -443,6 +448,55 @@ instance (rkds : List RkdEvidence) (bid : String) (ec : ExternalCheckRecord) :
       | cons a rest =>
         cases rest <;> (dsimp only; infer_instance)
 
+/-- Q1: Orientation binding for `workingClearance`:
+    - Any `computed_solver` clearance MUST pin `(expectedNsetA, expectedNsetB, expectedClosureMode)` in Charter.
+    - FEM `source_nsets` MUST match Charter orientation (or simultaneously swap NSETs with inverted direction). -/
+def WorkingClearanceOrientationBound (wc : WorkingClearanceRecord)
+    (expNsetA expNsetB expMethod expDir : String) : Prop :=
+  ((wc.fem.provDgThermal = .computedSolver ∨ wc.fem.provDgMech = .computedSolver) →
+    (expNsetA ≠ "" ∧ expNsetB ≠ "" ∧ expMethod ≠ "")) ∧
+  clearanceOrientationMatches
+    wc.fem.sourceNsetA wc.fem.sourceNsetB wc.fem.sourceMethod wc.fem.sourceDirection
+    expNsetA expNsetB expMethod expDir = true
+
+instance (wc : WorkingClearanceRecord) (ea eb em ed : String) :
+    Decidable (WorkingClearanceOrientationBound wc ea eb em ed) := by
+  unfold WorkingClearanceOrientationBound; infer_instance
+
+/-- Q2: Live 3-grid GCI binding for `workingClearance` when `uncertaintyKind = .gciBound`:
+    forbids importing a smaller `gci.py` report from another QoI or tampered `gci_fine_abs`! -/
+def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : SolverRun)
+    (wc : WorkingClearanceRecord) (gciStudyId expNsetA expNsetB expMethod expDir : String) : Prop :=
+  if wc.fem.uncertaintyKind ≠ .gciBound then True
+  else
+    gciStudyId ≠ "" ∧
+    match lookupGci p.gci gciStudyId with
+    | none   => False
+    | some g =>
+        g.mode = mode ∧
+        g.unitSystem = run.unitSystem ∧
+        g.fineBundleSha256 = run.bundleSha256 ∧
+        gciQoiMatchesClearance g.qoiKey expNsetA expNsetB expMethod expDir = true ∧
+        g.h1Um > 0 ∧
+        g.h2Um * 1000 ≥ 1300 * g.h1Um ∧
+        g.h3Um * 1000 ≥ 1300 * g.h2Um ∧
+        g.f1Scaled ≠ 0 ∧
+        (g.f2Scaled - g.f1Scaled) * (g.f3Scaled - g.f2Scaled) > 0 ∧
+        (g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um →
+          Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled)) ∧
+        g.status = .pass ∧
+        g.gciFineAbsUmCeil > 0 ∧
+        (g.gciFinePermille - 1) * Int.natAbs g.f1Scaled ≤ g.gciFineAbsUmCeil * 1000000 ∧
+        wc.fem.uNumUm ≥ Int.ofNat g.gciFineAbsUmCeil
+
+instance (p : EvidencePackage) (mode : String) (run : SolverRun) (wc : WorkingClearanceRecord)
+    (gid ea eb em ed : String) :
+    Decidable (WorkingClearanceGciBound p mode run wc gid ea eb em ed) := by
+  unfold WorkingClearanceGciBound
+  split
+  · infer_instance
+  · cases lookupGci p.gci gid <;> (dsimp only; infer_instance)
+
 /-- Evaluate one frozen Charter requirement against raw EvidencePackage (`PROVED` check). -/
 def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
   | .runParity _ mode runId metric target absTol relTol =>
@@ -541,14 +595,17 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
               im.isValid ∧
               im.uncertaintyKind ∈ allowedKinds ∧
               evalLowerBound im.toInterval limit = .proved
-  | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds =>
+  | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds
+      gciStudyId expNsetA expNsetB expClosureMode expDir =>
       match lookupWorkingClearance p.workingClearances clearanceId, lookupRun p.runs solverRunId with
       | some wc, some run =>
           WorkingClearanceSound p.cad.cadHash wc mode expA expB gReqUm allowedKinds ∧
           run.mode = mode ∧
           (wc.fem.solverSha256 = run.primaryFileSha256 ∨ wc.fem.solverSha256 = run.bundleSha256) ∧
           run.analysisKind = wc.fem.analysisKind ∧
-          (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true)
+          (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true) ∧
+          WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir ∧
+          WorkingClearanceGciBound p mode run wc gciStudyId expNsetA expNsetB expClosureMode expDir
       | _, _ => False
   | .cadLowerBound _ metric minVal =>
       match lookupMetricBounds p.cad.measurements metric with
@@ -638,7 +695,7 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
       | some r => dsimp only; cases lookupInterval r.intervals metric <;> (dsimp only; infer_instance)
-  | workingClearance _ _ cid solverRunId _ _ _ _ =>
+  | workingClearance _ _ cid solverRunId _ _ _ _ _ _ _ _ _ =>
       dsimp only [RequirementSatisfied]
       cases lookupWorkingClearance p.workingClearances cid with
       | none => dsimp only; infer_instance
@@ -691,14 +748,17 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
               im.isValid ∧
               im.uncertaintyKind ∈ allowedKinds ∧
               evalLowerBound im.toInterval limit = .indeterminate
-  | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds =>
+  | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds
+      gciStudyId expNsetA expNsetB expClosureMode expDir =>
       match lookupWorkingClearance p.workingClearances clearanceId, lookupRun p.runs solverRunId with
       | some wc, some run =>
           WorkingClearanceIndeterminate p.cad.cadHash wc mode expA expB gReqUm allowedKinds ∧
           run.mode = mode ∧
           (wc.fem.solverSha256 = run.primaryFileSha256 ∨ wc.fem.solverSha256 = run.bundleSha256) ∧
           run.analysisKind = wc.fem.analysisKind ∧
-          (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true)
+          (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true) ∧
+          WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir ∧
+          WorkingClearanceGciBound p mode run wc gciStudyId expNsetA expNsetB expClosureMode expDir
       | _, _ => False
   | _ => False
 
@@ -714,7 +774,7 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementIndet
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
       | some r => dsimp only; cases lookupInterval r.intervals metric <;> (dsimp only; infer_instance)
-  | workingClearance _ _ cid solverRunId _ _ _ _ =>
+  | workingClearance _ _ cid solverRunId _ _ _ _ _ _ _ _ _ =>
       dsimp only [RequirementIndeterminate]
       cases lookupWorkingClearance p.workingClearances cid with
       | none => dsimp only; infer_instance
@@ -854,7 +914,8 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
                 let v := evalLowerBound im.toInterval limit
                 s!"mode={r.mode}, val={im.nominal}±{im.halfWidth}, kind={im.uncertaintyKind.label}, prov={im.provenance.label}, verdict={repr v}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
       s!"[REQ/{id}] intervalLowerBound({runId}.{metric} >= {limit}, mode={mode}): {found}"
-  | .workingClearance id mode cid solverRunId expA expB gReqUm allowedKinds =>
+  | .workingClearance id mode cid solverRunId expA expB gReqUm allowedKinds
+      gciStudyId expNsetA expNsetB expClosureMode expDir =>
       let found := match lookupWorkingClearance p.workingClearances cid, lookupRun p.runs solverRunId with
         | none, _ => "working_clearance_missing"
         | some _, none => s!"solver_run_missing({solverRunId})"
@@ -862,7 +923,8 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
             let v := evalWorkingClearance wc gReqUm
             let shaBound := wc.fem.solverSha256 == run.primaryFileSha256 || wc.fem.solverSha256 == run.bundleSha256
             let partsExist := (expA ++ expB).all (hasPartVolumeKey p.cad)
-            s!"mode={wc.fem.mode}/{run.mode}, run={solverRunId}({run.analysisKind.label}), femKind={wc.fem.analysisKind.label}, shaBound={shaBound}, cadPair=({wc.cad.groupA},{wc.cad.groupB}), femPair=({wc.fem.groupA},{wc.fem.groupB}), expPair=({expA},{expB}), partsExist={partsExist}, g_work=[{wc.minUm},{wc.maxUm}]um (nom={wc.nominalUm}±{wc.fem.uNumUm}um) vs g_req={gReqUm}um, kind={wc.fem.uncertaintyKind.label}, verdict={repr v}, cadMatch={wc.cad.cadSha256 == p.cad.cadHash && wc.fem.cadSha256 == p.cad.cadHash}, femQual={wc.fem.femQualified}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
+            let orientOk := clearanceOrientationMatches wc.fem.sourceNsetA wc.fem.sourceNsetB wc.fem.sourceMethod wc.fem.sourceDirection expNsetA expNsetB expClosureMode expDir
+            s!"mode={wc.fem.mode}/{run.mode}, run={solverRunId}({run.analysisKind.label}), femKind={wc.fem.analysisKind.label}, shaBound={shaBound}, cadPair=({wc.cad.groupA},{wc.cad.groupB}), femPair=({wc.fem.groupA},{wc.fem.groupB}), expPair=({expA},{expB}), partsExist={partsExist}, orientOk={orientOk}, gciStudy={gciStudyId}, liveDg={wc.fem.liveDgUm}um, g_work=[{wc.minUm},{wc.maxUm}]um (nom={wc.nominalUm}±{wc.fem.uNumUm}um) vs g_req={gReqUm}um, kind={wc.fem.uncertaintyKind.label}, verdict={repr v}, cadMatch={wc.cad.cadSha256 == p.cad.cadHash && wc.fem.cadSha256 == p.cad.cadHash}, femQual={wc.fem.femQualified}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
       s!"[REQ/{id}] workingClearance({cid} -> {solverRunId} >= {gReqUm}um, mode={mode}): {found}"
   | .cadLowerBound id metric minVal =>
       s!"[REQ/{id}] cadLowerBound({metric} >= {minVal}): val={lookupMetric p.cad.measurements metric}"
@@ -1023,7 +1085,9 @@ theorem qualified_working_clearance_guaranteed (c : Charter) (p : EvidencePackag
     (h : QualifiedPackage c p)
     (reqId mode cid solverRunId : String) (expA expB : List String)
     (gReqUm : Int) (allowedKinds : List UncertaintyKind)
-    (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds ∈ c.requirements) :
+    (gciStudyId expNsetA expNsetB expClosureMode expDir : String)
+    (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds
+              gciStudyId expNsetA expNsetB expClosureMode expDir ∈ c.requirements) :
     ∃ wc run,
       lookupWorkingClearance p.workingClearances cid = some wc ∧
       lookupRun p.runs solverRunId = some run ∧
@@ -1062,7 +1126,9 @@ theorem qualified_working_clearance_bound_to_verified_run_and_pair (c : Charter)
     (h : QualifiedPackage c p)
     (reqId mode cid solverRunId : String) (expA expB : List String)
     (gReqUm : Int) (allowedKinds : List UncertaintyKind)
-    (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds ∈ c.requirements) :
+    (gciStudyId expNsetA expNsetB expClosureMode expDir : String)
+    (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds
+              gciStudyId expNsetA expNsetB expClosureMode expDir ∈ c.requirements) :
     ∃ wc run,
       lookupWorkingClearance p.workingClearances cid = some wc ∧
       lookupRun p.runs solverRunId = some run ∧
@@ -1085,7 +1151,7 @@ theorem qualified_working_clearance_bound_to_verified_run_and_pair (c : Charter)
     | none => rw [hwc, hrun] at hsat; exact False.elim hsat
     | some run =>
       rw [hwc, hrun] at hsat
-      rcases hsat with ⟨hSound, hMode, hSha, hAkEq, hParts⟩
+      rcases hsat with ⟨hSound, hMode, hSha, hAkEq, hParts, _, _⟩
       have hProved := working_clearance_proved_sound p.cad.cadHash wc mode expA expB gReqUm allowedKinds hSound
       rcases hProved with ⟨_, _, hPairCad, hPairFem, hAk, _⟩
       have hNeModal : run.analysisKind ≠ .modal := by
@@ -1106,6 +1172,54 @@ theorem qualified_working_clearance_bound_to_verified_run_and_pair (c : Charter)
         · rw [hst]; decide
       exact ⟨wc, run, rfl, rfl, hMode, hSha, hAkEq, hNeModal, hNeThermal, hNeBuckling, hNeUnknown,
         hPairCad, hPairFem, hParts⟩
+
+/-- Triad 1.1 §7 (Q1/Q2/Q7) universal theorem:
+    every qualified `workingClearance` satisfies Charter NSET/direction orientation (forbidding NSET-only
+    or sign-only swaps), enforces `dgThermalUm + dgMechUm ≥ liveDgUm`, and when `uncertaintyKind = .gciBound`,
+    proves `uNumUm ≥ g.gciFineAbsUmCeil > 0` from the live 3-mesh `GciRawStudy` bound to `run`! -/
+theorem qualified_working_clearance_gci_and_orientation_sound (c : Charter) (p : EvidencePackage)
+    (h : QualifiedPackage c p)
+    (reqId mode cid solverRunId : String) (expA expB : List String)
+    (gReqUm : Int) (allowedKinds : List UncertaintyKind)
+    (gciStudyId expNsetA expNsetB expClosureMode expDir : String)
+    (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds
+              gciStudyId expNsetA expNsetB expClosureMode expDir ∈ c.requirements) :
+    ∃ wc run,
+      lookupWorkingClearance p.workingClearances cid = some wc ∧
+      lookupRun p.runs solverRunId = some run ∧
+      wc.fem.dgThermalUm + wc.fem.dgMechUm ≥ wc.fem.liveDgUm ∧
+      WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir ∧
+      (wc.fem.uncertaintyKind = .gciBound →
+        ∃ g, lookupGci p.gci gciStudyId = some g ∧
+          g.fineBundleSha256 = run.bundleSha256 ∧
+          gciQoiMatchesClearance g.qoiKey expNsetA expNsetB expClosureMode expDir = true ∧
+          g.status = .pass ∧
+          g.gciFineAbsUmCeil > 0 ∧
+          wc.fem.uNumUm ≥ Int.ofNat g.gciFineAbsUmCeil) := by
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  dsimp only [RequirementSatisfied] at hsat
+  cases hwc : lookupWorkingClearance p.workingClearances cid with
+  | none => rw [hwc] at hsat; exact False.elim hsat
+  | some wc =>
+    cases hrun : lookupRun p.runs solverRunId with
+    | none => rw [hwc, hrun] at hsat; exact False.elim hsat
+    | some run =>
+      rw [hwc, hrun] at hsat
+      rcases hsat with ⟨hSound, _, _, _, _, hOrient, hGci⟩
+      have hLive : wc.fem.dgThermalUm + wc.fem.dgMechUm ≥ wc.fem.liveDgUm :=
+        hSound.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+      refine ⟨wc, run, rfl, rfl, hLive, hOrient, ?_⟩
+      intro hKind
+      unfold WorkingClearanceGciBound at hGci
+      have hNotNe : ¬ (wc.fem.uncertaintyKind ≠ .gciBound) := fun hne => hne hKind
+      rw [ite_eq_right_iff.mpr (fun h => absurd h hNotNe)] at hGci
+      rcases hGci with ⟨_, hMatch⟩
+      cases hg : lookupGci p.gci gciStudyId with
+      | none => rw [hg] at hMatch; exact False.elim hMatch
+      | some g =>
+        rw [hg] at hMatch
+        rcases hMatch with ⟨_, _, hFineSha, hQoi, _, _, _, _, _, _, hPass, hPos, _, hBound⟩
+        exact ⟨g, rfl, hFineSha, hQoi, hPass, hPos, hBound⟩
 
 /-- Triad 1.1 §2.2 anti-modal-swap theorem for thermal bounds:
     no modal or unknown solver run can satisfy a temperature upper bound (`max_temp_mK`). -/
@@ -1192,7 +1306,7 @@ theorem package_indeterminate_implies_not_qualified (c : Charter) (p : EvidenceP
         have h1 := hReqInd.2.2.2.2.2
         have h2 := hReqSat.2.2.2.2.2
         rw [h1] at h2; cases h2
-  | workingClearance _ _ cid solverRunId _ _ gReqUm _ =>
+  | workingClearance _ _ cid solverRunId _ _ gReqUm _ _ _ _ _ _ =>
     dsimp only [RequirementIndeterminate] at hReqInd
     dsimp only [RequirementSatisfied] at hReqSat
     cases hwc : lookupWorkingClearance p.workingClearances cid with

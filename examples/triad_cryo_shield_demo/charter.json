@@ -67,6 +67,11 @@
       "mode": "cryo_4K_70K",
       "clearanceId": "shield_s1_to_vessel_radial",
       "solverRunId": "thermo_fine",
+      "gciStudyId": "cryo_disp_gci",
+      "nsetA": "SHIELD_OUTER",
+      "nsetB": "VESSEL_INNER",
+      "closureMode": "directional",
+      "direction": "+x",
       "expectedGroupA": [
         "Shield_S1"
       ],

@@ -33,7 +33,7 @@ metadata:
 
 ## Locating the `eng-cert` CLI (v4.4 / Triad 1.1)
 
-Resolve `ENGCERT_ROOT` in this order (confirm `check-spec` reports `EngCert v4.4 (Triad 1.1)` and 32 universal theorems):
+Resolve `ENGCERT_ROOT` in this order (confirm `check-spec` reports `EngCert v4.4 (Triad 1.1)` and 33 universal theorems):
 1. `$ENGCERT_ROOT` if set,
 2. `/home/vladimir/projects/eng-cert-lean`.
 
@@ -126,8 +126,8 @@ python "$ENGCERT_ROOT/examples/triad_cryo_shield_demo/run_demo.py"
   - Typed `UncertaintyKind`: `interval_bound`, `gci_bound`, `sensitivity_bound`, `statistical_ci`, `empirical_spread` (never conflated!).
   - Canonical example (`T <= 70 K`): `65 ± 2` → `PROVED` (exit 0), `69 ± 2` → `INDETERMINATE` (exit 3), `74 ± 2` → `REFUTED` (exit 2).
 - `workingClearance` (covers `.physics`, cross-disciplinary `working_clearance.v1`, 3-valued):
-  `{"reqId", "type": "workingClearance", "mode", "clearanceId", "solverRunId", "expectedGroupA": ["Shield_S1"], "expectedGroupB": ["Vacuum_Vessel"], "gReqUm": 1000, "allowedUncertaintyKinds": ["gci_bound", "interval_bound"]}`
-  - Proves `g_work_min_um = g_cad_min_um - dg_mfg_um - dg_asm_um - dg_thermal_um - dg_mech_um - u_num_um >= g_req_um` with matching `cad_sha256` across CAD & FEM, symmetric part-pair match (`groupA`/`groupB`) across CAD, FEM & Charter, live STEP existence of every part in `expectedGroupA ++ expectedGroupB`, verified `SolverRun` binding (`solverSha256 == primaryFileSha256 ∨ bundleSha256` and admissible `analysisKind`), non-negative penalties, ZERO `agent_assumption`, and `QUALIFIED` FEM status.
+  `{"reqId", "type": "workingClearance", "mode", "clearanceId", "solverRunId", "gciStudyId", "nsetA", "nsetB", "closureMode", "direction", "expectedGroupA": ["Shield_S1"], "expectedGroupB": ["Vacuum_Vessel"], "gReqUm": 1000, "allowedUncertaintyKinds": ["gci_bound", "interval_bound"]}`
+  - Proves `g_work_min_um = g_cad_min_um - dg_mfg_um - dg_asm_um - dg_thermal_um - dg_mech_um - u_num_um >= g_req_um` with matching `cad_sha256` across CAD & FEM, live no-disk-cache OCCT STEP re-verification when `measured_cad`, symmetric part-pair match (`groupA`/`groupB`) across CAD, FEM & Charter, live STEP existence of every part in `expectedGroupA ++ expectedGroupB`, verified raw `SolverRun` binding (`solverSha256 == primaryFileSha256 ∨ bundleSha256`, admissible `analysisKind`, Charter-pinned `(nsetA, nsetB, closureMode, direction)` orientation, and live `dg_thermal_um + dg_mech_um >= live_dg_um`), live 3-mesh `gciStudyId` binding (`u_num_um >= gciFineAbsUmCeil > 0` for `gci_bound`), non-negative penalties, ZERO `agent_assumption`, and `QUALIFIED` FEM status.
   - Reference live demos: `cases/working_clearance_demo/` (5 states) and `examples/triad_cryo_shield_demo/` (full 3-tool CAD → FEM → Lean 4).
 - `cadLowerBound` / `cadUpperBound` (covers NO mode): `{"reqId", "type", "metric", "minVal"|"maxVal"}`
 - `rkdPackage` (covers `.rkd` / `.artifact` ONLY): `{"reqId", "type": "rkdPackage", "mode", "packageId", "rkdCharter": {...}}`

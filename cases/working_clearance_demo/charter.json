@@ -62,7 +62,12 @@
       ],
       "expectedGroupB": [
         "Vacuum_Vessel"
-      ]
+      ],
+      "gciStudyId": "shield_s1_gci",
+      "nsetA": "SHIELD_OUTER",
+      "nsetB": "VESSEL_INNER",
+      "closureMode": "directional",
+      "direction": "+x"
     }
   ]
 }

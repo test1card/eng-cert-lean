@@ -67,6 +67,7 @@ UNIVERSAL_THEOREMS = [
     "EngCert.qualified_forbids_unauthorized_cad_defects",
     "EngCert.qualified_working_clearance_guaranteed",
     "EngCert.qualified_working_clearance_bound_to_verified_run_and_pair",
+    "EngCert.qualified_working_clearance_gci_and_orientation_sound",
     "EngCert.qualified_thermal_bound_forbids_modal_or_unknown",
     "EngCert.qualified_external_check_content_verified",
     "EngCert.package_indeterminate_implies_not_qualified",

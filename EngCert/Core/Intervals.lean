@@ -281,6 +281,11 @@ structure WorkingClearanceFem where
   groupA          : List String := []
   groupB          : List String := []
   analysisKind    : AnalysisKind := .unknown
+  sourceNsetA     : String := ""
+  sourceNsetB     : String := ""
+  sourceMethod    : String := ""
+  sourceDirection : String := ""
+  liveDgUm        : Int := 0
   dgThermalUm     : Int
   dgMechUm        : Int
   uNumUm          : Int
@@ -291,6 +296,54 @@ structure WorkingClearanceFem where
   femQualified    : Bool     -- MUST be true (`QUALIFIED`); `DIAGNOSTIC` is rejected!
   envelopeValid   : Bool
   deriving Repr, DecidableEq
+
+/-- Canonical inversion of signed Cartesian axis direction (`+x <-> -x`, `+y <-> -y`, `+z <-> -z`). -/
+def invertDirection (d : String) : String :=
+  if d == "+x" then "-x"
+  else if d == "-x" then "+x"
+  else if d == "+y" then "-y"
+  else if d == "-y" then "+y"
+  else if d == "+z" then "-z"
+  else if d == "-z" then "+z"
+  else ""
+
+/-- Q1: Verify that FEM `source_nsets` orientation matches Charter's `(expA, expB, expMethod, expDir)`
+    or simultaneously swaps `(expB, expA)` with the inverted direction (for `directional` mode).
+    Swapping only NSETs without flipping direction, or flipping direction without swapping NSETs,
+    returns `false`! -/
+def clearanceOrientationMatches (sA sB sMethod sDir expA expB expMethod expDir : String) : Bool :=
+  if expA == "" && expB == "" && expMethod == "" && expDir == "" then
+    true
+  else if sA == "" || sB == "" || sMethod == "" || sA == sB then
+    false
+  else if sMethod != expMethod then
+    false
+  else if expMethod == "directional" then
+    let inv := invertDirection expDir
+    (sA == expA && sB == expB && sDir == expDir && expDir != "") ||
+    (sA == expB && sB == expA && inv != "" && sDir == inv)
+  else
+    sDir == "" && expDir == "" &&
+      ((sA == expA && sB == expB) || (sA == expB && sB == expA))
+
+/-- Q2: Verify that a GCI study's `qoiKey` matches the Charter's clearance closure target
+    (supporting both `x` and `+x` shorthand as well as simultaneously inverted `(B, A, -dir)`). -/
+def gciQoiMatchesClearance (qoiKey expA expB expMethod expDir : String) : Bool :=
+  if expA == "" && expB == "" && expMethod == "" && expDir == "" then
+    strStartsWith qoiKey "clearance_closure_"
+  else if expMethod == "directional" then
+    let axFwd := if expDir == "+x" then "x" else if expDir == "+y" then "y" else if expDir == "+z" then "z" else expDir
+    let inv := invertDirection expDir
+    let axInv := if inv == "+x" then "x" else if inv == "+y" then "y" else if inv == "+z" then "z" else inv
+    (expDir != "" &&
+      (qoiKey == "clearance_closure_" ++ expDir ++ "_um:" ++ expA ++ ":" ++ expB ||
+       qoiKey == "clearance_closure_" ++ axFwd ++ "_um:" ++ expA ++ ":" ++ expB)) ||
+    (inv != "" &&
+      (qoiKey == "clearance_closure_" ++ inv ++ "_um:" ++ expB ++ ":" ++ expA ||
+       qoiKey == "clearance_closure_" ++ axInv ++ "_um:" ++ expB ++ ":" ++ expA))
+  else
+    qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expA ++ ":" ++ expB ||
+    qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expB ++ ":" ++ expA
 
 /-- Combined cross-disciplinary working clearance evidence bound to one STEP revision. -/
 structure WorkingClearanceRecord where
@@ -344,8 +397,10 @@ def WorkingClearanceIntegrity (liveCadHash : String) (wc : WorkingClearanceRecor
   (wc.fem.analysisKind = .thermoMechanical ∨ (wc.fem.dgThermalUm = 0 ∧ wc.fem.analysisKind = .static)) ∧
   wc.cad.dgMfgUm ≥ 0 ∧
   wc.cad.dgAsmUm ≥ 0 ∧
+  wc.fem.liveDgUm ≥ 0 ∧
   wc.fem.dgThermalUm ≥ 0 ∧
   wc.fem.dgMechUm ≥ 0 ∧
+  wc.fem.dgThermalUm + wc.fem.dgMechUm ≥ wc.fem.liveDgUm ∧
   wc.fem.uNumUm ≥ 0 ∧
   (wc.fem.uncertaintyKind = .gciBound → wc.fem.uNumUm > 0) ∧
   wc.cad.provGCad.isQualified = true ∧
@@ -427,7 +482,7 @@ theorem working_clearance_proved_sound (liveCadHash : String) (wc : WorkingClear
     wc.fem.uncertaintyKind.isDeterministicBound = true ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
   rcases h with ⟨hInt, _, _, hPairCad, hPairFem, _, hAllDet, hKind, hEval⟩
-  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, hAk, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
+  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, hAk, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
   have hNe : ∀ p : ProvenanceKind, p.isQualified = true → p ≠ .agentAssumption := by
     intro p hp heq; subst heq; cases hp
   refine ⟨hCadSha.trans hFemSha.symm, hCadSha, hPairCad, hPairFem, hAk,
@@ -447,7 +502,7 @@ theorem working_clearance_refuted_sound (liveCadHash : String) (wc : WorkingClea
     (hRef : evalWorkingClearance wc gReqUm = .refuted) :
     wc.minUm ≤ wc.maxUm ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → ¬ (gTrue ≥ gReqUm)) := by
-  rcases hInt with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUNonNeg, _, _, _, _, _, _, _⟩
+  rcases hInt with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUNonNeg, _, _, _, _, _, _, _⟩
   refine ⟨?_, ?_⟩
   · unfold WorkingClearanceRecord.minUm WorkingClearanceRecord.maxUm; omega
   · intro gTrue ⟨_, hHi⟩

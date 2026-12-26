@@ -664,6 +664,9 @@ def map_triad_requirement_to_charter_req(
             out_wc["expectedGroupA"] = list(b["expectedGroupA"])
         if b.get("expectedGroupB") is not None:
             out_wc["expectedGroupB"] = list(b["expectedGroupB"])
+        for opt_k in ("gciStudyId", "nsetA", "nsetB", "closureMode", "direction"):
+            if b.get(opt_k):
+                out_wc[opt_k] = str(b[opt_k])
         return out_wc
 
     if b.get("runId"):

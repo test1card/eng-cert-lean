@@ -419,8 +419,13 @@ def test_triad10_live_mechdfx_femis_engcert_e2e(tmp_path):
     from engcert.step_extractor import sha256_file
 
     step_path = ROOT / "cases/working_clearance_demo/shield_s1_vessel.step"
-    thermo_dat = ROOT / "cases/working_clearance_demo/shield_s1_thermo.dat"
-    thermo_mm = ROOT / "cases/working_clearance_demo/shield_s1_thermo_mesh_manifest.json"
+    fem_demo_dir = ROOT / "examples/triad_cryo_shield_demo/fem"
+    thermo_dat = fem_demo_dir / "thermo_fine.dat"
+    thermo_mm = ROOT / "cases/working_clearance_demo/shield_s1_thermo_fine_mesh_manifest.json"
+    thermo_med_dat = fem_demo_dir / "thermo_med.dat"
+    thermo_med_mm = ROOT / "cases/working_clearance_demo/shield_s1_thermo_med_mesh_manifest.json"
+    thermo_coarse_dat = fem_demo_dir / "thermo_coarse.dat"
+    thermo_coarse_mm = ROOT / "cases/working_clearance_demo/shield_s1_thermo_coarse_mesh_manifest.json"
     cad_sha = sha256_file(step_path)
     sol_sha = sha256_file(thermo_dat)
 
@@ -465,6 +470,13 @@ def test_triad10_live_mechdfx_femis_engcert_e2e(tmp_path):
             uncertainty_kind="gci_bound",
             revision="Rev 1",
             qualified=qual,
+            unit_system="SI-m",
+            source_nsets={
+                "nset_a": "SHIELD_OUTER",
+                "nset_b": "VESSEL_INNER",
+                "method": "directional",
+                "direction": "+x",
+            },
         )
         fem_wc_json = tmp_path / f"fem_wc_{label}.json"
         fem_wc_json.write_text(json.dumps(fem_rec, indent=2), encoding="utf-8")
@@ -483,7 +495,22 @@ def test_triad10_live_mechdfx_femis_engcert_e2e(tmp_path):
                             "meshManifestPath": str(thermo_mm),
                         }
                     ],
-                    "gciStudies": [],
+                    "gciStudies": [
+                        {
+                            "studyId": "shield_s1_gci",
+                            "mode": "cryo_4K_70K",
+                            "qoiKey": "clearance_closure_x_um:SHIELD_OUTER:VESSEL_INNER",
+                            "unitSystem": "SI_m_kg_s",
+                            "formalOrder": 2.0,
+                            "hValuesMm": [1.0, 2.0, 4.0],
+                            "finePath": str(thermo_dat),
+                            "medPath": str(thermo_med_dat),
+                            "coarsePath": str(thermo_coarse_dat),
+                            "meshManifestPath": str(thermo_mm),
+                            "medMeshManifestPath": str(thermo_med_mm),
+                            "coarseMeshManifestPath": str(thermo_coarse_mm),
+                        }
+                    ],
                     "rkdPackages": [],
                     "artifacts": [],
                     "externalChecks": [],

@@ -373,6 +373,58 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
     return True
 
 
+def _invert_direction(d: str) -> str:
+    return {"+x": "-x", "-x": "+x", "+y": "-y", "-y": "+y", "+z": "-z", "-z": "+z"}.get(d, "")
+
+
+def _norm_dir_str(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("x", "y", "z"):
+        return f"+{s}"
+    return s
+
+
+def _clearance_orientation_matches(
+    s_a: str, s_b: str, s_method: str, s_dir: str,
+    exp_a: str, exp_b: str, exp_method: str, exp_dir: str,
+) -> bool:
+    if exp_a == "" and exp_b == "" and exp_method == "" and exp_dir == "":
+        return True
+    if not s_a or not s_b or not s_method or s_a == s_b:
+        return False
+    if s_method != exp_method:
+        return False
+    if exp_method == "directional":
+        inv = _invert_direction(exp_dir)
+        return (
+            (s_a == exp_a and s_b == exp_b and s_dir == exp_dir and exp_dir != "")
+            or (s_a == exp_b and s_b == exp_a and inv != "" and s_dir == inv)
+        )
+    return s_dir == "" and exp_dir == "" and ((s_a == exp_a and s_b == exp_b) or (s_a == exp_b and s_b == exp_a))
+
+
+def _gci_qoi_matches_clearance(qoi_key: str, exp_a: str, exp_b: str, exp_method: str, exp_dir: str) -> bool:
+    if exp_a == "" and exp_b == "" and exp_method == "" and exp_dir == "":
+        return qoi_key.startswith("clearance_closure_")
+    if exp_method == "directional":
+        ax_fwd = exp_dir[1:] if exp_dir in ("+x", "+y", "+z") else exp_dir
+        inv = _invert_direction(exp_dir)
+        ax_inv = inv[1:] if inv in ("+x", "+y", "+z") else inv
+        fwd_ok = bool(exp_dir) and qoi_key in (
+            f"clearance_closure_{exp_dir}_um:{exp_a}:{exp_b}",
+            f"clearance_closure_{ax_fwd}_um:{exp_a}:{exp_b}",
+        )
+        inv_ok = bool(inv) and qoi_key in (
+            f"clearance_closure_{inv}_um:{exp_b}:{exp_a}",
+            f"clearance_closure_{ax_inv}_um:{exp_b}:{exp_a}",
+        )
+        return fwd_ok or inv_ok
+    return qoi_key in (
+        f"clearance_closure_{exp_method}_um:{exp_a}:{exp_b}",
+        f"clearance_closure_{exp_method}_um:{exp_b}:{exp_a}",
+    )
+
+
 def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
     c = wc["cad"]
     f = wc["fem"]
@@ -382,6 +434,7 @@ def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
     f_gb = _norm_part_group(f.get("groupB"))
     f_ak = _norm_ak(f.get("analysisKind"))
     ak_ok = (f_ak == "thermoMechanical") or (f["dgThermalUm"] == 0 and f_ak == "static")
+    live_dg = int(f.get("liveDgUm", 0))
     provs = [
         _norm_prov(c["provGCad"]), _norm_prov(c["provDgMfg"]), _norm_prov(c["provDgAsm"]),
         _norm_prov(f["provDgThermal"]), _norm_prov(f["provDgMech"]), _norm_prov(f["provUNum"]),
@@ -409,8 +462,10 @@ def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
         and ak_ok
         and c["dgMfgUm"] >= 0
         and c["dgAsmUm"] >= 0
+        and live_dg >= 0
         and f["dgThermalUm"] >= 0
         and f["dgMechUm"] >= 0
+        and (f["dgThermalUm"] + f["dgMechUm"] >= live_dg)
         and f["uNumUm"] >= 0
         and (_norm_uk(f["uncertaintyKind"]) != "gciBound" or f["uNumUm"] > 0)
         and all(p != "agentAssumption" for p in provs)
@@ -549,6 +604,11 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
         kinds = [_norm_uk(k) for k in req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))]
         exp_a = _norm_part_group(req.get("expectedGroupA"))
         exp_b = _norm_part_group(req.get("expectedGroupB"))
+        gci_sid = str(req.get("gciStudyId") or "").strip()
+        exp_na = str(req.get("nsetA") or "").strip()
+        exp_nb = str(req.get("nsetB") or "").strip()
+        exp_cm = str(req.get("closureMode") or "").strip()
+        exp_dir = _norm_dir_str(req.get("direction")) if exp_cm == "directional" else ""
         if (
             wc
             and run
@@ -565,7 +625,45 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
             and all(k in _DETERMINISTIC_UNCERTAINTY_KINDS for k in kinds)
             and _norm_uk(wc["fem"]["uncertaintyKind"]) in kinds
         ):
-            return _eval_wc(wc, req["gReqUm"])
+            fem_obj = wc["fem"]
+            uses_solver = _norm_prov(fem_obj.get("provDgThermal")) == "computedSolver" or _norm_prov(fem_obj.get("provDgMech")) == "computedSolver"
+            orient_ok = (
+                (not uses_solver or (bool(exp_na) and bool(exp_nb) and bool(exp_cm)))
+                and _clearance_orientation_matches(
+                    str(fem_obj.get("sourceNsetA") or "").strip(),
+                    str(fem_obj.get("sourceNsetB") or "").strip(),
+                    str(fem_obj.get("sourceMethod") or "").strip(),
+                    _norm_dir_str(fem_obj.get("sourceDirection")),
+                    exp_na, exp_nb, exp_cm, exp_dir,
+                )
+            )
+            gci_ok = True
+            if _norm_uk(fem_obj["uncertaintyKind"]) == "gciBound":
+                g = _lookup_by_id(gcis, "studyId", gci_sid) if gci_sid else None
+                if g is None:
+                    gci_ok = False
+                else:
+                    e21 = g["f2Scaled"] - g["f1Scaled"]
+                    e32 = g["f3Scaled"] - g["f2Scaled"]
+                    abs_ceil = int(g.get("gciFineAbsUmCeil", 0))
+                    gci_ok = (
+                        g["mode"] == req["mode"]
+                        and _norm_unit(g["unitSystem"]) == _norm_unit(run["unitSystem"])
+                        and g["fineBundleSha256"] == run["bundleSha256"]
+                        and _gci_qoi_matches_clearance(str(g["qoiKey"]), exp_na, exp_nb, exp_cm, exp_dir)
+                        and g["h1Um"] > 0
+                        and g["h2Um"] * 1000 >= 1300 * g["h1Um"]
+                        and g["h3Um"] * 1000 >= 1300 * g["h2Um"]
+                        and g["f1Scaled"] != 0
+                        and (e21 * e32 > 0)
+                        and ((g["h2Um"] * g["h2Um"] > g["h1Um"] * g["h3Um"]) or (abs(e21) < abs(e32)))
+                        and str(g["status"]).lower() == "pass"
+                        and abs_ceil > 0
+                        and max(0, int(g["gciFinePermille"]) - 1) * abs(int(g["f1Scaled"])) <= abs_ceil * 1_000_000
+                        and int(fem_obj["uNumUm"]) >= abs_ceil
+                    )
+            if orient_ok and gci_ok:
+                return _eval_wc(wc, req["gReqUm"])
     elif t == "cadLowerBound":
         b = _lookup_metric_bounds(cad.get("measurements", []), req["metric"])
         if b is not None and b[0] >= req["minVal"]:
@@ -686,6 +784,9 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     for r in runs:
         ims = r.get("intervals", [])
         pf_sha = str(r.get("primaryFileSha256") or "")
+        # Q9: Reject non-boolean `hasPrestressedStaticStep` (e.g., string "false" or int 1)
+        if "hasPrestressedStaticStep" in r and not isinstance(r["hasPrestressedStaticStep"], bool):
+            errs.append(f"[FEM/INTEGRITY] {r['runId']} invalid non-bool hasPrestressedStaticStep")
         if not (
             r["cadHash"] == cad_hash
             and is_valid_sha256_hex(r["bundleSha256"])
