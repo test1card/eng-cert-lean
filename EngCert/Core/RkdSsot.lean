@@ -198,6 +198,16 @@ inductive CadModelingStatus where
   | reference
   deriving Repr, DecidableEq
 
+/-- Canonical BOM quantity representation (Triad 1.0 §4.2):
+    - `discrete`: exact integer count (mandatory `>= 1` for `modeled` CAD parts)
+    - `continuousMilli`: fractional quantity scaled by 1000 (`consumable` / `reference` ONLY)
+    - `asRequired`: `"AR"` (`consumable` / `reference` ONLY; requires non-empty `uom` or `notes`) -/
+inductive QtyKind where
+  | discrete
+  | continuousMilli
+  | asRequired
+  deriving Repr, DecidableEq
+
 structure CadPartRow where
   partNumber : String
   qty        : Nat
@@ -206,18 +216,21 @@ structure CadPartRow where
   deriving Repr, DecidableEq
 
 structure BomRow where
-  partNumber : String
-  balloon    : String
-  qty        : Nat
-  massEachMg : Nat
-  material   : String
-  cadStatus  : CadModelingStatus
+  partNumber      : String
+  balloon         : String
+  qty             : Nat
+  qtyKind         : QtyKind := .discrete
+  arJustification : String := ""
+  massEachMg      : Nat
+  material        : String
+  cadStatus       : CadModelingStatus
   deriving Repr, DecidableEq
 
 structure CalloutRow where
   balloon    : String
   partNumber : String
   qty        : Nat
+  qtyKind    : QtyKind := .discrete
   material   : String
   deriving Repr, DecidableEq
 
@@ -255,16 +268,33 @@ structure RkdEvidence where
   citedStandards      : List String
   deriving Repr, DecidableEq
 
-/-! ### Exact integer mass rollups -/
+/-! ### Exact integer mass rollups (micro-grams = 0.001 mg, zero per-row truncation!) & QtyKind validity -/
+
+def bomRowMassMicroG (r : BomRow) : Nat :=
+  match r.qtyKind with
+  | .discrete        => r.qty * r.massEachMg * 1000
+  | .continuousMilli => r.qty * r.massEachMg
+  | .asRequired      => r.massEachMg * 1000
+
+def hasNonBlankChar (s : String) : Bool :=
+  s.toList.any (fun c => c != ' ' && c != '\t' && c != '\n' && c != '\r')
+
+def bomRowQtyValid (r : BomRow) : Bool :=
+  match r.cadStatus, r.qtyKind with
+  | .modeled, .discrete        => decide (r.qty ≥ 1)
+  | .modeled, _                => false
+  | _,        .discrete        => decide (r.qty ≥ 1)
+  | _,        .continuousMilli => decide (r.qty > 0)
+  | _,        .asRequired      => (r.qty == 0) && (hasNonBlankChar r.arJustification || decide (r.massEachMg > 0))
 
 def cadTotalMassMg (rows : List CadPartRow) : Nat :=
   rows.foldl (fun acc r => acc + r.qty * r.massEachMg) 0
 
-def bomTotalMassMg (rows : List BomRow) : Nat :=
-  rows.foldl (fun acc r => acc + r.qty * r.massEachMg) 0
+def bomTotalMassMicroG (rows : List BomRow) : Nat :=
+  rows.foldl (fun acc r => acc + bomRowMassMicroG r) 0
 
-def bomModeledMassMg (rows : List BomRow) : Nat :=
-  rows.foldl (fun acc r => if r.cadStatus == .modeled then acc + r.qty * r.massEachMg else acc) 0
+def bomModeledMassMicroG (rows : List BomRow) : Nat :=
+  rows.foldl (fun acc r => if r.cadStatus == .modeled then acc + bomRowMassMicroG r else acc) 0
 
 /-! ### O(n * L) certified boolean checkers -/
 
@@ -278,6 +308,8 @@ def cadBomAligned : List CadPartRow → List BomRow → Bool
   | c :: cs, b :: bs =>
       (c.partNumber == b.partNumber) &&
       (b.cadStatus == .modeled) &&
+      (b.qtyKind == .discrete) &&
+      decide (b.qty ≥ 1) &&
       (c.qty == b.qty) &&
       (c.massEachMg == b.massEachMg) &&
       (c.material == b.material) &&
@@ -290,6 +322,7 @@ def bomCalloutsAligned (reqMat : Bool) : List BomRow → List CalloutRow → Boo
       (b.balloon == c.balloon) &&
       (b.partNumber == c.partNumber) &&
       (b.qty == c.qty) &&
+      (b.qtyKind == c.qtyKind) &&
       -- P0-F fix: when requireMaterialOnDraws=true, FORBID empty-string "" == "" materials!
       (!reqMat || (b.material != "" && b.material == c.material)) &&
       bomCalloutsAligned reqMat bs cs
@@ -341,6 +374,7 @@ def rkdCheckBool (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : 
   (!pkg.sourceDigests.isEmpty) &&
   pkg.sourceDigests.all sourceDigestOk &&
   (!pkg.bomItems.isEmpty) &&
+  pkg.bomItems.all bomRowQtyValid &&
   isStrictlySorted bomPns &&
   StrTrie.allUnique bomBalloons &&
   cadBomAligned pkg.cadParts modeledBom &&
@@ -349,8 +383,8 @@ def rkdCheckBool (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : 
   isStrictlySorted schDesigs &&
   desigsAligned pkg.schematicDesigs pkg.bomDesigs &&
   allDesigsInBom bomPns pkg.schematicDesigs &&
-  relWithinBool (bomTotalMassMg pkg.bomItems) pkg.declaredTotalMassMg rc.massRollupTolPermille &&
-  relWithinBool (bomModeledMassMg pkg.bomItems) (cadTotalMassMg pkg.cadParts) rc.massRollupTolPermille &&
+  relWithinBool (bomTotalMassMicroG pkg.bomItems) (pkg.declaredTotalMassMg * 1000) rc.massRollupTolPermille &&
+  relWithinBool (bomModeledMassMicroG pkg.bomItems) (cadTotalMassMg pkg.cadParts * 1000) rc.massRollupTolPermille &&
   standardsAllowed rc.requireStandardsChecked rc.allowedStandards pkg.citedStandards
 
 def RkdPackageSound (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : Prop :=
@@ -381,20 +415,23 @@ def diagnoseRkd (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : L
   let e11 := if isStrictlySorted schDesigs then [] else [s!"[RKD/{pkg.packageId}] Schematic designators not strictly sorted / contain duplicates"]
   let e12 := if desigsAligned pkg.schematicDesigs pkg.bomDesigs then [] else [s!"[RKD/{pkg.packageId}] Schematic <-> BOM designators mismatch"]
   let e13 := if allDesigsInBom bomPns pkg.schematicDesigs then [] else [s!"[RKD/{pkg.packageId}] Schematic designator references part absent from BOM"]
-  let e14 := if relWithinBool (bomTotalMassMg pkg.bomItems) pkg.declaredTotalMassMg rc.massRollupTolPermille then []
-    else [s!"[RKD/{pkg.packageId}] BOM total mass {bomTotalMassMg pkg.bomItems}mg vs declared {pkg.declaredTotalMassMg}mg exceeds {rc.massRollupTolPermille}‰"]
-  let e15 := if relWithinBool (bomModeledMassMg pkg.bomItems) (cadTotalMassMg pkg.cadParts) rc.massRollupTolPermille then []
-    else [s!"[RKD/{pkg.packageId}] Modeled BOM mass {bomModeledMassMg pkg.bomItems}mg vs CAD mass {cadTotalMassMg pkg.cadParts}mg exceeds {rc.massRollupTolPermille}‰"]
+  let e14 := if relWithinBool (bomTotalMassMicroG pkg.bomItems) (pkg.declaredTotalMassMg * 1000) rc.massRollupTolPermille then []
+    else [s!"[RKD/{pkg.packageId}] BOM total mass {bomTotalMassMicroG pkg.bomItems}ug vs declared {pkg.declaredTotalMassMg * 1000}ug exceeds {rc.massRollupTolPermille}‰"]
+  let e15 := if relWithinBool (bomModeledMassMicroG pkg.bomItems) (cadTotalMassMg pkg.cadParts * 1000) rc.massRollupTolPermille then []
+    else [s!"[RKD/{pkg.packageId}] Modeled BOM mass {bomModeledMassMicroG pkg.bomItems}ug vs CAD mass {cadTotalMassMg pkg.cadParts * 1000}ug exceeds {rc.massRollupTolPermille}‰"]
   let e16 := if standardsAllowed rc.requireStandardsChecked rc.allowedStandards pkg.citedStandards then []
     else [s!"[RKD/{pkg.packageId}] Standards check failed (missing whitelist/citations or standard outside Charter.allowedStandards)"]
-  e1 ++ e2 ++ e3 ++ e4 ++ e5 ++ e6 ++ e7 ++ e8 ++ e9 ++ e10 ++ e11 ++ e12 ++ e13 ++ e14 ++ e15 ++ e16
+  let e17 := pkg.bomItems.filterMap fun b =>
+    if bomRowQtyValid b then none
+    else some s!"[RKD/{pkg.packageId}] Invalid qty/qtyKind for part '{b.partNumber}' (status={repr b.cadStatus}, qtyKind={repr b.qtyKind}, qty={b.qty}, arJustification='{b.arJustification}')"
+  e1 ++ e2 ++ e3 ++ e4 ++ e5 ++ e6 ++ e7 ++ e8 ++ e9 ++ e10 ++ e11 ++ e12 ++ e13 ++ e14 ++ e15 ++ e16 ++ e17
 
 /-! ### Universal RKD meta-theorems (proved once for ALL possible RKD packages) -/
 
 private theorem cadBomAligned_mem_left :
     ∀ (cs : List CadPartRow) (bs : List BomRow),
       cadBomAligned cs bs = true →
-      ∀ c ∈ cs, ∃ b ∈ bs, b.partNumber = c.partNumber ∧ b.cadStatus = .modeled ∧ b.qty = c.qty ∧ b.massEachMg = c.massEachMg := by
+      ∀ c ∈ cs, ∃ b ∈ bs, b.partNumber = c.partNumber ∧ b.cadStatus = .modeled ∧ b.qtyKind = .discrete ∧ b.qty ≥ 1 ∧ b.qty = c.qty ∧ b.massEachMg = c.massEachMg := by
   intro cs
   induction cs with
   | nil => intro _ _ _ hc; cases hc
@@ -403,11 +440,11 @@ private theorem cadBomAligned_mem_left :
     cases bs with
     | nil => simp [cadBomAligned] at h
     | cons b bs =>
-      simp only [cadBomAligned, Bool.and_eq_true, beq_iff_eq] at h
-      rcases h with ⟨⟨⟨⟨⟨hpn, hst⟩, hqty⟩, hmass⟩, _⟩, htail⟩
+      simp only [cadBomAligned, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+      rcases h with ⟨⟨⟨⟨⟨⟨⟨hpn, hst⟩, hqk⟩, hge1⟩, hqty⟩, hmass⟩, _⟩, htail⟩
       intro x hx
       cases hx with
-      | head => exact ⟨b, List.Mem.head bs, hpn.symm, hst, hqty.symm, hmass.symm⟩
+      | head => exact ⟨b, List.Mem.head bs, hpn.symm, hst, hqk, hge1, hqty.symm, hmass.symm⟩
       | tail _ hmem =>
         have ⟨b', hb', rest⟩ := ih bs htail x hmem
         exact ⟨b', List.Mem.tail b hb', rest⟩
@@ -415,7 +452,7 @@ private theorem cadBomAligned_mem_left :
 private theorem bomCalloutsAligned_mem_right (reqMat : Bool) :
     ∀ (bs : List BomRow) (cs : List CalloutRow),
       bomCalloutsAligned reqMat bs cs = true →
-      ∀ c ∈ cs, ∃ b ∈ bs, b.balloon = c.balloon ∧ b.partNumber = c.partNumber ∧ b.qty = c.qty := by
+      ∀ c ∈ cs, ∃ b ∈ bs, b.balloon = c.balloon ∧ b.partNumber = c.partNumber ∧ b.qty = c.qty ∧ b.qtyKind = c.qtyKind := by
   intro bs
   induction bs with
   | nil =>
@@ -429,10 +466,10 @@ private theorem bomCalloutsAligned_mem_right (reqMat : Bool) :
     | nil => simp [bomCalloutsAligned] at h
     | cons c cs =>
       simp only [bomCalloutsAligned, Bool.and_eq_true, beq_iff_eq] at h
-      rcases h with ⟨⟨⟨⟨hbal, hpn⟩, hqty⟩, _⟩, htail⟩
+      rcases h with ⟨⟨⟨⟨⟨hbal, hpn⟩, hqty⟩, hqk⟩, _⟩, htail⟩
       intro x hx
       cases hx with
-      | head => exact ⟨b, List.Mem.head bs, hbal, hpn, hqty⟩
+      | head => exact ⟨b, List.Mem.head bs, hbal, hpn, hqty, hqk⟩
       | tail _ hmem =>
         have ⟨b', hb', rest⟩ := ih cs htail x hmem
         exact ⟨b', List.Mem.tail b hb', rest⟩
@@ -458,10 +495,10 @@ private theorem desigsAligned_mem_left :
         have ⟨b', hb', rest⟩ := ih bs htail x hmem
         exact ⟨b', List.Mem.tail b hb', rest⟩
 
-/-- Every modeled CAD part in a qualified RKD package appears in the BOM with identical qty & mass. -/
+/-- Every modeled CAD part in a qualified RKD package appears in the BOM with identical discrete qty (>=1) & mass. -/
 theorem rkd_cad_bom_qty_parity (rc : RkdCharter) (h : String) (pkg : RkdEvidence)
     (hs : RkdPackageSound rc h pkg) (c : CadPartRow) (hc : c ∈ pkg.cadParts) :
-    ∃ b ∈ pkg.bomItems, b.partNumber = c.partNumber ∧ b.cadStatus = .modeled ∧ b.qty = c.qty ∧ b.massEachMg = c.massEachMg := by
+    ∃ b ∈ pkg.bomItems, b.partNumber = c.partNumber ∧ b.cadStatus = .modeled ∧ b.qtyKind = .discrete ∧ b.qty ≥ 1 ∧ b.qty = c.qty ∧ b.massEachMg = c.massEachMg := by
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
   have halign : cadBomAligned pkg.cadParts (pkg.bomItems.filter (fun b => b.cadStatus == .modeled)) = true :=
@@ -469,13 +506,31 @@ theorem rkd_cad_bom_qty_parity (rc : RkdCharter) (h : String) (pkg : RkdEvidence
   have ⟨b, hb_filt, rest⟩ := cadBomAligned_mem_left _ _ halign c hc
   exact ⟨b, (List.mem_filter.mp hb_filt).1, rest⟩
 
-/-- No ghost balloon can appear on any drawing in a qualified RKD package. -/
+/-- No ghost balloon can appear on any drawing in a qualified RKD package (with matching QtyKind). -/
 theorem rkd_no_ghost_callout (rc : RkdCharter) (h : String) (pkg : RkdEvidence)
     (hs : RkdPackageSound rc h pkg) (c : CalloutRow) (hc : c ∈ pkg.drawingCallouts) :
-    ∃ b ∈ pkg.bomItems, b.balloon = c.balloon ∧ b.partNumber = c.partNumber ∧ b.qty = c.qty := by
+    ∃ b ∈ pkg.bomItems, b.balloon = c.balloon ∧ b.partNumber = c.partNumber ∧ b.qty = c.qty ∧ b.qtyKind = c.qtyKind := by
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
   exact bomCalloutsAligned_mem_right rc.requireMaterialOnDraws pkg.bomItems pkg.drawingCallouts hs.1.1.1.1.1.1.1.2 c hc
+
+/-- Universal QtyKind discipline: modeled BOM rows are strictly discrete (>= 1),
+    and every `asRequired` ("AR") row is non-modeled and explicitly justified in-kernel
+    (non-blank `arJustification` string or positive explicit mass allowance `massEachMg > 0`). -/
+theorem rkd_qty_kind_discipline (rc : RkdCharter) (h : String) (pkg : RkdEvidence)
+    (hs : RkdPackageSound rc h pkg) (b : BomRow) (hb : b ∈ pkg.bomItems) :
+    (b.cadStatus = .modeled → b.qtyKind = .discrete ∧ b.qty ≥ 1) ∧
+    (b.qtyKind = .asRequired → b.cadStatus ≠ .modeled ∧ (hasNonBlankChar b.arJustification = true ∨ b.massEachMg > 0)) := by
+  unfold RkdPackageSound rkdCheckBool at hs
+  simp only [Bool.and_eq_true] at hs
+  have hall : pkg.bomItems.all bomRowQtyValid = true :=
+    hs.1.1.1.1.1.1.1.1.1.1.1.2
+  have hv := List.all_eq_true.mp hall b hb
+  unfold bomRowQtyValid at hv
+  cases hst : b.cadStatus <;> cases hqk : b.qtyKind <;> simp [hst, hqk] at hv ⊢
+  · exact hv
+  · exact hv.2
+  · exact hv.2
 
 /-- Every E3/E4 schematic designator maps to a matching BOM designator and an existing BOM part. -/
 theorem rkd_schematic_designators_closed (rc : RkdCharter) (h : String) (pkg : RkdEvidence)
@@ -506,7 +561,7 @@ theorem rkd_all_source_digests_verified (rc : RkdCharter) (h : String) (pkg : Rk
     isValidSha256Hex s.expectedSha256 = true ∧ s.expectedSha256 = s.actualSha256 := by
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
-  have hall := List.all_eq_true.mp hs.1.1.1.1.1.1.1.1.1.1.1.1.2 s hmem
+  have hall := List.all_eq_true.mp hs.1.1.1.1.1.1.1.1.1.1.1.1.1.2 s hmem
   unfold sourceDigestOk at hall
   simp only [Bool.and_eq_true, beq_iff_eq] at hall
   exact hall

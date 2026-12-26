@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bridge.python_gate import check_package
+from bridge.python_gate import check_package, check_package_outcome
 from engcert.pipeline import verify_package
 
 
@@ -58,6 +58,15 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
             {"key": "disp_um", "value": disp_val},
             {"key": "mesh_mass_g", "value": exact_mass_g},
             {"key": "heat_net_mW", "value": 4},
+        ],
+        "intervals": [
+            {
+                "metric": "temp_max_K",
+                "nominal": 65,
+                "halfWidth": 2,
+                "uncertaintyKind": "gciBound",
+                "provenance": "computedSolver",
+            }
         ],
     }
     run_b = {
@@ -139,12 +148,51 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
     ext_chk = {
         "checkId": f"mechdfx_ssot_{seed}",
         "ownerTool": "mechdfx",
-        "toolVersion": "0.4.0",
-        "scope": "cad_bom_drawings_ssot",
+        "toolVersion": "0.5.0",
+        "scope": "ssot_bom",
+        "revision": "Rev 1",
         "inputSha256": _hex64(f"in_{seed}"),
         "reportSha256": _hex64(f"rep_{seed}"),
         "cadHash": cad_hash,
+        "modesChecked": ["mode_rkd"],
+        "checkedItems": ["cad_bom_qty", "mass_rollup"],
+        "skippedChecks": [],
+        "openLimitations": [],
+        "envelopeStatusOk": True,
+        "hasAgentAssumption": False,
         "status": "pass",
+    }
+
+    wc_rec = {
+        "clearanceId": f"wc_{seed}",
+        "cad": {
+            "clearanceId": f"wc_{seed}",
+            "cadSha256": cad_hash,
+            "reportSha256": _hex64(f"wccad_{seed}"),
+            "gCadMinUm": 2500,
+            "dgMfgUm": 350,
+            "dgAsmUm": 250,
+            "provGCad": "measuredCad",
+            "provDgMfg": "extractedDrawing",
+            "provDgAsm": "confirmedEngineer",
+            "envelopeValid": True,
+        },
+        "fem": {
+            "clearanceId": f"wc_{seed}",
+            "cadSha256": cad_hash,
+            "solverSha256": _hex64(f"wcsol_{seed}"),
+            "reportSha256": _hex64(f"wcfem_{seed}"),
+            "mode": "mode_struct",
+            "dgThermalUm": 650,
+            "dgMechUm": 150,
+            "uNumUm": 50,
+            "uncertaintyKind": "gciBound",
+            "provDgThermal": "computedSolver",
+            "provDgMech": "computedSolver",
+            "provUNum": "computedSolver",
+            "femQualified": True,
+            "envelopeValid": True,
+        },
     }
 
     charter = {
@@ -207,8 +255,27 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
                 "mode": "mode_rkd",
                 "checkId": ext_chk["checkId"],
                 "expectedOwner": "mechdfx",
-                "expectedScope": "cad_bom_drawings_ssot",
+                "expectedScope": "ssot_bom",
                 "allowWarn": False,
+                "requiredItems": ["cad_bom_qty"],
+                "allowedSkipped": [],
+            },
+            {
+                "reqId": "Q11_interval_temp",
+                "type": "intervalUpperBound",
+                "mode": "mode_struct",
+                "runId": run_a["runId"],
+                "metric": "temp_max_K",
+                "limit": 70,
+                "allowedUncertaintyKinds": ["gci_bound", "interval_bound"],
+            },
+            {
+                "reqId": "Q12_working_clearance",
+                "type": "workingClearance",
+                "mode": "mode_struct",
+                "clearanceId": wc_rec["clearanceId"],
+                "gReqUm": 1000,
+                "allowedUncertaintyKinds": ["gci_bound", "interval_bound"],
             },
         ],
     }
@@ -236,17 +303,26 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "rkdPackages": [rkd_pkg],
         "artifacts": [art],
         "externalChecks": [ext_chk],
+        "workingClearances": [wc_rec],
     }
     return charter, evidence
 
 
-def _assert_lean_matches_python(charter: dict[str, Any], evidence: dict[str, Any], expect_go: bool) -> dict[str, Any]:
-    py_errs = check_package(charter, evidence)
+def _assert_lean_matches_python(
+    charter: dict[str, Any],
+    evidence: dict[str, Any],
+    expect_go: bool,
+    *,
+    expect_outcome: str | None = None,
+) -> dict[str, Any]:
+    py_outcome, py_errs = check_package_outcome(charter, evidence)
     lean_rep = verify_package(charter, evidence)
     assert lean_rep["kernel_verified"] is True, f"Kernel failed to prove/refute: {lean_rep}"
-    assert (lean_rep["verdict"] == "GO") == (len(py_errs) == 0), (
-        f"Oracle mismatch! Lean={lean_rep['verdict']} ({lean_rep['open_obligations']}), Python={py_errs}"
+    assert lean_rep["outcome"] == py_outcome, (
+        f"3-valued oracle mismatch! Lean={lean_rep['outcome']} ({lean_rep['open_obligations']}), Python={py_outcome} ({py_errs})"
     )
+    if expect_outcome is not None:
+        assert lean_rep["outcome"] == expect_outcome, f"Expected {expect_outcome}, got {lean_rep}"
     if expect_go:
         assert lean_rep["verdict"] == "GO", f"Expected GO, got {lean_rep}"
         assert lean_rep["open_obligations"] == []
@@ -306,7 +382,26 @@ def test_anti_gaming_exploits_all_blocked_v41():
         ("ext_check_warn_blocked", lambda c, e: e["externalChecks"][0].update({"status": "warn"})),
         ("ext_check_inconclusive", lambda c, e: e["externalChecks"][0].update({"status": "inconclusive"})),
         ("ext_check_wrong_owner", lambda c, e: e["externalChecks"][0].update({"ownerTool": "other_tool"})),
+        ("ext_check_spoofed_scope_dfm", lambda c, e: e["externalChecks"][0].update({"scope": "dfm_inspection"})),
+        ("ext_check_skipped_checks", lambda c, e: e["externalChecks"][0].update({"skippedChecks": ["cad_bom_qty"]})),
+        ("ext_check_agent_assumption", lambda c, e: e["externalChecks"][0].update({"hasAgentAssumption": True})),
+        ("ext_check_envelope_mismatch", lambda c, e: e["externalChecks"][0].update({"envelopeStatusOk": False})),
+        ("ext_check_diagnostic_blocked", lambda c, e: e["externalChecks"][0].update({"status": "diagnostic"})),
         ("ext_check_stale_cad_hash", lambda c, e: e["externalChecks"][0].update({"cadHash": _hex64("stale_ext")})),
+        ("interval_refuted_74_pm_2", lambda c, e: e["runs"][0]["intervals"][0].update({"nominal": 74})),
+        ("interval_wrong_uncertainty_kind", lambda c, e: e["runs"][0]["intervals"][0].update({"uncertaintyKind": "statisticalCi"})),
+        ("interval_agent_assumption", lambda c, e: e["runs"][0]["intervals"][0].update({"provenance": "agentAssumption"})),
+        ("wc_refuted_gap_violated", lambda c, e: e["workingClearances"][0]["fem"].update({"dgThermalUm": 1000})),
+        ("wc_agent_assumption", lambda c, e: e["workingClearances"][0]["cad"].update({"provDgAsm": "agentAssumption"})),
+        ("wc_cad_sha_mismatch", lambda c, e: e["workingClearances"][0]["fem"].update({"cadSha256": _hex64("wrong_cad")})),
+        ("wc_negative_penalty", lambda c, e: e["workingClearances"][0]["fem"].update({"dgThermalUm": -10})),
+        ("wc_diagnostic_fem", lambda c, e: e["workingClearances"][0]["fem"].update({"femQualified": False})),
+        ("rkd_modeled_as_required_blocked", lambda c, e: e["rkdPackages"][0]["bomItems"][0].update({"qtyKind": "asRequired", "qty": 0, "arJustification": "uom=ml"})),
+        ("ext_check_mode_mismatch", lambda c, e: e["externalChecks"][0].update({"modesChecked": ["wrong_mode"]})),
+        ("wc_statistical_ci_forbidden_even_if_listed", lambda c, e: (
+            c["requirements"][12].update({"allowedUncertaintyKinds": ["statistical_ci"]}),
+            e["workingClearances"][0]["fem"].update({"uncertaintyKind": "statisticalCi"}),
+        )),
         ("collision_exceeds_allowed_vol", lambda c, e: e["cad"]["collisions"][0].update({"volumeMilliMm3": 5001})),
         ("cross_solver_same_solver", lambda c, e: e["runs"][1].update({"solver": e["runs"][0]["solver"]})),
     ]
@@ -315,8 +410,17 @@ def test_anti_gaming_exploits_all_blocked_v41():
         ch = copy.deepcopy(base_ch)
         ev = copy.deepcopy(base_ev)
         mutate(ch, ev)
-        rep = _assert_lean_matches_python(ch, ev, expect_go=False)
+        rep = _assert_lean_matches_python(ch, ev, expect_go=False, expect_outcome="REFUTED")
         assert rep["open_obligations"], f"Exploit {name} returned empty diagnostics!"
+
+    # Explicit 3-valued INDETERMINATE checks (69 ± 2 <= 70 and coarse-mesh working clearance u_num=200)
+    ch_i1, ev_i1 = copy.deepcopy(base_ch), copy.deepcopy(base_ev)
+    ev_i1["runs"][0]["intervals"][0]["nominal"] = 69
+    _assert_lean_matches_python(ch_i1, ev_i1, expect_go=False, expect_outcome="INDETERMINATE")
+
+    ch_i2, ev_i2 = copy.deepcopy(base_ch), copy.deepcopy(base_ev)
+    ev_i2["workingClearances"][0]["fem"]["uNumUm"] = 200
+    _assert_lean_matches_python(ch_i2, ev_i2, expect_go=False, expect_outcome="INDETERMINATE")
 
 
 def test_500_row_rkd_package_proves_without_timeout():

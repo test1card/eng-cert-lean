@@ -1,0 +1,34 @@
+{
+  "schema": "working_clearance_cad.v1",
+  "clearance_id": "shield_s1_to_vessel_radial",
+  "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
+  "g_cad_min_um": 2500,
+  "dg_mfg_um": 350,
+  "dg_asm_um": 250,
+  "provenance": {
+    "g_cad_min_um": "measured_cad",
+    "dg_mfg_um": "extracted_drawing",
+    "dg_asm_um": "agent_assumption"
+  },
+  "status": "PASS",
+  "triad_envelope": {
+    "schema": "triad_envelope.v1",
+    "tool": "mechdfx",
+    "tool_version": "0.5.0",
+    "check_type": "working_clearance_cad",
+    "revision": "Rev 1",
+    "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
+    "input_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
+    "modes_checked": [
+      "ambient_20C"
+    ],
+    "checked_items": [
+      "g_cad_min_um",
+      "dg_mfg_um",
+      "dg_asm_um"
+    ],
+    "skipped_checks": [],
+    "open_limitations": [],
+    "status": "PASS"
+  }
+}

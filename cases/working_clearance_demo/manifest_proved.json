@@ -1,0 +1,18 @@
+{
+  "revision": "Rev 1 (PROVED: g_work=[1050,1150]um >= 1000um)",
+  "geometry": {
+    "stepPath": "shield_s1_vessel.step"
+  },
+  "runs": [],
+  "gciStudies": [],
+  "rkdPackages": [],
+  "artifacts": [],
+  "externalChecks": [],
+  "workingClearances": [
+    {
+      "clearanceId": "shield_s1_to_vessel_radial",
+      "cadReportPath": "cad_clearance_ok.json",
+      "femReportPath": "fem_clearance_proved.json"
+    }
+  ]
+}

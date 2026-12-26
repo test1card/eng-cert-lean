@@ -1,0 +1,428 @@
+/-
+  EngCert.Core.Intervals — Certified 3-valued interval qualification, typed uncertainty,
+  provenance guards, and cross-disciplinary Working Clearance proof (`working_clearance.v1`).
+
+  Triad 1.0 guarantees (0 sorryAx, 0 ofReduceBool, zero Mathlib):
+    1. Explicit `UncertaintyKind` enum (`intervalBound | gciBound | sensitivityBound |
+       statisticalCi | empiricalSpread`) — distinct uncertainty semantics are NEVER conflated.
+    2. Explicit `ProvenanceKind` enum matching Triad 1.0 §2 — `agentAssumption` can NEVER
+       pass a qualification gate.
+    3. Exact 3-valued `IntervalVerdict` (`proved | indeterminate | refuted`) with universal
+       soundness & straddling theorems for upper/lower bounds and interval arithmetic.
+    4. Cross-disciplinary `working_clearance.v1` proof combining `MechDfX` CAD/tolerance stack
+       and `FEMis` thermal/mechanical deformation + numerical uncertainty in exact micrometers:
+         g_work_min_um = g_cad_min_um - dg_mfg_um - dg_asm_um - dg_thermal_um - dg_mech_um - u_num_um
+         g_work_max_um = g_cad_min_um - dg_mfg_um - dg_asm_um - dg_thermal_um - dg_mech_um + u_num_um
+       enforcing matching `cad_sha256`, non-negative penalties, no `agent_assumption`,
+       `QUALIFIED` FEM status, and Charter-whitelisted `UncertaintyKind`.
+-/
+import EngCert.Core.Physics
+
+namespace EngCert.Core
+
+/-- Canonical uncertainty semantics (Triad 1.0 §7 / §8). Never auto-equated across kinds. -/
+inductive UncertaintyKind where
+  | intervalBound
+  | gciBound
+  | sensitivityBound
+  | statisticalCi
+  | empiricalSpread
+  deriving Repr, DecidableEq
+
+def UncertaintyKind.label : UncertaintyKind → String
+  | .intervalBound    => "interval_bound"
+  | .gciBound         => "gci_bound"
+  | .sensitivityBound => "sensitivity_bound"
+  | .statisticalCi    => "statistical_ci"
+  | .empiricalSpread  => "empirical_spread"
+
+/-- Deterministic numerical/guaranteed bounds vs statistical/empirical spreads. -/
+def UncertaintyKind.isDeterministicBound : UncertaintyKind → Bool
+  | .intervalBound    => true
+  | .gciBound         => true
+  | .sensitivityBound => true
+  | .statisticalCi    => false
+  | .empiricalSpread  => false
+
+/-- Canonical parameter provenance (Triad 1.0 §2). -/
+inductive ProvenanceKind where
+  | measuredCad
+  | extractedDrawing
+  | catalogDatasheet
+  | computedSolver
+  | confirmedEngineer
+  | agentAssumption
+  deriving Repr, DecidableEq
+
+def ProvenanceKind.label : ProvenanceKind → String
+  | .measuredCad       => "measured_cad"
+  | .extractedDrawing  => "extracted_drawing"
+  | .catalogDatasheet  => "catalog_datasheet"
+  | .computedSolver    => "computed_solver"
+  | .confirmedEngineer => "confirmed_engineer"
+  | .agentAssumption   => "agent_assumption"
+
+/-- `agent_assumption` can NEVER pass qualification without explicit engineer confirmation. -/
+def ProvenanceKind.isQualified : ProvenanceKind → Bool
+  | .agentAssumption => false
+  | _                => true
+
+/-- 3-valued interval qualification verdict (Triad 1.0 §1, §7, §8). -/
+inductive IntervalVerdict where
+  | proved
+  | indeterminate
+  | refuted
+  deriving Repr, DecidableEq
+
+/-- Exact integer interval `[nominal - halfWidth, nominal + halfWidth]` tagged by `UncertaintyKind`. -/
+structure IntervalValue where
+  nominal   : Int
+  halfWidth : Nat
+  kind      : UncertaintyKind
+  deriving Repr, DecidableEq
+
+def IntervalValue.lower (iv : IntervalValue) : Int :=
+  iv.nominal - (iv.halfWidth : Int)
+
+def IntervalValue.upper (iv : IntervalValue) : Int :=
+  iv.nominal + (iv.halfWidth : Int)
+
+def IntervalValue.contains (iv : IntervalValue) (x : Int) : Prop :=
+  iv.lower ≤ x ∧ x ≤ iv.upper
+
+/-- Add two intervals ONLY when they share the exact same `UncertaintyKind` (prevents conflation!). -/
+def IntervalValue.add (a b : IntervalValue) : Option IntervalValue :=
+  if a.kind == b.kind then
+    some { nominal := a.nominal + b.nominal, halfWidth := a.halfWidth + b.halfWidth, kind := a.kind }
+  else none
+
+/-- Subtract two intervals ONLY when they share the exact same `UncertaintyKind` (prevents conflation!). -/
+def IntervalValue.sub (a b : IntervalValue) : Option IntervalValue :=
+  if a.kind == b.kind then
+    some { nominal := a.nominal - b.nominal, halfWidth := a.halfWidth + b.halfWidth, kind := a.kind }
+  else none
+
+/-- 3-valued upper-bound check: `x ≤ limit` over `[nominal - halfWidth, nominal + halfWidth]`.
+    Example (`T ≤ 70 K`): `65 ± 2` → `.proved`, `69 ± 2` → `.indeterminate`, `74 ± 2` → `.refuted`. -/
+def evalUpperBound (iv : IntervalValue) (limit : Int) : IntervalVerdict :=
+  if iv.upper ≤ limit then .proved
+  else if iv.lower > limit then .refuted
+  else .indeterminate
+
+/-- 3-valued lower-bound check: `x ≥ limit` over `[nominal - halfWidth, nominal + halfWidth]`. -/
+def evalLowerBound (iv : IntervalValue) (limit : Int) : IntervalVerdict :=
+  if iv.lower ≥ limit then .proved
+  else if iv.upper < limit then .refuted
+  else .indeterminate
+
+/-! ### Universal interval soundness & arithmetic enclosure theorems -/
+
+theorem evalUpperBound_proved_sound (iv : IntervalValue) (limit : Int)
+    (h : evalUpperBound iv limit = .proved) :
+    ∀ x : Int, iv.contains x → x ≤ limit := by
+  intro x hx
+  unfold evalUpperBound at h
+  unfold IntervalValue.contains IntervalValue.lower IntervalValue.upper at *
+  split at h
+  · omega
+  · split at h <;> cases h
+
+theorem evalUpperBound_refuted_sound (iv : IntervalValue) (limit : Int)
+    (h : evalUpperBound iv limit = .refuted) :
+    ∀ x : Int, iv.contains x → ¬ (x ≤ limit) := by
+  intro x hx
+  unfold evalUpperBound at h
+  unfold IntervalValue.contains IntervalValue.lower IntervalValue.upper at *
+  split at h
+  · cases h
+  · split at h
+    · omega
+    · cases h
+
+theorem evalUpperBound_indeterminate_straddles (iv : IntervalValue) (limit : Int)
+    (h : evalUpperBound iv limit = .indeterminate) :
+    (∃ x : Int, iv.contains x ∧ x ≤ limit) ∧ (∃ y : Int, iv.contains y ∧ ¬ (y ≤ limit)) := by
+  unfold evalUpperBound at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · refine ⟨⟨iv.lower, ?_, ?_⟩, ⟨iv.upper, ?_, ?_⟩⟩
+      · simp only [IntervalValue.contains, IntervalValue.lower, IntervalValue.upper]; omega
+      · simp only [IntervalValue.lower, IntervalValue.upper] at *; omega
+      · simp only [IntervalValue.contains, IntervalValue.lower, IntervalValue.upper]; omega
+      · simp only [IntervalValue.lower, IntervalValue.upper] at *; omega
+
+theorem evalLowerBound_proved_sound (iv : IntervalValue) (limit : Int)
+    (h : evalLowerBound iv limit = .proved) :
+    ∀ x : Int, iv.contains x → x ≥ limit := by
+  intro x hx
+  unfold evalLowerBound at h
+  unfold IntervalValue.contains IntervalValue.lower IntervalValue.upper at *
+  split at h
+  · omega
+  · split at h <;> cases h
+
+theorem evalLowerBound_refuted_sound (iv : IntervalValue) (limit : Int)
+    (h : evalLowerBound iv limit = .refuted) :
+    ∀ x : Int, iv.contains x → ¬ (x ≥ limit) := by
+  intro x hx
+  unfold evalLowerBound at h
+  unfold IntervalValue.contains IntervalValue.lower IntervalValue.upper at *
+  split at h
+  · cases h
+  · split at h
+    · omega
+    · cases h
+
+theorem evalLowerBound_indeterminate_straddles (iv : IntervalValue) (limit : Int)
+    (h : evalLowerBound iv limit = .indeterminate) :
+    (∃ x : Int, iv.contains x ∧ x ≥ limit) ∧ (∃ y : Int, iv.contains y ∧ ¬ (y ≥ limit)) := by
+  unfold evalLowerBound at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · refine ⟨⟨iv.upper, ?_, ?_⟩, ⟨iv.lower, ?_, ?_⟩⟩
+      · simp only [IntervalValue.contains, IntervalValue.lower, IntervalValue.upper]; omega
+      · simp only [IntervalValue.lower, IntervalValue.upper] at *; omega
+      · simp only [IntervalValue.contains, IntervalValue.lower, IntervalValue.upper]; omega
+      · simp only [IntervalValue.lower, IntervalValue.upper] at *; omega
+
+theorem interval_add_encloses (a b iv : IntervalValue) (x y : Int)
+    (hadd : a.add b = some iv) (hx : a.contains x) (hy : b.contains y) :
+    iv.contains (x + y) ∧ iv.kind = a.kind := by
+  unfold IntervalValue.add at hadd
+  split at hadd
+  · cases hadd
+    refine ⟨?_, rfl⟩
+    simp only [IntervalValue.contains, IntervalValue.lower, IntervalValue.upper] at hx hy ⊢
+    omega
+  · cases hadd
+
+theorem interval_sub_encloses (a b iv : IntervalValue) (x y : Int)
+    (hsub : a.sub b = some iv) (hx : a.contains x) (hy : b.contains y) :
+    iv.contains (x - y) ∧ iv.kind = a.kind := by
+  unfold IntervalValue.sub at hsub
+  split at hsub
+  · cases hsub
+    refine ⟨?_, rfl⟩
+    simp only [IntervalValue.contains, IntervalValue.lower, IntervalValue.upper] at hx hy ⊢
+    omega
+  · cases hsub
+
+/-- Canonical Triad 1.0 §8 reference check: `T ≤ 70 K` with `65 ± 2` (proved), `69 ± 2` (indeterminate), `74 ± 2` (refuted). -/
+theorem temp_reference_examples :
+    evalUpperBound { nominal := 65, halfWidth := 2, kind := .gciBound } 70 = .proved ∧
+    evalUpperBound { nominal := 69, halfWidth := 2, kind := .gciBound } 70 = .indeterminate ∧
+    evalUpperBound { nominal := 74, halfWidth := 2, kind := .gciBound } 70 = .refuted := by
+  decide
+
+/-! ### Standalone interval measurement (for SolverRun / general interval requirements) -/
+
+structure IntervalMeasurement where
+  metric          : String
+  nominal         : Int
+  halfWidth       : Int              -- must be ≥ 0 (verified in integrity predicate)
+  uncertaintyKind : UncertaintyKind
+  provenance      : ProvenanceKind
+  deriving Repr, DecidableEq
+
+def IntervalMeasurement.isValid (im : IntervalMeasurement) : Prop :=
+  im.halfWidth ≥ 0 ∧ im.provenance.isQualified = true
+
+instance (im : IntervalMeasurement) : Decidable im.isValid := by
+  unfold IntervalMeasurement.isValid; infer_instance
+
+def IntervalMeasurement.toInterval (im : IntervalMeasurement) : IntervalValue :=
+  { nominal := im.nominal, halfWidth := im.halfWidth.toNat, kind := im.uncertaintyKind }
+
+/-! ### Cross-disciplinary Working Clearance proof (`working_clearance.v1`, Triad 1.0 §7) -/
+
+/-- CAD & tolerance contribution from `MechDfX` (`working_clearance_cad.v1`, exact micrometers). -/
+structure WorkingClearanceCad where
+  clearanceId   : String
+  cadSha256     : String
+  reportSha256  : String
+  gCadMinUm     : Int
+  dgMfgUm       : Int
+  dgAsmUm       : Int
+  provGCad      : ProvenanceKind
+  provDgMfg     : ProvenanceKind
+  provDgAsm     : ProvenanceKind
+  envelopeValid : Bool
+  deriving Repr, DecidableEq
+
+/-- FEM deformation & numerical uncertainty contribution from `FEMis` (`working_clearance_fem.v1`, exact micrometers). -/
+structure WorkingClearanceFem where
+  clearanceId     : String
+  cadSha256       : String
+  solverSha256    : String
+  reportSha256    : String
+  mode            : String
+  dgThermalUm     : Int
+  dgMechUm        : Int
+  uNumUm          : Int
+  uncertaintyKind : UncertaintyKind
+  provDgThermal   : ProvenanceKind
+  provDgMech      : ProvenanceKind
+  provUNum        : ProvenanceKind
+  femQualified    : Bool     -- MUST be true (`QUALIFIED`); `DIAGNOSTIC` is rejected!
+  envelopeValid   : Bool
+  deriving Repr, DecidableEq
+
+/-- Combined cross-disciplinary working clearance evidence bound to one STEP revision. -/
+structure WorkingClearanceRecord where
+  clearanceId : String
+  cad         : WorkingClearanceCad
+  fem         : WorkingClearanceFem
+  deriving Repr, DecidableEq
+
+def WorkingClearanceRecord.nominalUm (wc : WorkingClearanceRecord) : Int :=
+  wc.cad.gCadMinUm - wc.cad.dgMfgUm - wc.cad.dgAsmUm - wc.fem.dgThermalUm - wc.fem.dgMechUm
+
+def WorkingClearanceRecord.minUm (wc : WorkingClearanceRecord) : Int :=
+  wc.nominalUm - wc.fem.uNumUm
+
+def WorkingClearanceRecord.maxUm (wc : WorkingClearanceRecord) : Int :=
+  wc.nominalUm + wc.fem.uNumUm
+
+def WorkingClearanceRecord.toInterval (wc : WorkingClearanceRecord) : IntervalValue :=
+  { nominal := wc.nominalUm, halfWidth := wc.fem.uNumUm.toNat, kind := wc.fem.uncertaintyKind }
+
+def evalWorkingClearance (wc : WorkingClearanceRecord) (gReqUm : Int) : IntervalVerdict :=
+  if wc.minUm ≥ gReqUm then .proved
+  else if wc.maxUm < gReqUm then .refuted
+  else .indeterminate
+
+/-- Integrity predicate for a `working_clearance.v1` record:
+    - Matching clearance IDs and live STEP SHA-256 across CAD and FEM
+    - Valid 64-hex digests on reports and solver evidence
+    - Verified `triad_envelope.v1` on both CAD and FEM + `QUALIFIED` FEM status
+    - Non-negative penalties & numerical uncertainty (prevents negative-penalty gaming!)
+    - ZERO `agent_assumption` provenance across all 6 physical parameters! -/
+def WorkingClearanceIntegrity (liveCadHash : String) (wc : WorkingClearanceRecord) : Prop :=
+  wc.cad.clearanceId = wc.clearanceId ∧
+  wc.fem.clearanceId = wc.clearanceId ∧
+  isValidSha256Hex liveCadHash = true ∧
+  wc.cad.cadSha256 = liveCadHash ∧
+  wc.fem.cadSha256 = liveCadHash ∧
+  isValidSha256Hex wc.cad.reportSha256 = true ∧
+  isValidSha256Hex wc.fem.reportSha256 = true ∧
+  isValidSha256Hex wc.fem.solverSha256 = true ∧
+  wc.cad.envelopeValid = true ∧
+  wc.fem.envelopeValid = true ∧
+  wc.fem.femQualified = true ∧
+  wc.cad.dgMfgUm ≥ 0 ∧
+  wc.cad.dgAsmUm ≥ 0 ∧
+  wc.fem.dgThermalUm ≥ 0 ∧
+  wc.fem.dgMechUm ≥ 0 ∧
+  wc.fem.uNumUm ≥ 0 ∧
+  wc.cad.provGCad.isQualified = true ∧
+  wc.cad.provDgMfg.isQualified = true ∧
+  wc.cad.provDgAsm.isQualified = true ∧
+  wc.fem.provDgThermal.isQualified = true ∧
+  wc.fem.provDgMech.isQualified = true ∧
+  wc.fem.provUNum.isQualified = true
+
+instance (h : String) (wc : WorkingClearanceRecord) : Decidable (WorkingClearanceIntegrity h wc) := by
+  unfold WorkingClearanceIntegrity; infer_instance
+
+/-- Soundness predicate for a Charter working-clearance requirement (`PROVED`).
+    Enforces that ALL allowed uncertainty kinds are deterministic bounds (`isDeterministicBound = true`)
+    so statistical CI / empirical spread can NEVER be treated as a guaranteed clearance bound. -/
+def WorkingClearanceSound (liveCadHash : String) (wc : WorkingClearanceRecord)
+    (mode : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind) : Prop :=
+  WorkingClearanceIntegrity liveCadHash wc ∧
+  wc.fem.mode = mode ∧
+  allowedKinds ≠ [] ∧
+  (∀ k ∈ allowedKinds, k.isDeterministicBound = true) ∧
+  wc.fem.uncertaintyKind ∈ allowedKinds ∧
+  evalWorkingClearance wc gReqUm = .proved
+
+instance (h : String) (wc : WorkingClearanceRecord) (m : String) (g : Int) (ks : List UncertaintyKind) :
+    Decidable (WorkingClearanceSound h wc m g ks) := by
+  unfold WorkingClearanceSound; infer_instance
+
+/-- Indeterminacy predicate: all provenance/hash/mode/deterministic-uncertainty-kind checks pass,
+    but `u_num_um` straddles `g_req_um` (`g_work_min < g_req ≤ g_work_max`). -/
+def WorkingClearanceIndeterminate (liveCadHash : String) (wc : WorkingClearanceRecord)
+    (mode : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind) : Prop :=
+  WorkingClearanceIntegrity liveCadHash wc ∧
+  wc.fem.mode = mode ∧
+  allowedKinds ≠ [] ∧
+  (∀ k ∈ allowedKinds, k.isDeterministicBound = true) ∧
+  wc.fem.uncertaintyKind ∈ allowedKinds ∧
+  evalWorkingClearance wc gReqUm = .indeterminate
+
+instance (h : String) (wc : WorkingClearanceRecord) (m : String) (g : Int) (ks : List UncertaintyKind) :
+    Decidable (WorkingClearanceIndeterminate h wc m g ks) := by
+  unfold WorkingClearanceIndeterminate; infer_instance
+
+/-! ### Universal cross-disciplinary Working Clearance theorems -/
+
+/-- Universal theorem: a `WorkingClearanceSound` proof guarantees:
+    1. CAD and FEM are cryptographically locked to the identical live STEP revision,
+    2. ZERO physical inputs originate from unconfirmed `agent_assumption`,
+    3. `uncertaintyKind` is explicitly authorized by the frozen Charter AND deterministic, and
+    4. EVERY true clearance `g_true ∈ [g_work_min, g_work_max]` satisfies `g_true ≥ gReqUm`. -/
+theorem working_clearance_proved_sound (liveCadHash : String) (wc : WorkingClearanceRecord)
+    (mode : String) (gReqUm : Int) (allowedKinds : List UncertaintyKind)
+    (h : WorkingClearanceSound liveCadHash wc mode gReqUm allowedKinds) :
+    wc.cad.cadSha256 = wc.fem.cadSha256 ∧
+    wc.cad.cadSha256 = liveCadHash ∧
+    wc.cad.provGCad ≠ .agentAssumption ∧
+    wc.cad.provDgMfg ≠ .agentAssumption ∧
+    wc.cad.provDgAsm ≠ .agentAssumption ∧
+    wc.fem.provDgThermal ≠ .agentAssumption ∧
+    wc.fem.provDgMech ≠ .agentAssumption ∧
+    wc.fem.provUNum ≠ .agentAssumption ∧
+    wc.fem.uncertaintyKind ∈ allowedKinds ∧
+    wc.fem.uncertaintyKind.isDeterministicBound = true ∧
+    (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
+  rcases h with ⟨hInt, _, _, hAllDet, hKind, hEval⟩
+  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
+  have hNe : ∀ p : ProvenanceKind, p.isQualified = true → p ≠ .agentAssumption := by
+    intro p hp heq; subst heq; cases hp
+  refine ⟨hCadSha.trans hFemSha.symm, hCadSha,
+    hNe _ hP1, hNe _ hP2, hNe _ hP3, hNe _ hP4, hNe _ hP5, hNe _ hP6, hKind, hAllDet _ hKind, ?_⟩
+  intro gTrue ⟨hLo, _⟩
+  unfold evalWorkingClearance at hEval
+  split at hEval
+  · omega
+  · split at hEval <;> cases hEval
+
+/-- Universal theorem: when `evalWorkingClearance wc gReqUm = .refuted` under valid integrity
+    (`u_num_um ≥ 0`), the uncertainty interval is non-empty (`minUm ≤ maxUm`) AND EVERY true
+    clearance `g_true ∈ [g_work_min, g_work_max]` violates `g_true ≥ gReqUm`. -/
+theorem working_clearance_refuted_sound (liveCadHash : String) (wc : WorkingClearanceRecord)
+    (gReqUm : Int)
+    (hInt : WorkingClearanceIntegrity liveCadHash wc)
+    (hRef : evalWorkingClearance wc gReqUm = .refuted) :
+    wc.minUm ≤ wc.maxUm ∧
+    (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → ¬ (gTrue ≥ gReqUm)) := by
+  have hUNonNeg : wc.fem.uNumUm ≥ 0 := hInt.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  refine ⟨?_, ?_⟩
+  · unfold WorkingClearanceRecord.minUm WorkingClearanceRecord.maxUm; omega
+  · intro gTrue ⟨_, hHi⟩
+    unfold evalWorkingClearance at hRef
+    split at hRef
+    · cases hRef
+    · split at hRef
+      · omega
+      · cases hRef
+
+/-- Universal conservative monotonicity theorem: increasing any penalty or numerical uncertainty
+    can NEVER increase the guaranteed minimum working clearance `g_work_min_um`. -/
+theorem working_clearance_monotonic_in_penalties (wc1 wc2 : WorkingClearanceRecord)
+    (hCad : wc2.cad.gCadMinUm ≤ wc1.cad.gCadMinUm)
+    (hMfg : wc1.cad.dgMfgUm ≤ wc2.cad.dgMfgUm)
+    (hAsm : wc1.cad.dgAsmUm ≤ wc2.cad.dgAsmUm)
+    (hTh  : wc1.fem.dgThermalUm ≤ wc2.fem.dgThermalUm)
+    (hMc  : wc1.fem.dgMechUm ≤ wc2.fem.dgMechUm)
+    (hU   : wc1.fem.uNumUm ≤ wc2.fem.uNumUm) :
+    wc2.minUm ≤ wc1.minUm := by
+  unfold WorkingClearanceRecord.minUm WorkingClearanceRecord.nominalUm
+  omega
+
+end EngCert.Core

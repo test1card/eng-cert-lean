@@ -1,0 +1,18 @@
+{
+  "revision": "Rev 1 (INDETERMINATE: coarse mesh u_num=200um -> [900,1300]um)",
+  "geometry": {
+    "stepPath": "shield_s1_vessel.step"
+  },
+  "runs": [],
+  "gciStudies": [],
+  "rkdPackages": [],
+  "artifacts": [],
+  "externalChecks": [],
+  "workingClearances": [
+    {
+      "clearanceId": "shield_s1_to_vessel_radial",
+      "cadReportPath": "cad_clearance_ok.json",
+      "femReportPath": "fem_clearance_indeterminate.json"
+    }
+  ]
+}

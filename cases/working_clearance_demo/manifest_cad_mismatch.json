@@ -1,0 +1,18 @@
+{
+  "revision": "Rev 1 (NO-GO: stale FEM cad_sha256)",
+  "geometry": {
+    "stepPath": "shield_s1_vessel.step"
+  },
+  "runs": [],
+  "gciStudies": [],
+  "rkdPackages": [],
+  "artifacts": [],
+  "externalChecks": [],
+  "workingClearances": [
+    {
+      "clearanceId": "shield_s1_to_vessel_radial",
+      "cadReportPath": "cad_clearance_ok.json",
+      "femReportPath": "fem_clearance_cad_mismatch.json"
+    }
+  ]
+}

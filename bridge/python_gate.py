@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pure-Python reference oracle matching EngCert.Spec v4.1 + EngCert.Core 1:1.
+"""Pure-Python reference oracle matching EngCert.Spec v4.3 (Triad 1.0) + EngCert.Core 1:1.
 
-Used by the randomized logic fuzzer to cross-check Lean 4 kernel verdicts.
+Used by the randomized logic fuzzer to cross-check Lean 4 kernel verdicts (`PROVED`, `INDETERMINATE`, `REFUTED`).
 """
 from __future__ import annotations
 
@@ -11,7 +11,55 @@ import sys
 from pathlib import Path
 from typing import Any
 
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
+
+_DETERMINISTIC_UNCERTAINTY_KINDS = {"intervalBound", "gciBound", "sensitivityBound"}
+
+_UNCERTAINTY_MAP = {
+    "interval_bound": "intervalBound",
+    "intervalBound": "intervalBound",
+    "gci_bound": "gciBound",
+    "gciBound": "gciBound",
+    "sensitivity_bound": "sensitivityBound",
+    "sensitivityBound": "sensitivityBound",
+    "statistical_ci": "statisticalCi",
+    "statisticalCi": "statisticalCi",
+    "empirical_spread": "empiricalSpread",
+    "empiricalSpread": "empiricalSpread",
+}
+
+_PROVENANCE_MAP = {
+    "measured_cad": "measuredCad",
+    "measuredCad": "measuredCad",
+    "extracted_drawing": "extractedDrawing",
+    "extractedDrawing": "extractedDrawing",
+    "catalog_datasheet": "catalogDatasheet",
+    "catalogDatasheet": "catalogDatasheet",
+    "computed_solver": "computedSolver",
+    "computedSolver": "computedSolver",
+    "confirmed_engineer": "confirmedEngineer",
+    "confirmedEngineer": "confirmedEngineer",
+    "agent_assumption": "agentAssumption",
+    "agentAssumption": "agentAssumption",
+}
+
+_UNIT_ALIASES = {
+    "SI-m": "SI_m_kg_s",
+    "mm-t-s": "MM_N_tonne_s",
+    "mm-kg-ms": "MM_N_kg_ms",
+}
+
+
+def _norm_unit(u: str) -> str:
+    return _UNIT_ALIASES.get(u, u)
+
+
+def _norm_uk(k: Any) -> str:
+    return _UNCERTAINTY_MAP[k] if isinstance(k, str) and k in _UNCERTAINTY_MAP else "__INVALID__"
+
+
+def _norm_prov(p: Any) -> str:
+    return _PROVENANCE_MAP[p] if isinstance(p, str) and p in _PROVENANCE_MAP else "agentAssumption"
 
 
 def is_valid_sha256_hex(s: Any) -> bool:
@@ -37,6 +85,13 @@ def _lookup_metric(ms: list[dict[str, Any]], key: str) -> int | None:
     return None
 
 
+def _lookup_interval(ims: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
+    for m in ims:
+        if m["metric"] == key:
+            return m
+    return None
+
+
 def _lookup_by_id(items: list[dict[str, Any]], id_key: str, target_id: str) -> dict[str, Any] | None:
     for it in items:
         if it[id_key] == target_id:
@@ -48,18 +103,60 @@ def _is_strictly_sorted(xs: list[str]) -> bool:
     return all(xs[i] < xs[i + 1] for i in range(len(xs) - 1))
 
 
+def _eval_upper(nom: int, hw: int, limit: int) -> str:
+    if nom + hw <= limit:
+        return "proved"
+    if nom - hw > limit:
+        return "refuted"
+    return "indeterminate"
+
+
+def _eval_lower(nom: int, hw: int, limit: int) -> str:
+    if nom - hw >= limit:
+        return "proved"
+    if nom + hw < limit:
+        return "refuted"
+    return "indeterminate"
+
+
 def _req_covers_mode(req: dict[str, Any], ms: dict[str, str]) -> bool:
     t = req["type"]
     name = ms["name"]
     kind = ms["kind"]
-    if t in ("runParity", "runLowerBound", "runUpperBound", "submodelMassParity", "crossSolver", "gciConverged"):
+    if t in (
+        "runParity", "runLowerBound", "runUpperBound", "submodelMassParity",
+        "crossSolver", "gciConverged", "intervalUpperBound", "intervalLowerBound", "workingClearance",
+    ):
         return req.get("mode") == name and kind == "physics"
     if t == "rkdPackage":
         return req.get("mode") == name and kind in ("rkd", "artifact")
-    if t == "artifactBound":
+    if t in ("artifactBound", "externalCheckPassed"):
         return req.get("mode") == name and kind == "artifact"
-    if t == "externalCheckPassed":
-        return req.get("mode") == name and kind == "artifact"
+    return False
+
+
+def _bom_row_mass_micro_g(b: dict[str, Any]) -> int:
+    qk = b.get("qtyKind", "discrete")
+    if qk == "discrete":
+        return b["qty"] * b["massEachMg"] * 1000
+    if qk == "continuousMilli":
+        return b["qty"] * b["massEachMg"]
+    return b["massEachMg"] * 1000
+
+
+def _bom_row_qty_valid(b: dict[str, Any]) -> bool:
+    st = b["cadStatus"]
+    qk = b.get("qtyKind", "discrete")
+    if st == "modeled":
+        return qk == "discrete" and b["qty"] >= 1
+    if qk == "discrete":
+        return b["qty"] >= 1
+    if qk == "continuousMilli":
+        return b["qty"] > 0
+    if qk == "asRequired":
+        ar_j = b.get("arJustification", "")
+        has_non_blank = isinstance(ar_j, str) and bool(ar_j.strip())
+        return b["qty"] == 0 and (has_non_blank or b["massEachMg"] > 0)
     return False
 
 
@@ -76,7 +173,7 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
     calls = pkg.get("drawingCallouts", [])
     schs = pkg.get("schematicDesigs", [])
     bdes = pkg.get("bomDesigs", [])
-    if not boms:
+    if not boms or not all(_bom_row_qty_valid(b) for b in boms):
         return False
     bom_pns = [b["partNumber"] for b in boms]
     if not _is_strictly_sorted(bom_pns) or not _all_distinct([b["balloon"] for b in boms]):
@@ -85,13 +182,19 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
     if len(cads) != len(modeled):
         return False
     for c, b in zip(cads, modeled):
-        if (c["partNumber"], c["qty"], c["massEachMg"], c["material"]) != (b["partNumber"], b["qty"], b["massEachMg"], b["material"]):
+        if (
+            b.get("qtyKind", "discrete") != "discrete"
+            or b["qty"] < 1
+            or (c["partNumber"], c["qty"], c["massEachMg"], c["material"]) != (b["partNumber"], b["qty"], b["massEachMg"], b["material"])
+        ):
             return False
     if len(boms) != len(calls):
         return False
     req_mat = bool(rc.get("requireMaterialOnDraws", True))
     for b, c in zip(boms, calls):
-        if (b["balloon"], b["partNumber"], b["qty"]) != (c["balloon"], c["partNumber"], c["qty"]):
+        if (b["balloon"], b["partNumber"], b["qty"], b.get("qtyKind", "discrete")) != (
+            c["balloon"], c["partNumber"], c["qty"], c.get("qtyKind", "discrete")
+        ):
             return False
         if req_mat and (not b["material"] or b["material"] != c["material"]):
             return False
@@ -104,13 +207,13 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
     bom_pn_set = set(bom_pns)
     if any(d["partNumber"] not in bom_pn_set for d in schs):
         return False
-    bom_tot = sum(b["qty"] * b["massEachMg"] for b in boms)
-    bom_mod = sum(b["qty"] * b["massEachMg"] for b in modeled)
-    cad_tot = sum(c["qty"] * c["massEachMg"] for c in cads)
+    bom_tot_ug = sum(_bom_row_mass_micro_g(b) for b in boms)
+    bom_mod_ug = sum(_bom_row_mass_micro_g(b) for b in modeled)
+    cad_tot_ug = sum(c["qty"] * c["massEachMg"] for c in cads) * 1000
     tol = int(rc.get("massRollupTolPermille", 5))
-    if not rel_within_permille(bom_tot, int(pkg["declaredTotalMassMg"]), tol):
+    if not rel_within_permille(bom_tot_ug, int(pkg["declaredTotalMassMg"]) * 1000, tol):
         return False
-    if not rel_within_permille(bom_mod, cad_tot, tol):
+    if not rel_within_permille(bom_mod_ug, cad_tot_ug, tol):
         return False
     allowed_std = rc.get("allowedStandards", [])
     cited_std = pkg.get("citedStandards", [])
@@ -122,7 +225,192 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
     return True
 
 
-def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
+def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
+    c = wc["cad"]
+    f = wc["fem"]
+    provs = [
+        _norm_prov(c["provGCad"]), _norm_prov(c["provDgMfg"]), _norm_prov(c["provDgAsm"]),
+        _norm_prov(f["provDgThermal"]), _norm_prov(f["provDgMech"]), _norm_prov(f["provUNum"]),
+    ]
+    return (
+        c["clearanceId"] == wc["clearanceId"]
+        and f["clearanceId"] == wc["clearanceId"]
+        and is_valid_sha256_hex(cad_hash)
+        and c["cadSha256"] == cad_hash
+        and f["cadSha256"] == cad_hash
+        and is_valid_sha256_hex(c["reportSha256"])
+        and is_valid_sha256_hex(f["reportSha256"])
+        and is_valid_sha256_hex(f["solverSha256"])
+        and c["envelopeValid"] is True
+        and f["envelopeValid"] is True
+        and f["femQualified"] is True
+        and c["dgMfgUm"] >= 0
+        and c["dgAsmUm"] >= 0
+        and f["dgThermalUm"] >= 0
+        and f["dgMechUm"] >= 0
+        and f["uNumUm"] >= 0
+        and all(p != "agentAssumption" for p in provs)
+    )
+
+
+def _eval_wc(wc: dict[str, Any], g_req_um: int) -> str:
+    c = wc["cad"]
+    f = wc["fem"]
+    nom = c["gCadMinUm"] - c["dgMfgUm"] - c["dgAsmUm"] - f["dgThermalUm"] - f["dgMechUm"]
+    return _eval_lower(nom, f["uNumUm"], g_req_um)
+
+
+def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: dict[str, Any]) -> str:
+    """Return `'proved'`, `'indeterminate'`, or `'refuted'`."""
+    cad = pkg["cad"]
+    cad_hash = cad["cadHash"]
+    runs = pkg.get("runs", [])
+    gcis = pkg.get("gci", [])
+    rkds = pkg.get("rkdPackages", [])
+    arts = pkg.get("artifacts", [])
+    exts = pkg.get("externalChecks", [])
+    wcs = pkg.get("workingClearances", [])
+    t = req["type"]
+
+    if t == "runParity":
+        r = _lookup_by_id(runs, "runId", req["runId"])
+        if r and r["mode"] == req["mode"]:
+            v = _lookup_metric(r["metrics"], req["metric"])
+            if v is not None and abs_or_rel_within(v, req["target"], req.get("absTol", 0), req.get("relTolPermille", 0)):
+                return "proved"
+    elif t == "runLowerBound":
+        r = _lookup_by_id(runs, "runId", req["runId"])
+        if r and r["mode"] == req["mode"]:
+            v = _lookup_metric(r["metrics"], req["metric"])
+            if v is not None and v >= req["minVal"]:
+                return "proved"
+    elif t == "runUpperBound":
+        r = _lookup_by_id(runs, "runId", req["runId"])
+        if r and r["mode"] == req["mode"]:
+            v = _lookup_metric(r["metrics"], req["metric"])
+            if v is not None and v <= req["maxVal"]:
+                return "proved"
+    elif t == "runUnitSystem":
+        r = _lookup_by_id(runs, "runId", req["runId"])
+        if r is not None and r["mode"] == req["mode"] and _norm_unit(r["unitSystem"]) == _norm_unit(req["expectedUnits"]):
+            return "proved"
+    elif t == "submodelMassParity":
+        parts = req["parts"]
+        pnames = [p["partName"] for p in parts]
+        dom_ok = (
+            bool(parts)
+            and _all_distinct(pnames)
+            and all(int(p["densityKgM3"]) > 0 for p in parts)
+            and (("*" not in pnames) or len(parts) == 1)
+        )
+        r = _lookup_by_id(runs, "runId", req["runId"])
+        if dom_ok and r and r["mode"] == req["mode"]:
+            v = _lookup_metric(r["metrics"], "mesh_mass_g")
+            exp_ug = 0
+            vols_ok = True
+            for pm in parts:
+                pname = pm["partName"]
+                if pname == "*":
+                    pvol = int(cad["totalVolumeMm3"])
+                else:
+                    pv = _lookup_metric(cad.get("measurements", []), f"part_vol_mm3:{pname}")
+                    if pv is None or pv < 0:
+                        vols_ok = False
+                        break
+                    pvol = pv
+                exp_ug += pvol * int(pm["densityKgM3"])
+            if vols_ok and v is not None and exp_ug > 0 and rel_within_permille(v * 1_000_000, exp_ug, req["tolPermille"]):
+                return "proved"
+    elif t == "crossSolver":
+        rA = _lookup_by_id(runs, "runId", req["runA"])
+        rB = _lookup_by_id(runs, "runId", req["runB"])
+        if req["runA"] != req["runB"] and rA and rB and rA["mode"] == req["mode"] and rB["mode"] == req["mode"] and rA["solver"] != rB["solver"] and rA["bundleSha256"] != rB["bundleSha256"]:
+            vA = _lookup_metric(rA["metrics"], req["metric"])
+            vB = _lookup_metric(rB["metrics"], req["metric"])
+            at, rt = req.get("absTol", 0), req.get("relTolPermille", 0)
+            if vA is not None and vB is not None and abs_or_rel_within(vA, vB, at, rt) and abs_or_rel_within(vB, vA, at, rt):
+                return "proved"
+    elif t == "gciConverged":
+        g = _lookup_by_id(gcis, "studyId", req["studyId"])
+        tr = _lookup_by_id(runs, "runId", req["targetRunId"])
+        if g and tr and g["mode"] == req["mode"] and tr["mode"] == req["mode"] and _norm_unit(g["unitSystem"]) == _norm_unit(tr["unitSystem"]) and g["fineBundleSha256"] == tr["bundleSha256"]:
+            e21 = g["f2Scaled"] - g["f1Scaled"]
+            e32 = g["f3Scaled"] - g["f2Scaled"]
+            st = g["status"].lower()
+            st_ok = st == "pass" or (st == "marginal" and bool(req.get("allowMarginal", False)))
+            if (
+                g["qoiKey"] == req["qoiKey"]
+                and g["formalOrderMilli"] == req["formalOrderMilli"]
+                and g["h1Um"] > 0
+                and g["h2Um"] * 1000 >= 1300 * g["h1Um"]
+                and g["h3Um"] * 1000 >= 1300 * g["h2Um"]
+                and g["f1Scaled"] != 0
+                and (e21 * e32 > 0)
+                and ((g["h2Um"] * g["h2Um"] > g["h1Um"] * g["h3Um"]) or (abs(e21) < abs(e32)))
+                and g["gciFinePermille"] <= req["maxGciPermille"]
+                and st_ok
+            ):
+                return "proved"
+    elif t in ("intervalUpperBound", "intervalLowerBound"):
+        r = _lookup_by_id(runs, "runId", req["runId"])
+        kinds = [_norm_uk(k) for k in req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))]
+        if r and r["mode"] == req["mode"] and kinds:
+            im = _lookup_interval(r.get("intervals", []), req["metric"])
+            if im and im["halfWidth"] >= 0 and _norm_prov(im["provenance"]) != "agentAssumption" and _norm_uk(im["uncertaintyKind"]) in kinds:
+                return _eval_upper(im["nominal"], im["halfWidth"], req["limit"]) if t == "intervalUpperBound" else _eval_lower(im["nominal"], im["halfWidth"], req["limit"])
+    elif t == "workingClearance":
+        wc = _lookup_by_id(wcs, "clearanceId", req["clearanceId"])
+        kinds = [_norm_uk(k) for k in req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))]
+        if (
+            wc
+            and _wc_integrity(cad_hash, wc)
+            and wc["fem"]["mode"] == req["mode"]
+            and kinds
+            and all(k in _DETERMINISTIC_UNCERTAINTY_KINDS for k in kinds)
+            and _norm_uk(wc["fem"]["uncertaintyKind"]) in kinds
+        ):
+            return _eval_wc(wc, req["gReqUm"])
+    elif t == "cadLowerBound":
+        v = _lookup_metric(cad.get("measurements", []), req["metric"])
+        if v is not None and v >= req["minVal"]:
+            return "proved"
+    elif t == "cadUpperBound":
+        v = _lookup_metric(cad.get("measurements", []), req["metric"])
+        if v is not None and v <= req["maxVal"]:
+            return "proved"
+    elif t == "rkdPackage":
+        rkd = _lookup_by_id(rkds, "packageId", req["packageId"])
+        if rkd is not None and check_rkd_package(req["rkdCharter"], cad_hash, rkd):
+            return "proved"
+    elif t == "artifactBound":
+        a = _lookup_by_id(arts, "artifactId", req["artifactId"])
+        if a and a["mode"] == req["mode"]:
+            v = _lookup_metric(a["metrics"], req["metric"])
+            if v is not None and req["minVal"] <= v <= req["maxVal"]:
+                return "proved"
+    elif t == "externalCheckPassed":
+        ec = _lookup_by_id(exts, "checkId", req["checkId"])
+        req_items = list(req.get("requiredItems", []))
+        allowed_skipped = list(req.get("allowedSkipped", []))
+        if ec and ec["ownerTool"] == req["expectedOwner"] and ec["scope"] == req["expectedScope"]:
+            modes_checked = list(ec.get("modesChecked", []))
+            mode_ok = req["mode"] in modes_checked
+            skipped = list(ec.get("skippedChecks", []))
+            checked = list(ec.get("checkedItems", []))
+            st = ec["status"]
+            st_ok = st in ("pass", "qualified") or (st == "warn" and bool(req.get("allowWarn", False)))
+            if (
+                mode_ok
+                and ec.get("hasAgentAssumption") is False
+                and all(s in allowed_skipped for s in skipped)
+                and all((it in checked and it not in skipped) for it in req_items)
+                and st_ok
+            ):
+                return "proved"
+    return "refuted"
+
+
+def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     errs: list[str] = []
     reqs = charter.get("requirements", [])
     if not reqs:
@@ -173,12 +461,15 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     if not _all_distinct([r["runId"] for r in runs]):
         errs.append("[FEM] Duplicate runId")
     for r in runs:
+        ims = r.get("intervals", [])
         if not (
             r["cadHash"] == cad_hash
             and is_valid_sha256_hex(r["bundleSha256"])
             and r["runCompleted"] is True
             and r["solverErrors"] == 0
             and _all_distinct([m["key"] for m in r.get("metrics", [])])
+            and _all_distinct([im["metric"] for im in ims])
+            and all(im["halfWidth"] >= 0 and _norm_prov(im["provenance"]) != "agentAssumption" for im in ims)
         ):
             errs.append(f"[FEM/INTEGRITY] {r['runId']}")
 
@@ -223,109 +514,44 @@ def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
             ec["cadHash"] == cad_hash
             and bool(ec.get("ownerTool"))
             and bool(ec.get("toolVersion"))
+            and bool(ec.get("scope"))
+            and ec.get("envelopeStatusOk") is True
+            and ec.get("hasAgentAssumption") is False
+            and ec.get("status") != "diagnostic"
             and is_valid_sha256_hex(ec["inputSha256"])
             and is_valid_sha256_hex(ec["reportSha256"])
         ):
             errs.append(f"[EXTCHECK/INTEGRITY] {ec['checkId']}")
 
-    for req in reqs:
-        t = req["type"]
-        rid = req["reqId"]
-        ok = False
-        if t == "runParity":
-            r = _lookup_by_id(runs, "runId", req["runId"])
-            if r and r["mode"] == req["mode"]:
-                v = _lookup_metric(r["metrics"], req["metric"])
-                ok = v is not None and abs_or_rel_within(v, req["target"], req.get("absTol", 0), req.get("relTolPermille", 0))
-        elif t == "runLowerBound":
-            r = _lookup_by_id(runs, "runId", req["runId"])
-            if r and r["mode"] == req["mode"]:
-                v = _lookup_metric(r["metrics"], req["metric"])
-                ok = v is not None and v >= req["minVal"]
-        elif t == "runUpperBound":
-            r = _lookup_by_id(runs, "runId", req["runId"])
-            if r and r["mode"] == req["mode"]:
-                v = _lookup_metric(r["metrics"], req["metric"])
-                ok = v is not None and v <= req["maxVal"]
-        elif t == "runUnitSystem":
-            r = _lookup_by_id(runs, "runId", req["runId"])
-            ok = r is not None and r["mode"] == req["mode"] and r["unitSystem"] == req["expectedUnits"]
-        elif t == "submodelMassParity":
-            parts = req["parts"]
-            pnames = [p["partName"] for p in parts]
-            dom_ok = (
-                bool(parts)
-                and _all_distinct(pnames)
-                and all(int(p["densityKgM3"]) > 0 for p in parts)
-                and (("*" not in pnames) or len(parts) == 1)
-            )
-            r = _lookup_by_id(runs, "runId", req["runId"])
-            if dom_ok and r and r["mode"] == req["mode"]:
-                v = _lookup_metric(r["metrics"], "mesh_mass_g")
-                exp_ug = 0
-                vols_ok = True
-                for pm in parts:
-                    pname = pm["partName"]
-                    if pname == "*":
-                        pvol = int(cad["totalVolumeMm3"])
-                    else:
-                        pv = _lookup_metric(cad.get("measurements", []), f"part_vol_mm3:{pname}")
-                        if pv is None or pv < 0:
-                            vols_ok = False
-                            break
-                        pvol = pv
-                    exp_ug += pvol * int(pm["densityKgM3"])
-                ok = vols_ok and v is not None and exp_ug > 0 and rel_within_permille(v * 1_000_000, exp_ug, req["tolPermille"])
-        elif t == "crossSolver":
-            rA = _lookup_by_id(runs, "runId", req["runA"])
-            rB = _lookup_by_id(runs, "runId", req["runB"])
-            if req["runA"] != req["runB"] and rA and rB and rA["mode"] == req["mode"] and rB["mode"] == req["mode"] and rA["solver"] != rB["solver"] and rA["bundleSha256"] != rB["bundleSha256"]:
-                vA = _lookup_metric(rA["metrics"], req["metric"])
-                vB = _lookup_metric(rB["metrics"], req["metric"])
-                at, rt = req.get("absTol", 0), req.get("relTolPermille", 0)
-                ok = vA is not None and vB is not None and abs_or_rel_within(vA, vB, at, rt) and abs_or_rel_within(vB, vA, at, rt)
-        elif t == "gciConverged":
-            g = _lookup_by_id(gcis, "studyId", req["studyId"])
-            tr = _lookup_by_id(runs, "runId", req["targetRunId"])
-            if g and tr and g["mode"] == req["mode"] and tr["mode"] == req["mode"] and g["unitSystem"] == tr["unitSystem"] and g["fineBundleSha256"] == tr["bundleSha256"]:
-                e21 = g["f2Scaled"] - g["f1Scaled"]
-                e32 = g["f3Scaled"] - g["f2Scaled"]
-                st = g["status"].lower()
-                st_ok = st == "pass" or (st == "marginal" and bool(req.get("allowMarginal", False)))
-                ok = (
-                    g["qoiKey"] == req["qoiKey"]
-                    and g["formalOrderMilli"] == req["formalOrderMilli"]
-                    and g["h1Um"] > 0
-                    and g["h2Um"] * 1000 >= 1300 * g["h1Um"]
-                    and g["h3Um"] * 1000 >= 1300 * g["h2Um"]
-                    and g["f1Scaled"] != 0
-                    and (e21 * e32 > 0)
-                    and ((g["h2Um"] * g["h2Um"] > g["h1Um"] * g["h3Um"]) or (abs(e21) < abs(e32)))
-                    and g["gciFinePermille"] <= req["maxGciPermille"]
-                    and st_ok
-                )
-        elif t == "cadLowerBound":
-            v = _lookup_metric(cad.get("measurements", []), req["metric"])
-            ok = v is not None and v >= req["minVal"]
-        elif t == "cadUpperBound":
-            v = _lookup_metric(cad.get("measurements", []), req["metric"])
-            ok = v is not None and v <= req["maxVal"]
-        elif t == "rkdPackage":
-            rkd = _lookup_by_id(rkds, "packageId", req["packageId"])
-            ok = rkd is not None and check_rkd_package(req["rkdCharter"], cad_hash, rkd)
-        elif t == "artifactBound":
-            a = _lookup_by_id(arts, "artifactId", req["artifactId"])
-            if a and a["mode"] == req["mode"]:
-                v = _lookup_metric(a["metrics"], req["metric"])
-                ok = v is not None and req["minVal"] <= v <= req["maxVal"]
-        elif t == "externalCheckPassed":
-            ec = _lookup_by_id(exts, "checkId", req["checkId"])
-            if ec and ec["ownerTool"] == req["expectedOwner"] and ec["scope"] == req["expectedScope"]:
-                st = ec["status"]
-                ok = st == "pass" or (st == "warn" and bool(req.get("allowWarn", False)))
-        if not ok:
-            errs.append(f"[REQ/{rid}] failed")
+    wcs = pkg.get("workingClearances", [])
+    if not _all_distinct([wc["clearanceId"] for wc in wcs]):
+        errs.append("[CLEARANCE] Duplicate clearanceId")
+    for wc in wcs:
+        if not _wc_integrity(cad_hash, wc):
+            errs.append(f"[CLEARANCE/INTEGRITY] {wc['clearanceId']}")
 
+    return errs
+
+
+def check_package_outcome(charter: dict[str, Any], pkg: dict[str, Any]) -> tuple[str, list[str]]:
+    """Return 3-valued outcome `('PROVED' | 'INDETERMINATE' | 'REFUTED', errors)` matching Lean 4 1:1."""
+    int_errs = _check_integrity(charter, pkg)
+    req_states = [(req["reqId"], _eval_requirement_state(charter, pkg, req)) for req in charter.get("requirements", [])]
+    req_errs = [f"[REQ/{rid}] {st}" for rid, st in req_states if st != "proved"]
+    all_errs = int_errs + req_errs
+    if not all_errs:
+        return "PROVED", []
+    if (
+        not int_errs
+        and all(st in ("proved", "indeterminate") for _, st in req_states)
+        and any(st == "indeterminate" for _, st in req_states)
+    ):
+        return "INDETERMINATE", all_errs
+    return "REFUTED", all_errs
+
+
+def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
+    _, errs = check_package_outcome(charter, pkg)
     return errs
 
 
@@ -335,11 +561,16 @@ def main(argv: list[str]) -> int:
         return 1
     charter = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
     pkg = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
-    errs = check_package(charter, pkg)
-    if not errs:
-        print(f"GO (QUALIFIED): {pkg.get('revision', 'unknown')}")
+    outcome, errs = check_package_outcome(charter, pkg)
+    if outcome == "PROVED":
+        print(f"GO (QUALIFIED/PROVED): {pkg.get('revision', 'unknown')}")
         return 0
-    print(f"NO-GO (WITHHELD): {pkg.get('revision', 'unknown')} ({len(errs)} obligations)")
+    if outcome == "INDETERMINATE":
+        print(f"NO-GO (INDETERMINATE): {pkg.get('revision', 'unknown')} ({len(errs)} obligations)")
+        for e in errs:
+            print(f"  - {e}")
+        return 3
+    print(f"NO-GO (WITHHELD/REFUTED): {pkg.get('revision', 'unknown')} ({len(errs)} obligations)")
     for e in errs:
         print(f"  - {e}")
     return 2

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""eng-cert v4.2 — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
+"""eng-cert v4.3 (Triad 1.0) — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
 
 Subcommands:
-  check-spec   Build EngCert v4.2 and verify all 13 universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool).
+  check-spec   Build EngCert v4.3 and verify all universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool).
   init         Auto-scan a project directory into 3 separate files:
                `charter.draft.json` (zero observed values), `manifest.draft.json`, `scan_report.json`.
   audit        Run end-to-end verification on physically separated `--charter` + `--manifest`.
   verify       Re-verify a frozen `--charter` against an extracted `--evidence` bundle JSON.
+  impact       Compute selective invalidation set (`triad_invalidation.v1`) for changed design facets (fail-closed).
 """
 from __future__ import annotations
 
@@ -23,37 +24,58 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from engcert.fem_extractor import normalize_unit_system
 from engcert.init_scanner import scan_project_dir
+from engcert.invalidation import compute_invalidation_impact
 from engcert.pipeline import (
     _ALLOWED_STANDARD_AXIOMS,
     _env_with_elan,
     audit_project,
+    canonical_evidence_sha256,
     load_strict_json,
     verify_package,
 )
 from engcert.step_extractor import sha256_file
 
 
+UNIVERSAL_THEOREMS = [
+    "EngCert.Core.unit_system_scales_positive",
+    "EngCert.Core.unit_system_power_consistent",
+    "EngCert.Core.gci_sound_forbids_tied_or_divergent",
+    "EngCert.Core.evalUpperBound_proved_sound",
+    "EngCert.Core.evalUpperBound_refuted_sound",
+    "EngCert.Core.evalUpperBound_indeterminate_straddles",
+    "EngCert.Core.evalLowerBound_proved_sound",
+    "EngCert.Core.evalLowerBound_refuted_sound",
+    "EngCert.Core.evalLowerBound_indeterminate_straddles",
+    "EngCert.Core.interval_add_encloses",
+    "EngCert.Core.interval_sub_encloses",
+    "EngCert.Core.temp_reference_examples",
+    "EngCert.Core.working_clearance_proved_sound",
+    "EngCert.Core.working_clearance_refuted_sound",
+    "EngCert.Core.working_clearance_monotonic_in_penalties",
+    "EngCert.Core.rkd_cad_bom_qty_parity",
+    "EngCert.Core.rkd_no_ghost_callout",
+    "EngCert.Core.rkd_qty_kind_discipline",
+    "EngCert.Core.rkd_schematic_designators_closed",
+    "EngCert.Core.rkd_all_source_digests_verified",
+    "EngCert.qualified_physics_modes_backed_by_solver_physics",
+    "EngCert.qualified_unifies_all_revisions",
+    "EngCert.qualified_gci_bound_to_run_and_monotone",
+    "EngCert.qualified_cross_solver_truly_independent",
+    "EngCert.qualified_forbids_unauthorized_cad_defects",
+    "EngCert.qualified_working_clearance_guaranteed",
+    "EngCert.qualified_external_check_content_verified",
+    "EngCert.package_indeterminate_implies_not_qualified",
+    "EngCert.diagnose_iff_qualified",
+]
+
+
 def cmd_check_spec() -> int:
     env = _env_with_elan()
     t0 = time.perf_counter()
     subprocess.run(["lake", "build"], cwd=ROOT, env=env, check=True)
-    theorems = [
-        "EngCert.Core.unit_system_scales_positive",
-        "EngCert.Core.unit_system_power_consistent",
-        "EngCert.Core.gci_sound_forbids_tied_or_divergent",
-        "EngCert.Core.rkd_cad_bom_qty_parity",
-        "EngCert.Core.rkd_no_ghost_callout",
-        "EngCert.Core.rkd_schematic_designators_closed",
-        "EngCert.Core.rkd_all_source_digests_verified",
-        "EngCert.qualified_physics_modes_backed_by_solver_physics",
-        "EngCert.qualified_unifies_all_revisions",
-        "EngCert.qualified_gci_bound_to_run_and_monotone",
-        "EngCert.qualified_cross_solver_truly_independent",
-        "EngCert.qualified_forbids_unauthorized_cad_defects",
-        "EngCert.diagnose_iff_qualified",
-    ]
-    probe = "import EngCert\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
+    probe = "import EngCert\n" + "\n".join(f"#print axioms {t}" for t in UNIVERSAL_THEOREMS) + "\n"
     with tempfile.NamedTemporaryFile("w", suffix=".lean", encoding="utf-8", delete=False) as tf:
         tf.write(probe)
         tp = Path(tf.name)
@@ -72,7 +94,7 @@ def cmd_check_spec() -> int:
             if bad:
                 print(f"ERROR: non-standard axioms detected: {bad}\n{res.stdout}", file=sys.stderr)
                 return 2
-    print(f"OK: EngCert v4.2 compiled and all {len(theorems)} universal theorems verified ({dt:.2f}s).")
+    print(f"OK: EngCert v4.3 (Triad 1.0) compiled and all {len(UNIVERSAL_THEOREMS)} universal theorems verified ({dt:.2f}s).")
     print(res.stdout.strip())
     return 0
 
@@ -85,6 +107,11 @@ def _print_human_report(report: dict[str, Any]) -> None:
     total_s = report.get("total_elapsed_s", lean_s)
     ax_label = "std-only" if report.get("axioms") else "0"
     ch_sha = (report.get("charter_sha256") or "")[:12]
+
+    eng_sum = report.get("engineering_summary")
+    if isinstance(eng_sum, dict) and eng_sum.get("headline"):
+        print(eng_sum["headline"])
+
     print(
         f"{verdict} ({status}/{outcome}): {report['project']} [{report['revision']}] "
         f"(Lean4 kernel={report['kernel_verified']}, axioms={ax_label}, charter={ch_sha or 'inline'}, "
@@ -126,12 +153,23 @@ def _print_human_report(report: dict[str, Any]) -> None:
             if g.get("gci_status") != "pass":
                 for w in g.get("warnings", []):
                     print(f"    * GCI reason: {w}")
+        for wc in ext.get("workingClearances", []):
+            print(
+                f"  WorkingClearance [{wc['clearanceId']}]: g_work=[{wc['g_work_min_um']}, {wc['g_work_max_um']}] um "
+                f"(nom={wc['g_work_nom_um']} um, kind={wc['uncertaintyKind']}, femQual={wc['femQualified']})"
+            )
         for rkd in ext.get("rkdPackages", []):
             print(
                 f"  RKD [{rkd['packageId']}]: cad={rkd['n_cad_parts']}, bom={rkd['n_bom_items']}, "
                 f"callouts={rkd['n_drawing_callouts']}, E4={rkd['n_schematic_desigs']}, "
                 f"digests={rkd['n_source_digests']}"
             )
+
+    comp_warnings = report.get("completeness_warnings") or []
+    if comp_warnings:
+        print(f"Completeness warnings ({len(comp_warnings)}):")
+        for cw in comp_warnings:
+            print(f"  ! [{cw.get('code')}] {cw.get('message')}")
 
     if report["open_obligations"]:
         print(f"Open obligations ({len(report['open_obligations'])}):")
@@ -142,21 +180,25 @@ def _print_human_report(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.2).")
+    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.3 / Triad 1.0).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check-spec", help="Build EngCert v4.2 and audit all 13 universal theorems.")
+    sub.add_parser("check-spec", help="Build EngCert v4.3 and audit all universal theorems.")
 
     p_init = sub.add_parser("init", help="Scan a project directory into separate charter.draft.json, manifest.draft.json, and scan_report.json.")
     p_init.add_argument("project_dir", help="Project root directory containing STEP, solver files, and/or RKD SSOT JSONs.")
     p_init.add_argument("--out-dir", required=True, help="Output directory for the 3 generated draft files.")
     p_init.add_argument("--step", default=None, help="Explicit STEP file override.")
-    p_init.add_argument("--units", default="MM_N_tonne_s", choices=["SI_m_kg_s", "MM_N_tonne_s", "MM_N_kg_ms"])
+    p_init.add_argument(
+        "--units",
+        default="MM_N_tonne_s",
+        choices=["SI_m_kg_s", "MM_N_tonne_s", "MM_N_kg_ms", "SI-m", "mm-t-s", "mm-kg-ms"],
+    )
     p_init.add_argument("--skip-step-audit", action="store_true", help="Skip OpenCASCADE STEP audit during init.")
     p_init.add_argument("--cache-dir", default=None, help="Optional STEP audit cache directory.")
     p_init.add_argument("--json", action="store_true")
 
-    p_audit = sub.add_parser("audit", help="Run hardened v4.2 audit on separate frozen --charter and --manifest JSONs.")
+    p_audit = sub.add_parser("audit", help="Run hardened v4.3 audit on separate frozen --charter and --manifest JSONs.")
     p_audit.add_argument("--charter", required=True, help="Path to frozen charter.json.")
     p_audit.add_argument("--manifest", required=True, help="Path to artifact manifest.json.")
     p_audit.add_argument("--expected-charter-sha256", default=None, help="Optional CI lock: fail if charter SHA-256 differs.")
@@ -170,9 +212,16 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--charter", required=True, help="Path to frozen charter.json.")
     p_ver.add_argument("--evidence", required=True, help="Path to raw evidence JSON or `--out-evidence` bundle.")
     p_ver.add_argument("--expected-charter-sha256", default=None, help="Optional CI lock: fail if charter SHA-256 differs.")
+    p_ver.add_argument("--expected-evidence-sha256", default=None, help="Optional CI lock: fail if canonical evidence SHA-256 differs.")
     p_ver.add_argument("--out-cert", default=None)
     p_ver.add_argument("--lean-timeout", type=int, default=120)
     p_ver.add_argument("--json", action="store_true")
+
+    p_imp = sub.add_parser("impact", help="Compute selective invalidation set for changed design facets (fail-closed).")
+    p_imp.add_argument("--charter", required=True, help="Path to frozen charter.json.")
+    p_imp.add_argument("--manifest", default=None, help="Optional path to manifest.json for backing check inventory.")
+    p_imp.add_argument("--changed", action="append", required=True, help="Changed facet (repeatable), e.g. material:S1, drawing_designation:001.")
+    p_imp.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "check-spec":
@@ -183,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             args.project_dir,
             out_dir=args.out_dir,
             step_override=args.step,
-            unit_system=args.units,
+            unit_system=normalize_unit_system(args.units),
             skip_step_audit=args.skip_step_audit,
             cache_dir=args.cache_dir,
         )
@@ -201,10 +250,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "audit":
+        out_cert_p = Path(args.out_cert) if args.out_cert else None
+        if out_cert_p is not None:
+            out_cert_p.unlink(missing_ok=True)
         report = audit_project(
             args.charter,
             args.manifest,
-            out_cert=Path(args.out_cert) if args.out_cert else None,
+            out_cert=out_cert_p,
             out_evidence=Path(args.out_evidence) if args.out_evidence else None,
             cache_dir=Path(args.cache_dir) if args.cache_dir else None,
             expected_charter_sha256=args.expected_charter_sha256,
@@ -219,6 +271,9 @@ def main(argv: list[str] | None = None) -> int:
         return 3 if report["outcome"] == "INDETERMINATE" else 2
 
     if args.cmd == "verify":
+        out_cert_p = Path(args.out_cert) if args.out_cert else None
+        if out_cert_p is not None:
+            out_cert_p.unlink(missing_ok=True)
         cpath = Path(args.charter).resolve()
         epath = Path(args.evidence).resolve()
         charter_sha = sha256_file(cpath)
@@ -226,7 +281,6 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Charter SHA-256 mismatch: expected {args.expected_charter_sha256}, got {charter_sha}")
         charter = load_strict_json(cpath)
         ev_raw = load_strict_json(epath)
-        # P1 fix: transparently accept BOTH raw evidence.json AND `--out-evidence` envelope!
         if isinstance(ev_raw, dict) and "evidence" in ev_raw and "cad" not in ev_raw:
             ev_ch_sha = ev_raw.get("charter_sha256")
             if ev_ch_sha and str(ev_ch_sha).lower() != charter_sha.lower():
@@ -235,12 +289,26 @@ def main(argv: list[str] | None = None) -> int:
                     f"which does NOT match --charter SHA-256={charter_sha}."
                 )
             evidence = ev_raw["evidence"]
+            ev_sha = ev_raw.get("evidence_sha256")
+            if not isinstance(ev_sha, str) or not ev_sha.strip():
+                raise ValueError("Evidence bundle envelope is missing mandatory `evidence_sha256`.")
+            actual_ev_sha = canonical_evidence_sha256(evidence)
+            if ev_sha.lower() != actual_ev_sha.lower():
+                raise ValueError(
+                    f"Evidence bundle tampered: declared evidence_sha256={ev_sha} "
+                    f"!= computed {actual_ev_sha}."
+                )
         else:
             evidence = ev_raw
+            actual_ev_sha = canonical_evidence_sha256(evidence)
+        if args.expected_evidence_sha256 and actual_ev_sha.lower() != args.expected_evidence_sha256.strip().lower():
+            raise ValueError(
+                f"Evidence SHA-256 mismatch: expected {args.expected_evidence_sha256}, got {actual_ev_sha}"
+            )
         report = verify_package(
             charter,
             evidence,
-            out_cert=Path(args.out_cert) if args.out_cert else None,
+            out_cert=out_cert_p,
             charter_sha256=charter_sha,
             lean_timeout_s=args.lean_timeout,
         )
@@ -251,6 +319,17 @@ def main(argv: list[str] | None = None) -> int:
         if report["outcome"] == "PROVED":
             return 0
         return 3 if report["outcome"] == "INDETERMINATE" else 2
+
+    if args.cmd == "impact":
+        cpath = Path(args.charter).resolve()
+        charter = load_strict_json(cpath)
+        manifest = load_strict_json(Path(args.manifest).resolve()) if args.manifest else None
+        result = compute_invalidation_impact(charter, list(args.changed), manifest=manifest)
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(result["summary_text"])
+        return 0
 
     return 1
 

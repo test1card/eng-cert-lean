@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Hardened engineering & RKD audit pipeline (v4.1).
+"""Hardened engineering & RKD audit pipeline (v4.3 / Triad 1.0).
 
-Closes all P0 & P1 pipeline TCB findings from independent GPT-6.3-Astra Red-Team audit:
-  - Strict JSON parsing: rejects duplicate keys, NaN/Inf, string booleans ("false"), and unknown top-level keys.
-  - Charter owns ALL tolerances & extraction policies: `geometryPolicy` (`volTolMm3`, `contactTolMm`),
-    `artifactPolicies` (`extractMetrics`), and `runAuditPolicies` (`singleLayerAuditKey`).
-    `manifest.json` contains ONLY typed file paths and is forbidden from setting tolerances/scales.
-  - Optional `--expected-charter-sha256` lock for trusted CI enforcement.
-  - Unlinks stale `out_cert` whenever verdict is not `PROVED` (prevents stale green Cert.lean reuse).
-  - External subprocess timeout on Lean 4 (`INDETERMINATE` vs `PROVED` vs `REFUTED`).
-  - `verify_package` accepts both raw `evidence.json` and `--out-evidence` bundle envelopes.
+Triad 1.0 upgrades:
+  - Content verification of external tool reports (`triad_envelope.v1`, §3.3): `ownerTool`,
+    `toolVersion`, `scope` (`check_type`), `modes_checked`, `checked_items`, `skipped_checks`,
+    `open_limitations`, `status`, and `agent_assumption` detection are extracted strictly from
+    the JSON report file on disk — NEVER trusted from `manifest.json`.
+  - Cross-disciplinary Working Clearance (`working_clearance.v1`, §7) combining `MechDfX`
+    `working_clearance_cad.v1` + `FEMis` `working_clearance_fem.v1` in exact micrometers.
+  - First-class 3-valued Lean 4 kernel verdicts: `PROVED` (exit 0), `INDETERMINATE` (exit 3,
+    kernel-proved `PackageIndeterminate` when uncertainty straddles a bound), `REFUTED` (exit 2).
+  - Canonical `triad_requirement.v1` validation, `completeness_warnings`, and §10 engineering summary.
+  - Python 3.11+ compatible (zero PEP 701 backslashes in f-string expressions).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -24,15 +27,30 @@ import time
 from pathlib import Path
 from typing import Any
 
-from engcert.fem_extractor import UNIT_SCALES, extract_gci_study, extract_solver_run
+from engcert.fem_extractor import (
+    PROVENANCE_KIND_MAP,
+    UNCERTAINTY_KIND_MAP,
+    UNIT_SCALES,
+    extract_gci_study,
+    extract_solver_run,
+    normalize_unit_system,
+)
+from engcert.requirements import (
+    build_engineering_summary,
+    compute_completeness_warnings,
+    validate_triad_charter_alignment,
+    validate_triad_requirement,
+)
 from engcert.rkd_extractor import extract_rkd_package
 from engcert.step_extractor import extract_step_evidence, sha256_file
 
 ROOT = Path(__file__).resolve().parent.parent
 VALID_GCI_STATUSES = {"pass", "marginal", "warn", "inconclusive", "reject"}
-VALID_CHECK_STATUSES = {"pass", "warn", "fail", "inconclusive", "usageError"}
+VALID_CHECK_STATUSES = {"pass", "qualified", "diagnostic", "warn", "fail", "inconclusive", "usageError"}
 VALID_CAD_STATUSES = {"modeled", "consumable", "reference"}
+VALID_QTY_KINDS = {"discrete", "continuousMilli", "asRequired"}
 VALID_MODE_KINDS = {"physics", "rkd", "artifact"}
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _ALLOWED_STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 _CHARTER_ALLOWED_KEYS = {
     "projectName",
@@ -43,6 +61,7 @@ _CHARTER_ALLOWED_KEYS = {
     "artifactPolicies",
     "runAuditPolicies",
     "requirements",
+    "triadRequirements",
 }
 _MANIFEST_ALLOWED_KEYS = {
     "revision",
@@ -52,6 +71,7 @@ _MANIFEST_ALLOWED_KEYS = {
     "rkdPackages",
     "artifacts",
     "externalChecks",
+    "workingClearances",
 }
 
 
@@ -81,6 +101,22 @@ def _strict_bool(v: Any, field: str) -> bool:
     return v
 
 
+def _strict_int(v: Any, field: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"Expected strict integer for {field}, got {v!r}")
+    return v
+
+
+def _is_hex64(s: Any) -> bool:
+    return isinstance(s, str) and bool(_HEX64_RE.match(s))
+
+
+def canonical_evidence_sha256(evidence_pkg: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 of an extracted EvidencePackage for tamper detection in `verify`."""
+    raw = json.dumps(evidence_pkg, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _env_with_elan() -> dict[str, str]:
     env = os.environ.copy()
     elan_bin = Path.home() / ".elan" / "bin"
@@ -92,6 +128,10 @@ def _env_with_elan() -> dict[str, str]:
 def _lean_str(s: str) -> str:
     esc = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     return f'"{esc}"'
+
+
+def _lean_str_list(xs: list[Any]) -> str:
+    return "[" + ", ".join(_lean_str(str(x)) for x in xs) + "]"
 
 
 def _lean_int(v: int) -> str:
@@ -113,9 +153,24 @@ def _lean_bool(v: bool) -> str:
 
 
 def _lean_unit_system(u: str) -> str:
-    if u not in UNIT_SCALES:
-        raise ValueError(f"Invalid UnitSystem {u!r}")
-    return f".{u}"
+    norm = normalize_unit_system(u)
+    return f".{norm}"
+
+
+def _lean_uncertainty_kind(k: Any) -> str:
+    if not isinstance(k, str) or k not in UNCERTAINTY_KIND_MAP:
+        raise ValueError(f"Invalid UncertaintyKind {k!r}; expected exact token in {sorted(UNCERTAINTY_KIND_MAP)}")
+    return f".{UNCERTAINTY_KIND_MAP[k]}"
+
+
+def _lean_uncertainty_kind_list(ks: list[Any]) -> str:
+    return "[" + ", ".join(_lean_uncertainty_kind(k) for k in ks) + "]"
+
+
+def _lean_provenance_kind(p: Any) -> str:
+    if not isinstance(p, str) or p not in PROVENANCE_KIND_MAP:
+        raise ValueError(f"Invalid ProvenanceKind {p!r}; expected exact token in {sorted(PROVENANCE_KIND_MAP)}")
+    return f".{PROVENANCE_KIND_MAP[p]}"
 
 
 def _lean_mode_spec(m: Any) -> str:
@@ -129,6 +184,20 @@ def _lean_mode_spec(m: Any) -> str:
 
 def _lean_metrics(ms: list[dict[str, Any]]) -> str:
     items = [f"{{ key := {_lean_str(str(m['key']))}, value := {_lean_int(m['value'])} }}" for m in ms]
+    return "[" + ", ".join(items) + "]"
+
+
+def _lean_intervals(ims: list[dict[str, Any]]) -> str:
+    items = [
+        "{ "
+        f"metric := {_lean_str(str(m['metric']))}, "
+        f"nominal := {_lean_int(m['nominal'])}, "
+        f"halfWidth := {_lean_int(m['halfWidth'])}, "
+        f"uncertaintyKind := {_lean_uncertainty_kind(m['uncertaintyKind'])}, "
+        f"provenance := {_lean_provenance_kind(m['provenance'])} "
+        "}"
+        for m in ims
+    ]
     return "[" + ", ".join(items) + "]"
 
 
@@ -197,6 +266,24 @@ def _lean_requirement(req: dict[str, Any]) -> str:
             f"{_lean_nat(req['formalOrderMilli'])} {_lean_nat(req['maxGciPermille'])} "
             f"{_lean_bool(am)}"
         )
+    if t == "intervalUpperBound":
+        kinds = req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))
+        return (
+            f".intervalUpperBound {rid} {_lean_str(req['mode'])} {_lean_str(req['runId'])} "
+            f"{_lean_str(req['metric'])} {_lean_int(req['limit'])} {_lean_uncertainty_kind_list(kinds)}"
+        )
+    if t == "intervalLowerBound":
+        kinds = req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))
+        return (
+            f".intervalLowerBound {rid} {_lean_str(req['mode'])} {_lean_str(req['runId'])} "
+            f"{_lean_str(req['metric'])} {_lean_int(req['limit'])} {_lean_uncertainty_kind_list(kinds)}"
+        )
+    if t == "workingClearance":
+        kinds = req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))
+        return (
+            f".workingClearance {rid} {_lean_str(req['mode'])} {_lean_str(req['clearanceId'])} "
+            f"{_lean_int(req['gReqUm'])} {_lean_uncertainty_kind_list(kinds)}"
+        )
     if t == "cadLowerBound":
         return f".cadLowerBound {rid} {_lean_str(req['metric'])} {_lean_int(req['minVal'])}"
     if t == "cadUpperBound":
@@ -210,9 +297,12 @@ def _lean_requirement(req: dict[str, Any]) -> str:
         )
     if t == "externalCheckPassed":
         aw = _strict_bool(req.get("allowWarn", False), f"requirements[{req['reqId']}].allowWarn")
+        req_items = list(req.get("requiredItems", []))
+        allowed_skipped = list(req.get("allowedSkipped", []))
         return (
             f".externalCheckPassed {rid} {_lean_str(req['mode'])} {_lean_str(req['checkId'])} "
-            f"{_lean_str(req['expectedOwner'])} {_lean_str(req['expectedScope'])} {_lean_bool(aw)}"
+            f"{_lean_str(req['expectedOwner'])} {_lean_str(req['expectedScope'])} {_lean_bool(aw)} "
+            f"{_lean_str_list(req_items)} {_lean_str_list(allowed_skipped)}"
         )
     raise ValueError(f"Unsupported requirement type: {t!r}")
 
@@ -231,13 +321,27 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
         st = str(b["cadStatus"])
         if st not in VALID_CAD_STATUSES:
             raise ValueError(f"Invalid cadStatus {st!r}")
+        qk = str(b.get("qtyKind", "discrete"))
+        if qk not in VALID_QTY_KINDS:
+            raise ValueError(f"Invalid qtyKind {qk!r}")
+        ar_raw = b.get("arJustification", "")
+        if not isinstance(ar_raw, str):
+            raise ValueError(f"bomItems[{b['partNumber']}].arJustification must be a string, got {ar_raw!r}")
+        ar_just = ar_raw
         boms.append(
-            f"{{ partNumber := {_lean_str(b['partNumber'])}, balloon := {_lean_str(b['balloon'])}, qty := {_lean_nat(b['qty'])}, massEachMg := {_lean_nat(b['massEachMg'])}, material := {_lean_str(b['material'])}, cadStatus := .{st} }}"
+            f"{{ partNumber := {_lean_str(b['partNumber'])}, balloon := {_lean_str(b['balloon'])}, "
+            f"qty := {_lean_nat(b['qty'])}, qtyKind := .{qk}, arJustification := {_lean_str(ar_just)}, "
+            f"massEachMg := {_lean_nat(b['massEachMg'])}, material := {_lean_str(b['material'])}, cadStatus := .{st} }}"
         )
-    calls = ", ".join(
-        f"{{ balloon := {_lean_str(c['balloon'])}, partNumber := {_lean_str(c['partNumber'])}, qty := {_lean_nat(c['qty'])}, material := {_lean_str(c['material'])} }}"
-        for c in r.get("drawingCallouts", [])
-    )
+    calls = []
+    for c in r.get("drawingCallouts", []):
+        qk = str(c.get("qtyKind", "discrete"))
+        if qk not in VALID_QTY_KINDS:
+            raise ValueError(f"Invalid callout qtyKind {qk!r}")
+        calls.append(
+            f"{{ balloon := {_lean_str(c['balloon'])}, partNumber := {_lean_str(c['partNumber'])}, "
+            f"qty := {_lean_nat(c['qty'])}, qtyKind := .{qk}, material := {_lean_str(c['material'])} }}"
+        )
     schs = ", ".join(
         f"{{ designator := {_lean_str(d['designator'])}, partNumber := {_lean_str(d['partNumber'])} }}"
         for d in r.get("schematicDesigs", [])
@@ -247,6 +351,8 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
         for d in r.get("bomDesigs", [])
     )
     stds = ", ".join(_lean_str(str(s)) for s in r.get("citedStandards", []))
+    boms_str = ", ".join(boms)
+    calls_str = ", ".join(calls)
     return (
         "    {\n"
         f"      packageId := {_lean_str(r['packageId'])},\n"
@@ -255,11 +361,49 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
         f"      declaredTotalMassMg := {_lean_nat(r['declaredTotalMassMg'])},\n"
         f"      sourceDigests := [{srcs}],\n"
         f"      cadParts := [{cads}],\n"
-        f"      bomItems := [{', '.join(boms)}],\n"
-        f"      drawingCallouts := [{calls}],\n"
+        f"      bomItems := [{boms_str}],\n"
+        f"      drawingCallouts := [{calls_str}],\n"
         f"      schematicDesigs := [{schs}],\n"
         f"      bomDesigs := [{bdes}],\n"
         f"      citedStandards := [{stds}]\n"
+        "    }"
+    )
+
+
+def _lean_working_clearance(wc: dict[str, Any]) -> str:
+    c = wc["cad"]
+    f = wc["fem"]
+    return (
+        "    {\n"
+        f"      clearanceId := {_lean_str(wc['clearanceId'])},\n"
+        "      cad := {\n"
+        f"        clearanceId := {_lean_str(c['clearanceId'])},\n"
+        f"        cadSha256 := {_lean_str(c['cadSha256'])},\n"
+        f"        reportSha256 := {_lean_str(c['reportSha256'])},\n"
+        f"        gCadMinUm := {_lean_int(c['gCadMinUm'])},\n"
+        f"        dgMfgUm := {_lean_int(c['dgMfgUm'])},\n"
+        f"        dgAsmUm := {_lean_int(c['dgAsmUm'])},\n"
+        f"        provGCad := {_lean_provenance_kind(c['provGCad'])},\n"
+        f"        provDgMfg := {_lean_provenance_kind(c['provDgMfg'])},\n"
+        f"        provDgAsm := {_lean_provenance_kind(c['provDgAsm'])},\n"
+        f"        envelopeValid := {_lean_bool(_strict_bool(c['envelopeValid'], 'cad.envelopeValid'))}\n"
+        "      },\n"
+        "      fem := {\n"
+        f"        clearanceId := {_lean_str(f['clearanceId'])},\n"
+        f"        cadSha256 := {_lean_str(f['cadSha256'])},\n"
+        f"        solverSha256 := {_lean_str(f['solverSha256'])},\n"
+        f"        reportSha256 := {_lean_str(f['reportSha256'])},\n"
+        f"        mode := {_lean_str(f['mode'])},\n"
+        f"        dgThermalUm := {_lean_int(f['dgThermalUm'])},\n"
+        f"        dgMechUm := {_lean_int(f['dgMechUm'])},\n"
+        f"        uNumUm := {_lean_int(f['uNumUm'])},\n"
+        f"        uncertaintyKind := {_lean_uncertainty_kind(f['uncertaintyKind'])},\n"
+        f"        provDgThermal := {_lean_provenance_kind(f['provDgThermal'])},\n"
+        f"        provDgMech := {_lean_provenance_kind(f['provDgMech'])},\n"
+        f"        provUNum := {_lean_provenance_kind(f['provUNum'])},\n"
+        f"        femQualified := {_lean_bool(_strict_bool(f['femQualified'], 'fem.femQualified'))},\n"
+        f"        envelopeValid := {_lean_bool(_strict_bool(f['envelopeValid'], 'fem.envelopeValid'))}\n"
+        "      }\n"
         "    }"
     )
 
@@ -298,7 +442,8 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         f"      cadHash := {_lean_str(r['cadHash'])},\n"
         f"      runCompleted := {_lean_bool(_strict_bool(r['runCompleted'], 'runCompleted'))},\n"
         f"      solverErrors := {_lean_nat(r['solverErrors'])},\n"
-        f"      metrics := {_lean_metrics(r.get('metrics', []))}\n"
+        f"      metrics := {_lean_metrics(r.get('metrics', []))},\n"
+        f"      intervals := {_lean_intervals(r.get('intervals', []))}\n"
         "    }"
         for r in pkg.get("runs", [])
     ]
@@ -355,25 +500,42 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         st = str(ec["status"])
         if st not in VALID_CHECK_STATUSES:
             raise ValueError(f"Invalid external check status {st!r}")
+        # P0-5 fix: NO permissive defaults! Stripping `envelopeStatusOk` or `hasAgentAssumption` MUST fail closed!
+        if "envelopeStatusOk" not in ec or "hasAgentAssumption" not in ec:
+            raise ValueError(
+                f"External check '{ec.get('checkId')}' is missing mandatory security field "
+                "`envelopeStatusOk` or `hasAgentAssumption`."
+            )
+        env_ok = _strict_bool(ec["envelopeStatusOk"], f"externalChecks[{ec['checkId']}].envelopeStatusOk")
+        has_aa = _strict_bool(ec["hasAgentAssumption"], f"externalChecks[{ec['checkId']}].hasAgentAssumption")
         ext_lines.append(
             "    {\n"
             f"      checkId := {_lean_str(ec['checkId'])},\n"
             f"      ownerTool := {_lean_str(ec['ownerTool'])},\n"
             f"      toolVersion := {_lean_str(ec['toolVersion'])},\n"
             f"      scope := {_lean_str(ec['scope'])},\n"
+            f"      revision := {_lean_str(str(ec.get('revision', '')))},\n"
             f"      inputSha256 := {_lean_str(ec['inputSha256'])},\n"
             f"      reportSha256 := {_lean_str(ec['reportSha256'])},\n"
             f"      cadHash := {_lean_str(ec['cadHash'])},\n"
+            f"      modesChecked := {_lean_str_list(ec.get('modesChecked', []))},\n"
+            f"      checkedItems := {_lean_str_list(ec.get('checkedItems', []))},\n"
+            f"      skippedChecks := {_lean_str_list(ec.get('skippedChecks', []))},\n"
+            f"      openLimitations := {_lean_str_list(ec.get('openLimitations', []))},\n"
+            f"      envelopeStatusOk := {_lean_bool(env_ok)},\n"
+            f"      hasAgentAssumption := {_lean_bool(has_aa)},\n"
             f"      status := .{st}\n"
             "    }"
         )
 
-    # P1-7 Python 3.11 compatibility: pre-join newline lists outside f-string expressions!
+    wc_lines = [_lean_working_clearance(wc) for wc in pkg.get("workingClearances", [])]
+
     runs_body = ",\n".join(run_lines)
     gci_body = ",\n".join(gci_lines)
     rkd_body = ",\n".join(rkd_lines)
     arts_body = ",\n".join(art_lines)
     exts_body = ",\n".join(ext_lines)
+    wcs_body = ",\n".join(wc_lines)
     header_comment = f"/- Frozen Charter SHA-256: {charter_sha256} -/\n" if charter_sha256 else ""
     return f"""{header_comment}import EngCert
 
@@ -422,6 +584,9 @@ def evidence : EvidencePackage := {{
   ],
   externalChecks := [
 {exts_body}
+  ],
+  workingClearances := [
+{wcs_body}
   ]
 }}
 """
@@ -432,6 +597,7 @@ def _ensure_spec_built(env: dict[str, str]) -> None:
     spec_files = [
         ROOT / "EngCert" / "Core" / "Units.lean",
         ROOT / "EngCert" / "Core" / "Physics.lean",
+        ROOT / "EngCert" / "Core" / "Intervals.lean",
         ROOT / "EngCert" / "Core" / "RkdSsot.lean",
         ROOT / "EngCert" / "Spec.lean",
     ]
@@ -465,15 +631,18 @@ def _parse_lean_diag_list(stdout: str) -> list[str]:
 
 
 def _audit_theorem_axioms(stdout: str, theorem_name: str) -> tuple[bool, list[str]]:
-    if "sorryAx" in stdout or "ofReduceBool" in stdout or "trustCompiler" in stdout:
-        return False, ["FORBIDDEN_AXIOM"]
-    if f"'{theorem_name}' does not depend on any axioms" in stdout:
-        return True, []
+    """P1 fix: inspect ONLY the `#print axioms` line(s) for `theorem_name` (never `#eval` diagnostic strings!)."""
+    no_ax_line = f"'{theorem_name}' does not depend on any axioms"
     dep_prefix = f"'{theorem_name}' depends on axioms:"
     for line in stdout.splitlines():
-        if dep_prefix in line:
-            ax_part = line.split(dep_prefix, 1)[1].strip().strip("[]")
+        s = line.strip()
+        if s == no_ax_line:
+            return True, []
+        if s.startswith(dep_prefix):
+            ax_part = s[len(dep_prefix):].strip().strip("[]")
             axioms = [a.strip() for a in ax_part.split(",") if a.strip()]
+            if any(bad in ax for ax in axioms for bad in ("sorryAx", "ofReduceBool", "trustCompiler")):
+                return False, ["FORBIDDEN_AXIOM"]
             if set(axioms).issubset(_ALLOWED_STANDARD_AXIOMS):
                 return True, axioms
             return False, axioms
@@ -488,12 +657,25 @@ def verify_package(
     charter_sha256: str = "",
     lean_timeout_s: int = 120,
 ) -> dict[str, Any]:
+    # P1 fix: remove any stale green certificate BEFORE any validation/extraction error can abort!
+    if out_cert is not None:
+        out_cert.unlink(missing_ok=True)
+    if charter.get("triadRequirements"):
+        vtreqs = [validate_triad_requirement(r, idx=i) for i, r in enumerate(charter["triadRequirements"])]
+        validate_triad_charter_alignment(vtreqs, list(charter.get("requirements", [])))
+
     env = _env_with_elan()
     if shutil.which("lake", path=env.get("PATH")) is None:
         raise RuntimeError("Lean 4 `lake` binary not found on PATH or ~/.elan/bin")
 
     _ensure_spec_built(env)
     defs = render_lean_defs(charter, pkg, charter_sha256=charter_sha256)
+    comp_warnings = compute_completeness_warnings(charter)
+
+    def _finalize(rep: dict[str, Any]) -> dict[str, Any]:
+        rep["completeness_warnings"] = comp_warnings
+        rep["engineering_summary"] = build_engineering_summary(charter, rep)
+        return rep
 
     t0 = time.perf_counter()
     cert_src = (
@@ -507,26 +689,27 @@ def verify_package(
     if res is None:
         if out_cert is not None:
             out_cert.unlink(missing_ok=True)
-        return {
-            "status": "INDETERMINATE",
-            "outcome": "INDETERMINATE",
-            "verdict": "NO-GO",
-            "kernel_verified": False,
-            "axioms": [],
-            "charter_sha256": charter_sha256 or None,
-            "lean_elapsed_s": round(elapsed_s, 3),
-            "project": charter["projectName"],
-            "revision": pkg.get("revision", "unknown"),
-            "open_obligations": [f"[LEAN/TIMEOUT] Lean 4 verification exceeded {lean_timeout_s}s timeout."],
-            "cert_path": None,
-        }
+        return _finalize(
+            {
+                "status": "INDETERMINATE",
+                "outcome": "INDETERMINATE",
+                "verdict": "NO-GO",
+                "kernel_verified": False,
+                "axioms": [],
+                "charter_sha256": charter_sha256 or None,
+                "lean_elapsed_s": round(elapsed_s, 3),
+                "project": charter["projectName"],
+                "revision": pkg.get("revision", "unknown"),
+                "open_obligations": [f"[LEAN/TIMEOUT] Lean 4 verification exceeded {lean_timeout_s}s timeout."],
+                "cert_path": None,
+            }
+        )
 
     ax_ok, axioms = _audit_theorem_axioms(res.stdout, "certificate")
     no_sorry = "sorry" not in res.stderr.lower()
 
     if res.returncode == 0 and ax_ok and no_sorry:
         if out_cert is not None:
-            # P1-7 atomic certificate publication via temp file + os.replace
             out_cert.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 "w", suffix=".lean.tmp", dir=out_cert.parent, encoding="utf-8", delete=False
@@ -534,23 +717,79 @@ def verify_package(
                 tf.write(cert_src)
                 tmp_cert = Path(tf.name)
             os.replace(tmp_cert, out_cert)
-        return {
-            "status": "QUALIFIED",
-            "outcome": "PROVED",
-            "verdict": "GO",
-            "kernel_verified": True,
-            "axioms": axioms,
-            "charter_sha256": charter_sha256 or None,
-            "lean_elapsed_s": round(elapsed_s, 3),
-            "project": charter["projectName"],
-            "revision": pkg.get("revision", "unknown"),
-            "open_obligations": [],
-            "cert_path": str(out_cert) if out_cert else None,
-        }
+        return _finalize(
+            {
+                "status": "QUALIFIED",
+                "outcome": "PROVED",
+                "verdict": "GO",
+                "kernel_verified": True,
+                "axioms": axioms,
+                "charter_sha256": charter_sha256 or None,
+                "lean_elapsed_s": round(elapsed_s, 3),
+                "project": charter["projectName"],
+                "revision": pkg.get("revision", "unknown"),
+                "open_obligations": [],
+                "cert_path": str(out_cert) if out_cert else None,
+            }
+        )
 
-    # P1 fix: remove any stale green Cert.lean from a previous run!
+    # Remove any stale green Cert.lean from a previous run!
     if out_cert is not None:
         out_cert.unlink(missing_ok=True)
+
+    # Check kernel-proved 3-valued `PackageIndeterminate` when charter has interval/clearance requirements
+    has_interval_reqs = any(
+        r.get("type") in ("intervalUpperBound", "intervalLowerBound", "workingClearance")
+        for r in charter.get("requirements", [])
+    )
+    if has_interval_reqs:
+        ind_src = (
+            defs
+            + "\ntheorem indeterminate : PackageIndeterminate charter evidence := by\n  decide\n\n"
+            + "#print axioms indeterminate\n"
+            + "#eval diagnosePackage charter evidence\n"
+        )
+        t_ind = time.perf_counter()
+        res_ind = _run_lean_file(ind_src, env, timeout_s=lean_timeout_s)
+        elapsed_s += time.perf_counter() - t_ind
+        if res_ind is None:
+            return _finalize(
+                {
+                    "status": "INDETERMINATE",
+                    "outcome": "INDETERMINATE",
+                    "verdict": "NO-GO",
+                    "kernel_verified": False,
+                    "axioms": [],
+                    "charter_sha256": charter_sha256 or None,
+                    "lean_elapsed_s": round(elapsed_s, 3),
+                    "project": charter["projectName"],
+                    "revision": pkg.get("revision", "unknown"),
+                    "open_obligations": [f"[LEAN/TIMEOUT] Lean 4 indeterminate check exceeded {lean_timeout_s}s timeout."],
+                    "cert_path": None,
+                }
+            )
+        ind_ax_ok, ind_axioms = _audit_theorem_axioms(res_ind.stdout, "indeterminate")
+        if res_ind.returncode == 0 and ind_ax_ok and "sorry" not in res_ind.stderr.lower():
+            eval_lines = [
+                ln for ln in res_ind.stdout.splitlines()
+                if "does not depend on any axioms" not in ln and "depends on axioms:" not in ln
+            ]
+            obligations = _parse_lean_diag_list("\n".join(eval_lines))
+            return _finalize(
+                {
+                    "status": "INDETERMINATE",
+                    "outcome": "INDETERMINATE",
+                    "verdict": "NO-GO",
+                    "kernel_verified": True,
+                    "axioms": ind_axioms,
+                    "charter_sha256": charter_sha256 or None,
+                    "lean_elapsed_s": round(elapsed_s, 3),
+                    "project": charter["projectName"],
+                    "revision": pkg.get("revision", "unknown"),
+                    "open_obligations": obligations,
+                    "cert_path": None,
+                }
+            )
 
     refute_src = (
         defs
@@ -563,19 +802,21 @@ def verify_package(
     elapsed_s += time.perf_counter() - t1
 
     if res_ref is None:
-        return {
-            "status": "INDETERMINATE",
-            "outcome": "INDETERMINATE",
-            "verdict": "NO-GO",
-            "kernel_verified": False,
-            "axioms": [],
-            "charter_sha256": charter_sha256 or None,
-            "lean_elapsed_s": round(elapsed_s, 3),
-            "project": charter["projectName"],
-            "revision": pkg.get("revision", "unknown"),
-            "open_obligations": [f"[LEAN/TIMEOUT] Lean 4 refutation exceeded {lean_timeout_s}s timeout."],
-            "cert_path": None,
-        }
+        return _finalize(
+            {
+                "status": "INDETERMINATE",
+                "outcome": "INDETERMINATE",
+                "verdict": "NO-GO",
+                "kernel_verified": False,
+                "axioms": [],
+                "charter_sha256": charter_sha256 or None,
+                "lean_elapsed_s": round(elapsed_s, 3),
+                "project": charter["projectName"],
+                "revision": pkg.get("revision", "unknown"),
+                "open_obligations": [f"[LEAN/TIMEOUT] Lean 4 refutation exceeded {lean_timeout_s}s timeout."],
+                "cert_path": None,
+            }
+        )
 
     ref_ax_ok, ref_axioms = _audit_theorem_axioms(res_ref.stdout, "refuted")
     eval_lines = [
@@ -587,19 +828,21 @@ def verify_package(
         obligations = [res.stderr.strip()]
 
     kernel_refuted = bool(res_ref.returncode == 0 and ref_ax_ok)
-    return {
-        "status": "WITHHELD" if kernel_refuted else "INDETERMINATE",
-        "outcome": "REFUTED" if kernel_refuted else "INDETERMINATE",
-        "verdict": "NO-GO",
-        "kernel_verified": kernel_refuted,
-        "axioms": ref_axioms,
-        "charter_sha256": charter_sha256 or None,
-        "lean_elapsed_s": round(elapsed_s, 3),
-        "project": charter["projectName"],
-        "revision": pkg.get("revision", "unknown"),
-        "open_obligations": obligations,
-        "cert_path": None,
-    }
+    return _finalize(
+        {
+            "status": "WITHHELD" if kernel_refuted else "INDETERMINATE",
+            "outcome": "REFUTED" if kernel_refuted else "INDETERMINATE",
+            "verdict": "NO-GO",
+            "kernel_verified": kernel_refuted,
+            "axioms": ref_axioms,
+            "charter_sha256": charter_sha256 or None,
+            "lean_elapsed_s": round(elapsed_s, 3),
+            "project": charter["projectName"],
+            "revision": pkg.get("revision", "unknown"),
+            "open_obligations": obligations,
+            "cert_path": None,
+        }
+    )
 
 
 def _resolve_path(raw_path: str, base_dir: Path) -> Path:
@@ -629,13 +872,39 @@ def _reject_unconfirmed(obj: Any, loc: str = "root") -> None:
             _reject_unconfirmed(v, f"{loc}[{idx}]")
 
 
+def _subtree_has_agent_assumption(obj: Any) -> bool:
+    """Recursively scan an entire provenance subtree (arbitrary dict/list depth) for `agent_assumption`."""
+    if isinstance(obj, str):
+        return obj.strip().lower() == "agent_assumption"
+    if isinstance(obj, dict):
+        return any(_subtree_has_agent_assumption(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_subtree_has_agent_assumption(v) for v in obj)
+    return False
+
+
+def _contains_agent_assumption(obj: Any) -> bool:
+    """Recursively detect any unconfirmed `agent_assumption` provenance inside a tool report JSON."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in ("provenance", "parameter_provenance", "source_provenance"):
+                if _subtree_has_agent_assumption(v):
+                    return True
+            if _contains_agent_assumption(v):
+                return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _contains_agent_assumption(item):
+                return True
+    return False
+
+
 def _extract_artifact_record(
     spec: dict[str, Any],
     *,
     base_dir: Path,
     charter_extract_metrics: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    # P0-1 fix: forbid extractMetrics/scale/round overrides in manifest.json — they MUST come from frozen Charter!
     for forbidden in ("extraMetrics", "metrics", "cadHashOverride", "extractMetrics", "extractMatches"):
         if forbidden in spec:
             raise ValueError(
@@ -657,12 +926,34 @@ def _extract_artifact_record(
             cad_hash = str(_nested_get(payload, list(spec["cadStepShaKeys"])))
         except (KeyError, IndexError, TypeError):
             cad_hash = ""
+        # Pass-2 P1 fix: cadStepShaKeys MUST NOT override a conflicting canonical cad_sha256 on the artifact!
+        if isinstance(payload, dict) and cad_hash:
+            for canonical_cad in (
+                payload.get("cad_sha256"),
+                (payload.get("triad_envelope") or {}).get("cad_sha256") if isinstance(payload.get("triad_envelope"), dict) else None,
+            ):
+                if canonical_cad is not None and str(canonical_cad).strip() and str(canonical_cad).strip().lower() != cad_hash.lower():
+                    cad_hash = ""
+                    break
     elif spec.get("provenanceManifestPath"):
         ppath = _resolve_path(spec["provenanceManifestPath"], base_dir)
         if ppath.is_file():
             pm = load_strict_json(ppath)
             if str(pm.get("artifact_sha256", "")) == art_sha:
                 cad_hash = str(pm.get("step_sha256", ""))
+
+    # P0-2 fix: reject artifact JSON containing unconfirmed `agent_assumption` OR explicit `DIAGNOSTIC`/`FAIL`/`INCONCLUSIVE` status!
+    has_aa = _contains_agent_assumption(payload)
+    bad_status = False
+    if isinstance(payload, dict):
+        for st_val in (
+            payload.get("status"),
+            (payload.get("triad_envelope") or {}).get("status") if isinstance(payload.get("triad_envelope"), dict) else None,
+        ):
+            if st_val is not None and str(st_val).strip().upper() not in ("PASS", "QUALIFIED"):
+                bad_status = True
+    if has_aa or bad_status:
+        cad_hash = ""
 
     metrics: dict[str, int] = {}
     for metric_key, spec_val in (charter_extract_metrics or {}).items():
@@ -713,6 +1004,10 @@ def _map_external_status(raw: Any) -> str:
     s = str(raw or "").strip().upper()
     if s == "PASS":
         return "pass"
+    if s == "QUALIFIED":
+        return "qualified"
+    if s == "DIAGNOSTIC":
+        return "diagnostic"
     if s == "WARN":
         return "warn"
     if s == "FAIL":
@@ -722,44 +1017,288 @@ def _map_external_status(raw: Any) -> str:
     return "usageError"
 
 
+def _strict_str_list_field(obj: dict[str, Any], key: str) -> tuple[bool, list[str]]:
+    """P0-4 Pass-2 fix: require strict JSON list of non-blank strings; wrong types OR blank items like ' ' fail closed!"""
+    if key not in obj:
+        return False, []
+    val = obj[key]
+    if not isinstance(val, list) or not all(isinstance(x, str) and bool(x.strip()) for x in val):
+        return False, []
+    return True, [x.strip() for x in val]
+
+
 def _extract_external_check_record(
     spec: dict[str, Any],
     *,
     base_dir: Path,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """P0-A: Extract a mandatory external MechDfX / FEMis check report with live SHA-256 verification."""
+    """Triad 1.0 §3.3: Extract & verify external report CONTENT directly from `triad_envelope.v1` on disk.
+
+    NEVER trusts `ownerTool`, `toolVersion`, or `scope` from `manifest.json`!
+    """
     rpath = _resolve_path(spec["reportJsonPath"], base_dir)
     if not rpath.is_file():
         raise FileNotFoundError(f"External check report JSON not found: {rpath}")
     rep_sha = sha256_file(rpath)
     payload = load_strict_json(rpath)
+    if not isinstance(payload, dict):
+        raise ValueError(f"External check report must be a JSON object: {rpath}")
 
-    ipath = _resolve_path(spec["inputPath"], base_dir)
-    if not ipath.is_file():
-        raise FileNotFoundError(f"External check input file not found: {ipath}")
-    in_sha = sha256_file(ipath)
+    env_obj = payload.get("triad_envelope")
+    has_valid_envelope = isinstance(env_obj, dict) and env_obj.get("schema") == "triad_envelope.v1"
 
+    top_status_raw = payload.get("status")
+    if has_valid_envelope:
+        owner_tool = str(env_obj.get("tool") or "").strip().lower()
+        tool_version = str(env_obj.get("tool_version") or "").strip()
+        scope = str(env_obj.get("check_type") or "").strip()
+        revision = str(env_obj.get("revision") or "").strip()
+        env_cad_sha = str(env_obj.get("cad_sha256") or "").strip()
+        env_input_sha = str(env_obj.get("input_sha256") or "").strip()
+        ok_m, modes_checked = _strict_str_list_field(env_obj, "modes_checked")
+        ok_c, checked_items = _strict_str_list_field(env_obj, "checked_items")
+        ok_s, skipped_checks = _strict_str_list_field(env_obj, "skipped_checks")
+        ok_l, open_limitations = _strict_str_list_field(env_obj, "open_limitations")
+        env_status_raw = env_obj.get("status")
+        top_norm = str(top_status_raw or "").strip().upper()
+        env_norm = str(env_status_raw or "").strip().upper()
+        envelope_status_ok = bool(
+            top_norm and env_norm and top_norm == env_norm
+            and ok_m and ok_c and ok_s and ok_l
+            and _is_hex64(env_input_sha)
+        )
+        status = _map_external_status(env_status_raw if envelope_status_ok else "USAGE_ERROR")
+    else:
+        owner_tool = ""
+        tool_version = ""
+        scope = ""
+        revision = ""
+        env_cad_sha = ""
+        env_input_sha = ""
+        modes_checked = []
+        checked_items = []
+        skipped_checks = []
+        open_limitations = []
+        envelope_status_ok = False
+        status = _map_external_status(top_status_raw)
+
+    # P0-4 fix: Input SHA-256 MUST be valid 64-hex in triad_envelope AND match live inputPath!
+    in_sha = ""
+    ipath_str = ""
+    if spec.get("inputPath"):
+        ipath = _resolve_path(spec["inputPath"], base_dir)
+        if not ipath.is_file():
+            raise FileNotFoundError(f"External check input file not found: {ipath}")
+        ipath_str = str(ipath)
+        live_in_sha = sha256_file(ipath)
+        if not _is_hex64(env_input_sha) or env_input_sha.lower() != live_in_sha.lower():
+            in_sha = ""
+            envelope_status_ok = False
+        else:
+            in_sha = live_in_sha
+    elif _is_hex64(env_input_sha):
+        in_sha = env_input_sha
+
+    # CAD SHA-256 verification (provenance manifest + triad_envelope.cad_sha256 cross-check)
     cad_hash = ""
     if spec.get("provenanceManifestPath"):
         ppath = _resolve_path(spec["provenanceManifestPath"], base_dir)
         if ppath.is_file():
             pm = load_strict_json(ppath)
-            if str(pm.get("report_sha256", "")) == rep_sha and str(pm.get("input_sha256", "")) == in_sha:
-                cad_hash = str(pm.get("step_sha256", ""))
+            if str(pm.get("report_sha256", "")) == rep_sha and in_sha and str(pm.get("input_sha256", "")) == in_sha:
+                pm_cad = str(pm.get("step_sha256", "")).strip()
+                if env_cad_sha and pm_cad and env_cad_sha.lower() != pm_cad.lower():
+                    cad_hash = ""
+                    envelope_status_ok = False
+                else:
+                    cad_hash = pm_cad
+    elif has_valid_envelope and _is_hex64(env_cad_sha):
+        cad_hash = env_cad_sha
 
-    raw_status = payload.get("status") or payload.get("overall") or payload.get("verdict")
-    status = _map_external_status(raw_status)
+    has_agent_assumption = _contains_agent_assumption(payload)
+
     rec = {
         "checkId": str(spec["checkId"]),
-        "ownerTool": str(spec["ownerTool"]),
-        "toolVersion": str(spec["toolVersion"]),
-        "scope": str(spec["scope"]),
+        "ownerTool": owner_tool,
+        "toolVersion": tool_version,
+        "scope": scope,
+        "revision": revision,
         "inputSha256": in_sha,
         "reportSha256": rep_sha,
         "cadHash": cad_hash,
+        "modesChecked": modes_checked,
+        "checkedItems": checked_items,
+        "skippedChecks": skipped_checks,
+        "openLimitations": open_limitations,
+        "envelopeStatusOk": envelope_status_ok,
+        "hasAgentAssumption": has_agent_assumption,
         "status": status,
     }
-    prov = {**rec, "reportPath": str(rpath), "inputPath": str(ipath)}
+    prov = {**rec, "reportPath": str(rpath), "inputPath": ipath_str}
+    return rec, prov
+
+
+def _validate_working_clearance_envelope(
+    payload: dict[str, Any],
+    *,
+    expected_schema: str,
+    expected_tool: str,
+    expected_check_type: str,
+    require_pass: bool = False,
+    expected_input_sha256: str | None = None,
+    expected_mode: str | None = None,
+) -> tuple[bool, str]:
+    """P0-4 hardened validator for `triad_envelope.v1` inside `working_clearance_{cad,fem}.v1` reports."""
+    if payload.get("schema") != expected_schema:
+        return False, ""
+    if _contains_agent_assumption(payload):
+        return False, ""
+    env_obj = payload.get("triad_envelope")
+    if not isinstance(env_obj, dict) or env_obj.get("schema") != "triad_envelope.v1":
+        return False, ""
+    if str(env_obj.get("tool") or "").strip().lower() != expected_tool:
+        return False, ""
+    if str(env_obj.get("check_type") or "").strip() != expected_check_type:
+        return False, ""
+    top_st = str(payload.get("status") or "").strip().upper()
+    env_st = str(env_obj.get("status") or "").strip().upper()
+    if not top_st or top_st != env_st:
+        return False, top_st
+    if require_pass and top_st != "PASS":
+        return False, top_st
+    ok_m, modes_checked = _strict_str_list_field(env_obj, "modes_checked")
+    ok_c, _ = _strict_str_list_field(env_obj, "checked_items")
+    ok_s, skipped = _strict_str_list_field(env_obj, "skipped_checks")
+    ok_l, _ = _strict_str_list_field(env_obj, "open_limitations")
+    if not (ok_m and ok_c and ok_s and ok_l) or len(skipped) > 0:
+        return False, top_st
+    env_in_sha = str(env_obj.get("input_sha256") or "").strip()
+    if not _is_hex64(env_in_sha):
+        return False, top_st
+    if expected_input_sha256 and env_in_sha.lower() != expected_input_sha256.lower():
+        return False, top_st
+    if expected_mode and (not modes_checked or expected_mode not in modes_checked):
+        return False, top_st
+    top_cad = str(payload.get("cad_sha256") or "").strip()
+    env_cad = str(env_obj.get("cad_sha256") or "").strip()
+    if env_cad and top_cad and env_cad.lower() != top_cad.lower():
+        return False, top_st
+    return True, top_st
+
+
+def _extract_working_clearance_record(
+    spec: dict[str, Any],
+    *,
+    base_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract cross-disciplinary `working_clearance.v1` from MechDfX CAD + FEMis FEM reports."""
+    allowed_keys = {"clearanceId", "cadReportPath", "femReportPath"}
+    extra = sorted(k for k in spec if k not in allowed_keys)
+    if extra:
+        raise ValueError(
+            f"Forbidden override field(s) {extra} in manifest workingClearances[{spec.get('clearanceId')}]. "
+            "Manifest may only specify `clearanceId`, `cadReportPath`, and `femReportPath`."
+        )
+
+    cid = str(spec["clearanceId"])
+    cad_path = _resolve_path(spec["cadReportPath"], base_dir)
+    fem_path = _resolve_path(spec["femReportPath"], base_dir)
+    if not cad_path.is_file():
+        raise FileNotFoundError(f"Working clearance CAD report not found: {cad_path}")
+    if not fem_path.is_file():
+        raise FileNotFoundError(f"Working clearance FEM report not found: {fem_path}")
+
+    cad_rep_sha = sha256_file(cad_path)
+    fem_rep_sha = sha256_file(fem_path)
+    cad_raw = load_strict_json(cad_path)
+    fem_raw = load_strict_json(fem_path)
+    if not isinstance(cad_raw, dict) or not isinstance(fem_raw, dict):
+        raise ValueError(f"Working clearance reports for '{cid}' must be JSON objects.")
+
+    cad_env_ok, _ = _validate_working_clearance_envelope(
+        cad_raw,
+        expected_schema="working_clearance_cad.v1",
+        expected_tool="mechdfx",
+        expected_check_type="working_clearance_cad",
+        require_pass=True,
+    )
+    fem_env_ok, fem_status = _validate_working_clearance_envelope(
+        fem_raw,
+        expected_schema="working_clearance_fem.v1",
+        expected_tool="femis",
+        expected_check_type="working_clearance_fem",
+        require_pass=False,
+        expected_input_sha256=str(fem_raw.get("solver_sha256") or "").strip() or None,
+        expected_mode=str(fem_raw.get("mode") or "").strip() or None,
+    )
+
+    def _map_prov(prov_dict: Any, key: str) -> str:
+        if not isinstance(prov_dict, dict):
+            return "agentAssumption"
+        raw_p = str(prov_dict.get(key) or "").strip()
+        return PROVENANCE_KIND_MAP.get(raw_p, "agentAssumption")
+
+    cad_prov_map = cad_raw.get("provenance")
+    fem_prov_map = fem_raw.get("provenance")
+    u_kind_raw = str(fem_raw.get("uncertainty_kind") or "").strip()
+    if u_kind_raw not in UNCERTAINTY_KIND_MAP:
+        raise ValueError(
+            f"Invalid uncertainty_kind {u_kind_raw!r} in working clearance FEM report {fem_path}"
+        )
+
+    cad_rec = {
+        "clearanceId": str(cad_raw.get("clearance_id") or ""),
+        "cadSha256": str(cad_raw.get("cad_sha256") or "").strip(),
+        "reportSha256": cad_rep_sha,
+        "gCadMinUm": _strict_int(cad_raw["g_cad_min_um"], f"{cad_path.name}.g_cad_min_um"),
+        "dgMfgUm": _strict_int(cad_raw["dg_mfg_um"], f"{cad_path.name}.dg_mfg_um"),
+        "dgAsmUm": _strict_int(cad_raw["dg_asm_um"], f"{cad_path.name}.dg_asm_um"),
+        "provGCad": _map_prov(cad_prov_map, "g_cad_min_um"),
+        "provDgMfg": _map_prov(cad_prov_map, "dg_mfg_um"),
+        "provDgAsm": _map_prov(cad_prov_map, "dg_asm_um"),
+        "envelopeValid": cad_env_ok,
+    }
+    fem_rec = {
+        "clearanceId": str(fem_raw.get("clearance_id") or ""),
+        "cadSha256": str(fem_raw.get("cad_sha256") or "").strip(),
+        "solverSha256": str(fem_raw.get("solver_sha256") or "").strip(),
+        "reportSha256": fem_rep_sha,
+        "mode": str(fem_raw.get("mode") or ""),
+        "dgThermalUm": _strict_int(fem_raw["dg_thermal_um"], f"{fem_path.name}.dg_thermal_um"),
+        "dgMechUm": _strict_int(fem_raw["dg_mech_um"], f"{fem_path.name}.dg_mech_um"),
+        "uNumUm": _strict_int(fem_raw["u_num_um"], f"{fem_path.name}.u_num_um"),
+        "uncertaintyKind": UNCERTAINTY_KIND_MAP[u_kind_raw],
+        "provDgThermal": _map_prov(fem_prov_map, "dg_thermal_um"),
+        "provDgMech": _map_prov(fem_prov_map, "dg_mech_um"),
+        "provUNum": _map_prov(fem_prov_map, "u_num_um"),
+        "femQualified": fem_status == "QUALIFIED",
+        "envelopeValid": fem_env_ok,
+    }
+    rec = {
+        "clearanceId": cid,
+        "cad": cad_rec,
+        "fem": fem_rec,
+    }
+    nom_um = (
+        cad_rec["gCadMinUm"]
+        - cad_rec["dgMfgUm"]
+        - cad_rec["dgAsmUm"]
+        - fem_rec["dgThermalUm"]
+        - fem_rec["dgMechUm"]
+    )
+    prov = {
+        "clearanceId": cid,
+        "cadReportPath": str(cad_path),
+        "femReportPath": str(fem_path),
+        "mode": fem_rec["mode"],
+        "g_work_nom_um": nom_um,
+        "g_work_min_um": nom_um - fem_rec["uNumUm"],
+        "g_work_max_um": nom_um + fem_rec["uNumUm"],
+        "uncertaintyKind": fem_rec["uncertaintyKind"],
+        "femQualified": fem_rec["femQualified"],
+        "cadEnvelopeValid": cad_env_ok,
+        "femEnvelopeValid": fem_env_ok,
+    }
     return rec, prov
 
 
@@ -773,7 +1312,10 @@ def audit_project(
     expected_charter_sha256: str | None = None,
     lean_timeout_s: int = 120,
 ) -> dict[str, Any]:
-    """Run hardened v4.1 audit over physically separated frozen `charter.json` and `manifest.json`."""
+    """Run hardened v4.3 / Triad 1.0 audit over separated frozen `charter.json` and `manifest.json`."""
+    # P1 fix: delete any stale green certificate immediately before extraction can raise!
+    if out_cert is not None:
+        out_cert.unlink(missing_ok=True)
     t_start = time.perf_counter()
     cpath = Path(charter_path).resolve()
     mpath = Path(manifest_path).resolve()
@@ -803,6 +1345,12 @@ def audit_project(
     _reject_unconfirmed(raw_charter, "charter")
     _reject_unconfirmed(raw_manifest, "manifest")
 
+    validated_triad_reqs = [
+        validate_triad_requirement(r, idx=i)
+        for i, r in enumerate(raw_charter.get("triadRequirements", []))
+    ]
+    validate_triad_charter_alignment(validated_triad_reqs, list(raw_charter.get("requirements", [])))
+
     geom_policy = raw_charter.get("geometryPolicy") or {"volTolMm3": 0.001, "contactTolMm": 0.20}
     vol_tol_mm3 = float(geom_policy.get("volTolMm3", 0.001))
     contact_tol_mm = float(geom_policy.get("contactTolMm", 0.20))
@@ -816,11 +1364,11 @@ def audit_project(
         "artifactPolicies": dict(raw_charter.get("artifactPolicies") or {}),
         "runAuditPolicies": dict(raw_charter.get("runAuditPolicies") or {}),
         "requirements": list(raw_charter.get("requirements", [])),
+        "triadRequirements": validated_triad_reqs,
     }
 
     base_dir = mpath.parent
     geom_cfg = raw_manifest["geometry"]
-    # P0-1 & P0-4 fix: manifest.geometry CANNOT override tolerances or inject precomputed/measurements!
     for forbidden in ("precomputedCad", "allowedCollisionPairs", "measurements", "volTolMm3", "contactTolMm"):
         if forbidden in geom_cfg and geom_cfg[forbidden] is not None:
             raise ValueError(
@@ -910,6 +1458,12 @@ def audit_project(
         ext_checks.append(rec)
         ext_prov.append(prov)
 
+    wcs, wc_prov = [], []
+    for wc_spec in raw_manifest.get("workingClearances", []):
+        rec, prov = _extract_working_clearance_record(wc_spec, base_dir=base_dir)
+        wcs.append(rec)
+        wc_prov.append(prov)
+
     evidence_pkg: dict[str, Any] = {
         "revision": str(raw_manifest.get("revision", mpath.stem)),
         "cad": cad_evidence,
@@ -918,12 +1472,22 @@ def audit_project(
         "rkdPackages": rkd_pkgs,
         "artifacts": artifacts,
         "externalChecks": ext_checks,
+        "workingClearances": wcs,
     }
 
     if out_evidence is not None:
         out_evidence.parent.mkdir(parents=True, exist_ok=True)
         out_evidence.write_text(
-            json.dumps({"charter": charter, "charter_sha256": charter_sha, "evidence": evidence_pkg}, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(
+                {
+                    "charter": charter,
+                    "charter_sha256": charter_sha,
+                    "evidence_sha256": canonical_evidence_sha256(evidence_pkg),
+                    "evidence": evidence_pkg,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ) + "\n",
             encoding="utf-8",
         )
 
@@ -944,5 +1508,6 @@ def audit_project(
         "rkdPackages": rkd_prov,
         "artifacts": art_prov,
         "externalChecks": ext_prov,
+        "workingClearances": wc_prov,
     }
     return report

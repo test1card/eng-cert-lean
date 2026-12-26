@@ -1,0 +1,37 @@
+{
+  "schema": "working_clearance_fem.v1",
+  "clearance_id": "shield_s1_to_vessel_radial",
+  "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
+  "solver_sha256": "8a01a6bc1e21daa1a195c3dd51b443cfd6321815fe1bce40d59f9a4af7909665",
+  "mode": "cryo_4K_70K",
+  "dg_thermal_um": 900,
+  "dg_mech_um": 250,
+  "u_num_um": 100,
+  "uncertainty_kind": "gci_bound",
+  "provenance": {
+    "dg_thermal_um": "computed_solver",
+    "dg_mech_um": "computed_solver",
+    "u_num_um": "computed_solver"
+  },
+  "status": "QUALIFIED",
+  "triad_envelope": {
+    "schema": "triad_envelope.v1",
+    "tool": "femis",
+    "tool_version": "1.4.0",
+    "check_type": "working_clearance_fem",
+    "revision": "Rev 1",
+    "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
+    "input_sha256": "8a01a6bc1e21daa1a195c3dd51b443cfd6321815fe1bce40d59f9a4af7909665",
+    "modes_checked": [
+      "cryo_4K_70K"
+    ],
+    "checked_items": [
+      "dg_thermal_um",
+      "dg_mech_um",
+      "u_num_um"
+    ],
+    "skipped_checks": [],
+    "open_limitations": [],
+    "status": "QUALIFIED"
+  }
+}

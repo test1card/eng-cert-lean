@@ -1,0 +1,18 @@
+{
+  "revision": "Rev 1 (NO-GO: unconfirmed agent_assumption)",
+  "geometry": {
+    "stepPath": "shield_s1_vessel.step"
+  },
+  "runs": [],
+  "gciStudies": [],
+  "rkdPackages": [],
+  "artifacts": [],
+  "externalChecks": [],
+  "workingClearances": [
+    {
+      "clearanceId": "shield_s1_to_vessel_radial",
+      "cadReportPath": "cad_clearance_agent_assumption.json",
+      "femReportPath": "fem_clearance_proved.json"
+    }
+  ]
+}

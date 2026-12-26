@@ -466,8 +466,8 @@ def test_rt11_thin_step_caught_by_live_submodel_mass_parity_even_if_manifest_for
 
 
 def test_rt22_p0a_external_check_matrix_blocks_fail_warn_inconclusive(tmp_path):
-    """P0-A (Astra exploit): missing / FAIL / WARN / INCONCLUSIVE MechDfX report holds package (NO-GO);
-    only PASS bound to current STEP cadHash clears (GO)."""
+    """P0-A + Triad 1.0 §3.3: missing / FAIL / WARN / INCONCLUSIVE / DIAGNOSTIC report holds package (NO-GO);
+    only PASS or QUALIFIED with valid triad_envelope.v1 bound to current STEP cadHash clears (GO)."""
     ch, mf, c_p, m_p = _abs_beam_files(tmp_path)
     step_sha = _sha256(Path(mf["geometry"]["stepPath"]))
 
@@ -484,7 +484,7 @@ def test_rt22_p0a_external_check_matrix_blocks_fail_warn_inconclusive(tmp_path):
             "mode": "static_500N",
             "checkId": "mechdfx_ssot",
             "expectedOwner": "mechdfx",
-            "expectedScope": "cad_bom_ssot",
+            "expectedScope": "ssot_bom",
             "allowWarn": False,
         }
     )
@@ -493,9 +493,6 @@ def test_rt22_p0a_external_check_matrix_blocks_fail_warn_inconclusive(tmp_path):
     mf["externalChecks"] = [
         {
             "checkId": "mechdfx_ssot",
-            "ownerTool": "mechdfx",
-            "toolVersion": "0.4.0",
-            "scope": "cad_bom_ssot",
             "reportJsonPath": str(rep_file),
             "inputPath": str(in_file),
             "provenanceManifestPath": str(prov_file),
@@ -504,21 +501,43 @@ def test_rt22_p0a_external_check_matrix_blocks_fail_warn_inconclusive(tmp_path):
     m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
 
     def _write_report(status_str: str) -> None:
-        rep_file.write_text(json.dumps({"status": status_str, "tool_version": "0.4.0"}), encoding="utf-8")
+        rep_file.write_text(
+            json.dumps(
+                {
+                    "status": status_str,
+                    "triad_envelope": {
+                        "schema": "triad_envelope.v1",
+                        "tool": "mechdfx",
+                        "tool_version": "0.5.0",
+                        "check_type": "ssot_bom",
+                        "revision": "Rev 1",
+                        "cad_sha256": step_sha,
+                        "input_sha256": in_sha,
+                        "modes_checked": ["static_500N"],
+                        "checked_items": ["cad_bom_qty", "mass_rollup"],
+                        "skipped_checks": [],
+                        "open_limitations": [],
+                        "status": status_str,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
         prov_file.write_text(
             json.dumps({"step_sha256": step_sha, "input_sha256": in_sha, "report_sha256": _sha256(rep_file)}),
             encoding="utf-8",
         )
 
-    for bad_status in ("FAIL", "WARN", "INCONCLUSIVE"):
+    for bad_status in ("FAIL", "WARN", "INCONCLUSIVE", "DIAGNOSTIC"):
         _write_report(bad_status)
         res = audit_project(c_p, m_p)
         assert res["verdict"] == "NO-GO", f"Status {bad_status} bypassed externalCheckPassed!"
         assert any("R99_mechdfx_gate" in ob for ob in res["open_obligations"])
 
-    _write_report("PASS")
-    res_ok = audit_project(c_p, m_p)
-    assert res_ok["verdict"] == "GO", res_ok["open_obligations"]
+    for good_status in ("PASS", "QUALIFIED"):
+        _write_report(good_status)
+        res_ok = audit_project(c_p, m_p)
+        assert res_ok["verdict"] == "GO", f"{good_status} failed: {res_ok['open_obligations']}"
 
 
 def test_rt23_p0b_dload_pressure_mismatch_and_signed_reaction_flip(tmp_path):
@@ -613,27 +632,877 @@ def test_rt24_p0e_femis_journal_conflict_and_anisotropic_modal_mass(tmp_path):
     assert "mesh_mass_g" not in ms2
 
 
-def test_rt25_p1_rkd_fractional_qty_and_ar_rejected(tmp_path):
-    """P1-1: rkd_extractor MUST reject fractional qty (1.75) and 'AR' explicitly (never truncate 1.75 -> 1)."""
+def test_rt25_triad10_rkd_qty_kind_and_designation_conflict(tmp_path):
+    """Triad 1.0 §4.1 & §4.2:
+    - `designation` vs `doc_id` / `document_id` conflict fails closed.
+    - `bulk_consumable` supports fractional (`continuousMilli`) and justified `"AR"` (`asRequired`) end-to-end in Lean 4.
+    - `modeled` STILL strictly rejects fractional qty (1.75) and `"AR"`.
+    - Unjustified `"AR"` (no uom, no notes, 0 mass) fails in Lean 4!
+    """
     dummy_step = tmp_path / "p.step"
     dummy_step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
-    base_pkg = {
-        "document_header": {"document_id": "X-1", "revision": "Rev 1"},
+    step_sha = _sha256(dummy_step)
+
+    # 1. Conflicting designation vs doc_id -> fail closed ValueError
+    conflict_pkg = {
+        "document_header": {"designation": "DOC-A", "doc_id": "DOC-B", "revision": "Rev 1"},
         "declared_total_mass_kg": 0.1,
-        "source_artifacts": {"cad_step": {"path": "p.step", "sha256": _sha256(dummy_step)}},
+        "source_artifacts": {"cad_step": {"path": "p.step", "sha256": step_sha}},
         "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "SS304L"}],
-        "bom_items": [{"balloon": "1", "part_number": "P1", "qty": 1.75, "mass_each_kg": 0.1, "material": "SS304L", "cad_status": "bulk_consumable"}],
+        "bom_items": [{"balloon": "1", "part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "SS304L", "cad_status": "modeled"}],
         "drawing_callouts": [{"balloon": "1", "part_number": "P1", "qty": 1, "material": "SS304L"}],
         "schematic_designators": [],
         "bom_designators": [],
     }
-    p1 = tmp_path / "frac.json"
-    p1.write_text(json.dumps(base_pkg), encoding="utf-8")
-    with pytest.raises(ValueError, match="Non-integer qty"):
-        extract_rkd_package({"packageId": "f", "ssotPackagePath": str(p1)}, base_dir=tmp_path)
+    p_conf = tmp_path / "conflict.json"
+    p_conf.write_text(json.dumps(conflict_pkg), encoding="utf-8")
+    with pytest.raises(ValueError, match="Conflicting document identifiers"):
+        extract_rkd_package({"packageId": "c", "ssotPackagePath": str(p_conf)}, base_dir=tmp_path)
 
-    base_pkg["bom_items"][0]["qty"] = "AR"
-    p2 = tmp_path / "ar.json"
-    p2.write_text(json.dumps(base_pkg), encoding="utf-8")
-    with pytest.raises(ValueError, match="Non-numeric qty"):
-        extract_rkd_package({"packageId": "a", "ssotPackagePath": str(p2)}, base_dir=tmp_path)
+    # 2. Valid bulk_consumable with fractional 1.75 m + justified "AR" -> extracted cleanly & proved in Lean 4!
+    valid_pkg = {
+        "document_header": {"designation": "ASM-100", "doc_id": "ASM-100", "revision": "Rev 1"},
+        "declared_total_mass_kg": 0.280,  # 0.100 (P1) + 1.75*0.100 (P2=0.175) + 0.005 (P3 AR allowance)
+        "source_artifacts": {"cad_step": {"path": "p.step", "sha256": step_sha}},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "SS304L"}],
+        "bom_items": [
+            {"balloon": "1", "part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "SS304L", "cad_status": "modeled"},
+            {"balloon": "2", "part_number": "P2_TAPE", "qty": 1.75, "uom": "m", "mass_each_kg": 0.1, "material": "Kapton", "cad_status": "bulk_consumable"},
+            {"balloon": "3", "part_number": "P3_GLUE", "qty": "AR", "uom": "ml", "notes": "threadlocker", "mass_each_kg": 0.005, "material": "Loctite", "cad_status": "bulk_consumable"},
+        ],
+        "drawing_callouts": [
+            {"balloon": "1", "part_number": "P1", "qty": 1, "material": "SS304L"},
+            {"balloon": "2", "part_number": "P2_TAPE", "qty": 1.75, "material": "Kapton"},
+            {"balloon": "3", "part_number": "P3_GLUE", "qty": "AR", "material": "Loctite"},
+        ],
+        "schematic_designators": [],
+        "bom_designators": [],
+    }
+    p_ok = tmp_path / "valid_qtykind.json"
+    p_ok.write_text(json.dumps(valid_pkg), encoding="utf-8")
+    rec_ok, prov_ok = extract_rkd_package({"packageId": "qk", "ssotPackagePath": str(p_ok)}, base_dir=tmp_path)
+    assert prov_ok["document_designation"] == "ASM-100"
+    by_pn = {b["partNumber"]: b for b in rec_ok["bomItems"]}
+    assert by_pn["P1"]["qtyKind"] == "discrete" and by_pn["P1"]["qty"] == 1
+    assert by_pn["P2_TAPE"]["qtyKind"] == "continuousMilli" and by_pn["P2_TAPE"]["qty"] == 1750
+    assert by_pn["P3_GLUE"]["qtyKind"] == "asRequired" and by_pn["P3_GLUE"]["arJustification"] != ""
+
+    # Verify in Lean 4 kernel directly!
+    from engcert.pipeline import verify_package
+    ch_rkd = {
+        "projectName": "RKD_QtyKind_Test",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+        "requiredModes": [{"name": "rkd", "kind": "rkd"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [
+            {"reqId": "R_RKD", "type": "rkdPackage", "mode": "rkd", "packageId": "qk",
+             "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": True, "requireE4Schematic": False, "allowedStandards": []}}
+        ],
+    }
+    ev_rkd = {
+        "revision": "Rev 1",
+        "cad": {"cadHash": step_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+        "runs": [], "gci": [], "rkdPackages": [rec_ok], "artifacts": [], "externalChecks": [], "workingClearances": [],
+    }
+    rep_ok = verify_package(ch_rkd, ev_rkd)
+    assert rep_ok["verdict"] == "GO" and rep_ok["outcome"] == "PROVED", rep_ok
+
+    # 3. Unjustified "AR" (no uom, no notes, 0 mass) MUST fail in Lean 4!
+    unjust_pkg = copy.deepcopy(valid_pkg)
+    unjust_pkg["declared_total_mass_kg"] = 0.275
+    unjust_pkg["bom_items"][2] = {"balloon": "3", "part_number": "P3_GLUE", "qty": "AR", "mass_each_kg": 0.0, "material": "Loctite", "cad_status": "bulk_consumable"}
+    p_unjust = tmp_path / "unjust_ar.json"
+    p_unjust.write_text(json.dumps(unjust_pkg), encoding="utf-8")
+    rec_unjust, _ = extract_rkd_package({"packageId": "qk", "ssotPackagePath": str(p_unjust)}, base_dir=tmp_path)
+    assert rec_unjust["bomItems"][2]["arJustification"] == ""
+    ev_rkd["rkdPackages"] = [rec_unjust]
+    rep_unjust = verify_package(ch_rkd, ev_rkd)
+    assert rep_unjust["verdict"] == "NO-GO" and rep_unjust["outcome"] == "REFUTED"
+
+    # P0-10 regressions:
+    # (a) uom=false MUST raise ValueError (never coerced to str(False)="False"!)
+    bool_uom_pkg = copy.deepcopy(unjust_pkg)
+    bool_uom_pkg["bom_items"][2]["uom"] = False
+    p_bu = tmp_path / "bool_uom.json"
+    p_bu.write_text(json.dumps(bool_uom_pkg), encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected string or null"):
+        extract_rkd_package({"packageId": "bu", "ssotPackagePath": str(p_bu)}, base_dir=tmp_path)
+
+    # (b) 10x consumables of qty=0.4, mass=0.000001 kg = 4 mg total vs declared=0 with tol=0 -> MUST BE REFUTED!
+    ten_pkg = {
+        "document_header": {"designation": "T-10", "revision": "Rev 1"},
+        "declared_total_mass_kg": 0.1,  # omits the 4 mg across 10 fractional consumables!
+        "source_artifacts": {"cad_step": {"path": "p.step", "sha256": step_sha}},
+        "cad_parts": [{"part_number": "P00", "qty": 1, "mass_each_kg": 0.1, "material": "SS304L"}],
+        "bom_items": [
+            {"balloon": "1", "part_number": "P00", "qty": 1, "mass_each_kg": 0.1, "material": "SS304L", "cad_status": "modeled"},
+            *[
+                {"balloon": str(i + 2), "part_number": f"P{i+1:02d}_C", "qty": 0.4, "uom": "m", "mass_each_kg": 0.000001, "material": "Tape", "cad_status": "bulk_consumable"}
+                for i in range(10)
+            ],
+        ],
+        "drawing_callouts": [
+            {"balloon": "1", "part_number": "P00", "qty": 1, "material": "SS304L"},
+            *[
+                {"balloon": str(i + 2), "part_number": f"P{i+1:02d}_C", "qty": 0.4, "material": "Tape"}
+                for i in range(10)
+            ],
+        ],
+        "schematic_designators": [],
+        "bom_designators": [],
+    }
+    p_ten = tmp_path / "ten_frac.json"
+    p_ten.write_text(json.dumps(ten_pkg), encoding="utf-8")
+    rec_ten, _ = extract_rkd_package({"packageId": "qk", "ssotPackagePath": str(p_ten)}, base_dir=tmp_path)
+    ch_zero_tol = copy.deepcopy(ch_rkd)
+    ch_zero_tol["requirements"][0]["rkdCharter"]["massRollupTolPermille"] = 0
+    ev_ten = copy.deepcopy(ev_rkd)
+    ev_ten["rkdPackages"] = [rec_ten]
+    rep_ten = verify_package(ch_zero_tol, ev_ten)
+    assert rep_ten["verdict"] == "NO-GO" and rep_ten["outcome"] == "REFUTED"
+
+    # (c) Lexically fractional modeled qty=1.00000000000000001 MUST be rejected via Decimal parsing!
+    p_lex = tmp_path / "lex_frac.json"
+    p_lex.write_text(
+        json.dumps(valid_pkg).replace('"qty": 1,', '"qty": 1.00000000000000001,', 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-integer qty"):
+        extract_rkd_package({"packageId": "lex", "ssotPackagePath": str(p_lex)}, base_dir=tmp_path)
+
+    # (d) BOM with agent_assumption provenance -> fails closed (embeddedCadStepSha == "") -> REFUTED!
+    aa_rkd = copy.deepcopy(valid_pkg)
+    aa_rkd["bom_items"][0]["provenance"] = {"material": "agent_assumption"}
+    p_aa_rkd = tmp_path / "aa_rkd.json"
+    p_aa_rkd.write_text(json.dumps(aa_rkd), encoding="utf-8")
+    rec_aa_rkd, _ = extract_rkd_package({"packageId": "qk", "ssotPackagePath": str(p_aa_rkd)}, base_dir=tmp_path)
+    assert rec_aa_rkd["embeddedCadStepSha"] == ""
+    ev_rkd["rkdPackages"] = [rec_aa_rkd]
+    assert verify_package(ch_rkd, ev_rkd)["outcome"] == "REFUTED"
+
+    # 4. `modeled` STILL strictly rejects fractional qty (1.75) and "AR"!
+    bad_mod = copy.deepcopy(valid_pkg)
+    bad_mod["bom_items"][0]["qty"] = 1.75
+    p_bm1 = tmp_path / "bad_mod_frac.json"
+    p_bm1.write_text(json.dumps(bad_mod), encoding="utf-8")
+    with pytest.raises(ValueError, match="Fractional qty"):
+        extract_rkd_package({"packageId": "bm1", "ssotPackagePath": str(p_bm1)}, base_dir=tmp_path)
+
+    bad_mod["bom_items"][0]["qty"] = "AR"
+    p_bm2 = tmp_path / "bad_mod_ar.json"
+    p_bm2.write_text(json.dumps(bad_mod), encoding="utf-8")
+    with pytest.raises(ValueError, match="Qty 'AR' forbidden"):
+        extract_rkd_package({"packageId": "bm2", "ssotPackagePath": str(p_bm2)}, base_dir=tmp_path)
+
+
+def test_rt26_external_check_anti_spoofing_dfm_as_ssot_bom(tmp_path):
+    """MANDATORY Triad 1.0 §3.3 regression test:
+    1. Passing a green `PASS` `dfm_inspection` report under an `ssot_bom` requirement — even if
+       `manifest.json` lies and claims `scope: "ssot_bom"` — MUST return `NO-GO / REFUTED`!
+    2. Non-empty `skipped_checks`, `agent_assumption` inside report, status mismatch between
+       top-level `status` and `triad_envelope.status`, or missing `triad_envelope.v1` MUST return `REFUTED`!
+    """
+    ch, mf, c_p, m_p = _abs_beam_files(tmp_path)
+    step_sha = _sha256(Path(mf["geometry"]["stepPath"]))
+    in_file = tmp_path / "input.json"
+    in_file.write_text('{"bom": []}\n', encoding="utf-8")
+    in_sha = _sha256(in_file)
+    rep_file = tmp_path / "report.json"
+
+    ch["requirements"].append(
+        {
+            "reqId": "R99_ssot_bom_check",
+            "type": "externalCheckPassed",
+            "mode": "static_500N",
+            "checkId": "mechdfx_ssot",
+            "expectedOwner": "mechdfx",
+            "expectedScope": "ssot_bom",
+            "allowWarn": False,
+            "requiredItems": ["cad_bom_qty", "mass_rollup"],
+        }
+    )
+    c_p.write_text(json.dumps(ch, indent=2), encoding="utf-8")
+
+    # Attacker spoofs scope="ssot_bom" in manifest.json while pointing to a PASS dfm_inspection report!
+    mf["externalChecks"] = [
+        {
+            "checkId": "mechdfx_ssot",
+            "ownerTool": "mechdfx",
+            "toolVersion": "0.5.0",
+            "scope": "ssot_bom",
+            "reportJsonPath": str(rep_file),
+            "inputPath": str(in_file),
+        }
+    ]
+    m_p.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+
+    base_env = {
+        "schema": "triad_envelope.v1",
+        "tool": "mechdfx",
+        "tool_version": "0.5.0",
+        "check_type": "ssot_bom",
+        "revision": "Rev 1",
+        "cad_sha256": step_sha,
+        "input_sha256": in_sha,
+        "modes_checked": ["static_500N"],
+        "checked_items": ["cad_bom_qty", "mass_rollup"],
+        "skipped_checks": [],
+        "open_limitations": [],
+        "status": "PASS",
+    }
+
+    # Case 1: Green PASS dfm_inspection spoofed as ssot_bom -> MUST be REFUTED / NO-GO!
+    env_dfm = dict(base_env, check_type="dfm_inspection")
+    rep_file.write_text(json.dumps({"status": "PASS", "triad_envelope": env_dfm}), encoding="utf-8")
+    r1 = audit_project(c_p, m_p)
+    assert r1["verdict"] == "NO-GO" and r1["outcome"] == "REFUTED"
+    assert any("scope=dfm_inspection/ssot_bom" in ob for ob in r1["open_obligations"]), r1["open_obligations"]
+
+    # Case 2: Non-empty skipped_checks -> MUST be REFUTED / NO-GO!
+    env_skip = dict(base_env, skipped_checks=["mass_rollup"])
+    rep_file.write_text(json.dumps({"status": "PASS", "triad_envelope": env_skip}), encoding="utf-8")
+    r2 = audit_project(c_p, m_p)
+    assert r2["verdict"] == "NO-GO" and r2["outcome"] == "REFUTED"
+
+    # Case 3: Unconfirmed agent_assumption inside report payload -> MUST be REFUTED / NO-GO!
+    rep_file.write_text(
+        json.dumps({"status": "PASS", "provenance": {"bolt_friction": "agent_assumption"}, "triad_envelope": base_env}),
+        encoding="utf-8",
+    )
+    r3 = audit_project(c_p, m_p)
+    assert r3["verdict"] == "NO-GO" and r3["outcome"] == "REFUTED"
+    assert any("agentAssumption=true" in ob for ob in r3["open_obligations"])
+
+    # Case 4: Top-level status="PASS" contradicts triad_envelope.status="FAIL" -> REFUTED / NO-GO!
+    env_mis = dict(base_env, status="FAIL")
+    rep_file.write_text(json.dumps({"status": "PASS", "triad_envelope": env_mis}), encoding="utf-8")
+    r4 = audit_project(c_p, m_p)
+    assert r4["verdict"] == "NO-GO" and r4["outcome"] == "REFUTED"
+    assert any("envOk=false" in ob for ob in r4["open_obligations"])
+
+    # Case 5: Missing triad_envelope.v1 completely -> REFUTED / NO-GO (never falls back to manifest!)
+    rep_file.write_text(json.dumps({"status": "PASS"}), encoding="utf-8")
+    r5 = audit_project(c_p, m_p)
+    assert r5["verdict"] == "NO-GO" and r5["outcome"] == "REFUTED"
+
+    # Case 6: Genuine ssot_bom PASS with matching triad_envelope.v1 -> GO / PROVED!
+    rep_file.write_text(json.dumps({"status": "PASS", "triad_envelope": base_env}), encoding="utf-8")
+    r6 = audit_project(c_p, m_p)
+    assert r6["verdict"] == "GO" and r6["outcome"] == "PROVED", r6["open_obligations"]
+
+
+def test_rt27_fem_quantities_multistep_heat_and_3valued_intervals(tmp_path):
+    """Triad 1.0 §5.2 & §8:
+    - Consumes standardized `femis.quantity.v1` JSON directly.
+    - Multi-step heat flows from (step=1, inc=1) and (step=1, inc=2) are NEVER summed across increments!
+    - 3-valued interval check on T <= 70 K: 65±2 -> PROVED, 69±2 -> INDETERMINATE, 74±2 -> REFUTED.
+    - `statistical_ci` is NEVER auto-equated to `gci_bound`!
+    """
+    from engcert.pipeline import verify_package
+
+    cad_sha = hashlib.sha256(b"cryo_step").hexdigest()
+    src_sha = hashlib.sha256(b"solver_dat").hexdigest()
+
+    def _make_femis_json(temp_k: float, unc_k: float, unc_kind: str = "gci_bound") -> Path:
+        p = tmp_path / f"femis_{temp_k}_{unc_k}_{unc_kind}.json"
+        payload = {
+            "status": "QUALIFIED",
+            "triad_envelope": {
+                "schema": "triad_envelope.v1",
+                "tool": "femis",
+                "tool_version": "1.4.0",
+                "check_type": "solver_evidence",
+                "revision": "Rev 1",
+                "cad_sha256": cad_sha,
+                "input_sha256": src_sha,
+                "modes_checked": ["cryo_4K_70K"],
+                "checked_items": ["heat_flow", "temp_max"],
+                "skipped_checks": [],
+                "open_limitations": [],
+                "status": "QUALIFIED",
+            },
+            "evidence": {
+                "solver": "CalculiX",
+                "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
+                "quantities": [
+                    # Step 1, Inc 1: -10 W (must NOT be summed with Inc 2!)
+                    {"schema": "femis.quantity.v1", "quantity_id": "heat_flow_SINK", "value": -10.0, "unit": "W", "location": "set:SINK", "mode": "cryo_4K_70K", "step": 1, "increment": 1, "time": 0.5, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": cad_sha, "provenance": "computed_solver", "status": "QUALIFIED"},
+                    # Step 1, Inc 2: -17 W on SINK + +17 W on SRC -> net = 0 W, abs = 17 W!
+                    {"schema": "femis.quantity.v1", "quantity_id": "heat_flow_SINK", "value": -17.0, "unit": "W", "location": "set:SINK", "mode": "cryo_4K_70K", "step": 1, "increment": 2, "time": 1.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": cad_sha, "provenance": "computed_solver", "status": "QUALIFIED"},
+                    {"schema": "femis.quantity.v1", "quantity_id": "heat_flow_SRC", "value": 17.0, "unit": "W", "location": "set:SRC", "mode": "cryo_4K_70K", "step": 1, "increment": 2, "time": 1.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": cad_sha, "provenance": "computed_solver", "status": "QUALIFIED"},
+                    {
+                        "schema": "femis.quantity.v1",
+                        "quantity_id": "temp_max_K",
+                        "value": temp_k,
+                        "unit": "K",
+                        "location": "set:FLANGE_S1",
+                        "mode": "cryo_4K_70K",
+                        "step": 1,
+                        "increment": 2,
+                        "time": 1.0,
+                        "purpose": "absolute_accuracy",
+                        "source_sha256": src_sha,
+                        "cad_sha256": cad_sha,
+                        "uncertainty": {"kind": unc_kind, "half_width": unc_k, "unit": "K", "coverage_factor": None},
+                        "provenance": "computed_solver",
+                        "status": "QUALIFIED",
+                    },
+                ],
+                "results": {},
+                "model": {},
+            },
+        }
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    charter = {
+        "projectName": "Cryo_Interval_Test",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+        "requiredModes": [{"name": "cryo_4K_70K", "kind": "physics"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [
+            {"reqId": "TH_HEAT_NET", "type": "runParity", "mode": "cryo_4K_70K", "runId": "th_run", "metric": "heat_net_mW", "target": 0, "absTol": 10, "relTolPermille": 0},
+            {"reqId": "TH_TEMP_70K", "type": "intervalUpperBound", "mode": "cryo_4K_70K", "runId": "th_run", "metric": "max_temp_mK", "limit": 70000, "allowedUncertaintyKinds": ["gci_bound", "interval_bound"]},
+        ],
+    }
+
+    def _run_case(temp_k: float, unc_k: float, unc_kind: str = "gci_bound") -> dict:
+        jp = _make_femis_json(temp_k, unc_k, unc_kind)
+        rec, prov = extract_solver_run(
+            {"runId": "th_run", "mode": "cryo_4K_70K", "unitSystem": "SI-m", "path": str(jp)},
+            base_dir=tmp_path,
+        )
+        assert prov["metrics"]["heat_net_mW"] == 0, "Multi-step heat flows were wrongly summed across increments!"
+        assert prov["metrics"]["heat_abs_mW"] == 17000
+        ev = {
+            "revision": "Rev 1",
+            "cad": {"cadHash": cad_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+            "runs": [rec], "gci": [], "rkdPackages": [], "artifacts": [], "externalChecks": [], "workingClearances": [],
+        }
+        return verify_package(charter, ev)
+
+    # 65 ± 2 K <= 70 K -> PROVED (GO)
+    r65 = _run_case(65.0, 2.0)
+    assert r65["outcome"] == "PROVED" and r65["verdict"] == "GO" and r65["kernel_verified"] is True
+    # Notice: mode has BOTH heat AND temp -> NO THERMAL_MODE_MISSING_TEMP_BOUND warning!
+    assert not any(w["code"] == "THERMAL_MODE_MISSING_TEMP_BOUND" for w in r65["completeness_warnings"])
+
+    # 69 ± 2 K <= 70 K -> INDETERMINATE (NO-GO, kernel_verified=True!)
+    r69 = _run_case(69.0, 2.0)
+    assert r69["outcome"] == "INDETERMINATE" and r69["verdict"] == "NO-GO" and r69["kernel_verified"] is True
+
+    # 74 ± 2 K <= 70 K -> REFUTED (NO-GO, kernel_verified=True!)
+    r74 = _run_case(74.0, 2.0)
+    assert r74["outcome"] == "REFUTED" and r74["verdict"] == "NO-GO" and r74["kernel_verified"] is True
+
+    # 65 ± 2 K with statistical_ci when Charter requires gci_bound/interval_bound -> REFUTED (never conflated!)
+    r_stat = _run_case(65.0, 2.0, unc_kind="statistical_ci")
+    assert r_stat["outcome"] == "REFUTED" and r_stat["verdict"] == "NO-GO"
+
+
+def test_rt28_working_clearance_blocks_negative_penalty_diagnostic_and_wrong_kind(tmp_path):
+    """Triad 1.0 §7 anti-gaming: negative thermal penalty, DIAGNOSTIC FEM status, wrong UncertaintyKind,
+    and skipped_checks in working_clearance_fem MUST all be REFUTED!"""
+    demo = ROOT / "cases" / "working_clearance_demo"
+    c_src = demo / "charter.json"
+    cad_src = demo / "cad_clearance_ok.json"
+    fem_src = demo / "fem_clearance_proved.json"
+    step_src = demo / "shield_s1_vessel.step"
+
+    def _run_mut(mut_fem) -> dict:
+        fem = json.loads(fem_src.read_text(encoding="utf-8"))
+        mut_fem(fem)
+        fp = tmp_path / "fem_mut.json"
+        fp.write_text(json.dumps(fem), encoding="utf-8")
+        mf = {
+            "revision": "mut",
+            "geometry": {"stepPath": str(step_src)},
+            "runs": [], "gciStudies": [], "rkdPackages": [], "artifacts": [], "externalChecks": [],
+            "workingClearances": [{"clearanceId": "shield_s1_to_vessel_radial", "cadReportPath": str(cad_src), "femReportPath": str(fp)}],
+        }
+        mp = tmp_path / "mf_mut.json"
+        mp.write_text(json.dumps(mf), encoding="utf-8")
+        return audit_project(c_src, mp)
+
+    # 1. Negative dg_thermal_um = -500 trying to inflate clearance
+    r1 = _run_mut(lambda f: f.update({"dg_thermal_um": -500}))
+    assert r1["outcome"] == "REFUTED" and r1["verdict"] == "NO-GO"
+
+    # 2. DIAGNOSTIC FEM status (cannot qualify a working clearance!)
+    r2 = _run_mut(lambda f: (f.update({"status": "DIAGNOSTIC"}), f["triad_envelope"].update({"status": "DIAGNOSTIC"})))
+    assert r2["outcome"] == "REFUTED" and r2["verdict"] == "NO-GO"
+
+    # 3. statistical_ci instead of allowed gci_bound / interval_bound
+    r3 = _run_mut(lambda f: f.update({"uncertainty_kind": "statistical_ci"}))
+    assert r3["outcome"] == "REFUTED" and r3["verdict"] == "NO-GO"
+
+    # 4. Non-empty skipped_checks in triad_envelope
+    r4 = _run_mut(lambda f: f["triad_envelope"].update({"skipped_checks": ["mesh_convergence"]}))
+    assert r4["outcome"] == "REFUTED" and r4["verdict"] == "NO-GO"
+
+    # P0-4 regressions: bad input_sha256, string skipped_checks, extra agent_assumption
+    r5 = _run_mut(lambda f: f["triad_envelope"].update({"input_sha256": "bad"}))
+    assert r5["outcome"] == "REFUTED" and r5["verdict"] == "NO-GO"
+
+    r6 = _run_mut(lambda f: f["triad_envelope"].update({"skipped_checks": "dg_mech_um"}))
+    assert r6["outcome"] == "REFUTED" and r6["verdict"] == "NO-GO"
+
+    r7 = _run_mut(lambda f: f["provenance"].update({"elastic_modulus": "agent_assumption"}))
+    assert r7["outcome"] == "REFUTED" and r7["verdict"] == "NO-GO"
+
+
+def test_rt29_astra_p0_1_to_p0_7_boundary_exploits_all_blocked(tmp_path):
+    """Explicit regression suite for ALL Astra 6.3 P0-1..P0-7 & P1 extractor-boundary exploits."""
+    from engcert.pipeline import verify_package
+
+    ch, mf, c_p, m_p = _abs_beam_files(tmp_path)
+    step_sha = _sha256(Path(mf["geometry"]["stepPath"]))
+    src_sha = hashlib.sha256(b"src_solver").hexdigest()
+
+    # P0-1: Forged FEMis JSON (tool=mechdfx, DIAGNOSTIC/FAIL, agent_assumption, missing diagnostics)
+    # on untouched cantilever_beam Charter with --expected-charter-sha256 MUST fail REFUTED!
+    forged_modal = tmp_path / "forged_modal.json"
+    forged_modal.write_text(
+        json.dumps(
+            {
+                "status": "DIAGNOSTIC",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1",
+                    "tool": "mechdfx",
+                    "tool_version": "0.5.0",
+                    "check_type": "dfm_inspection",
+                    "revision": "Rev 1",
+                    "cad_sha256": step_sha,
+                    "input_sha256": src_sha,
+                    "modes_checked": ["wrong_mode"],
+                    "checked_items": [],
+                    "skipped_checks": [],
+                    "open_limitations": [],
+                    "status": "FAIL",
+                },
+                "evidence": {
+                    "solver": "CalculiX",
+                    "quantities": [
+                        {"schema": "femis.quantity.v1", "quantity_id": "mode_1_hz", "value": 200.0, "unit": "Hz", "provenance": "agent_assumption", "status": "DIAGNOSTIC"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "total_mass", "value": 0.314, "unit": "kg", "provenance": "agent_assumption", "status": "DIAGNOSTIC"},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    mf_forged = copy.deepcopy(mf)
+    mf_forged["runs"][1]["path"] = str(forged_modal)  # keep original meshManifestPath (fails!)
+    m_forged = tmp_path / "mf_forged.json"
+    m_forged.write_text(json.dumps(mf_forged), encoding="utf-8")
+    r_p01 = audit_project(c_p, m_forged, expected_charter_sha256=_sha256(c_p))
+    assert r_p01["outcome"] == "REFUTED" and r_p01["verdict"] == "NO-GO"
+
+    # P0-3: Stale interval retention (step 1: 65±2 K, step 2: 90 K without uncertainty -> MUST NOT PROVE <= 70 K!)
+    stale_json = tmp_path / "stale_interval.json"
+    stale_json.write_text(
+        json.dumps(
+            {
+                "status": "QUALIFIED",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "femis", "tool_version": "1.4.0",
+                    "check_type": "solver_evidence", "revision": "Rev 1", "cad_sha256": step_sha,
+                    "input_sha256": src_sha, "modes_checked": ["cryo"], "checked_items": ["temp"],
+                    "skipped_checks": [], "open_limitations": [], "status": "QUALIFIED",
+                },
+                "evidence": {
+                    "solver": "CalculiX",
+                    "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
+                    "quantities": [
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 65.0, "unit": "K", "mode": "cryo", "step": 1, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 90.0, "unit": "K", "mode": "cryo", "step": 2, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": None, "provenance": "computed_solver", "status": "QUALIFIED"},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec_stale, _ = extract_solver_run({"runId": "th", "mode": "cryo", "unitSystem": "SI-m", "path": str(stale_json)}, base_dir=tmp_path)
+    assert rec_stale["intervals"] == [], "Stale step-1 interval survived step-2 update!"
+
+    # P0-3b: Outward conservative rounding on 68.0004 ± 2 K <= 70 K (real upper=70.0004 -> INDETERMINATE!)
+    # and 71.9996 ± 2 K >= 70 K (real lower=69.9996 -> INDETERMINATE!)
+    for val_k, req_type in ((68.0004, "intervalUpperBound"), (71.9996, "intervalLowerBound")):
+        jp = tmp_path / f"round_{val_k}.json"
+        jp.write_text(
+            json.dumps(
+                {
+                    "status": "QUALIFIED",
+                    "triad_envelope": {
+                        "schema": "triad_envelope.v1", "tool": "femis", "tool_version": "1.4.0",
+                        "check_type": "solver_evidence", "revision": "Rev 1", "cad_sha256": step_sha,
+                        "input_sha256": src_sha, "modes_checked": ["cryo"], "checked_items": ["temp"],
+                        "skipped_checks": [], "open_limitations": [], "status": "QUALIFIED",
+                    },
+                    "evidence": {
+                        "solver": "CalculiX",
+                        "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
+                        "quantities": [
+                            {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": val_k, "unit": "K", "mode": "cryo", "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rec_r, _ = extract_solver_run({"runId": "th", "mode": "cryo", "unitSystem": "SI-m", "path": str(jp)}, base_dir=tmp_path)
+        ch_r = {
+            "projectName": "RoundTest",
+            "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+            "requiredModes": [{"name": "cryo", "kind": "physics"}],
+            "allowedDetachedParts": [], "allowedCollisions": [],
+            "requirements": [{"reqId": "T1", "type": req_type, "mode": "cryo", "runId": "th", "metric": "max_temp_mK", "limit": 70000, "allowedUncertaintyKinds": ["gci_bound"]}],
+        }
+        ev_r = {
+            "revision": "r", "cad": {"cadHash": step_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+            "runs": [rec_r], "gci": [], "rkdPackages": [], "artifacts": [], "externalChecks": [], "workingClearances": [],
+        }
+        assert verify_package(ch_r, ev_r)["outcome"] == "INDETERMINATE"
+
+    # P0-6: Negative buckling mode in quantities[] MUST NOT be overwritten by positive legacy results!
+    buck_json = tmp_path / "buck_union.json"
+    buck_json.write_text(
+        json.dumps(
+            {
+                "status": "QUALIFIED",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "femis", "tool_version": "1.4.0",
+                    "check_type": "solver_evidence", "revision": "Rev 1", "cad_sha256": step_sha,
+                    "input_sha256": src_sha, "modes_checked": ["buck"], "checked_items": ["buckling"],
+                    "skipped_checks": [], "open_limitations": [], "status": "QUALIFIED",
+                },
+                "evidence": {
+                    "solver": "Ansys MAPDL",
+                    "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
+                    "quantities": [
+                        {"schema": "femis.quantity.v1", "quantity_id": "buckling_factor_1", "value": -2.0, "unit": "dimensionless", "mode": "buck", "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "provenance": "computed_solver", "status": "QUALIFIED"},
+                    ],
+                    "results": {"buckling_factors": [{"mode": 2, "buckling_factor": 3.0, "line": 10}]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec_b, _ = extract_solver_run({"runId": "b", "mode": "buck", "unitSystem": "SI-m", "path": str(buck_json)}, base_dir=tmp_path)
+    mb = {m["key"]: m["value"] for m in rec_b["metrics"]}
+    assert mb["has_negative_buckling"] == 1 and mb["min_signed_buckling_sf_milli"] == -2000
+
+    # P0-7: provenanceManifestPath on CalculiX without inp_sha256 MUST fail closed!
+    orig_dat = Path(mf["runs"][0]["path"])
+    pm_no_inp = tmp_path / "pm_no_inp.json"
+    pm_no_inp.write_text(json.dumps({"step_sha256": step_sha, "solver_sha256": _sha256(orig_dat)}), encoding="utf-8")
+    rec_p7, _ = extract_solver_run(
+        {"runId": "r7", "mode": "static_500N", "unitSystem": "MM_N_tonne_s", "path": str(orig_dat), "provenanceManifestPath": str(pm_no_inp)},
+        base_dir=tmp_path,
+    )
+    assert rec_p7["cadHash"] == ""
+
+    # P1: Incompatible explicit unit `temp_max = 65 W` MUST fail closed (`runCompleted = False`)!
+    bad_unit_json = tmp_path / "bad_unit.json"
+    bad_unit_json.write_text(
+        json.dumps(
+            {
+                "status": "QUALIFIED",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "femis", "tool_version": "1.4.0",
+                    "check_type": "solver_evidence", "revision": "Rev 1", "cad_sha256": step_sha,
+                    "input_sha256": src_sha, "modes_checked": ["cryo"], "checked_items": ["temp"],
+                    "skipped_checks": [], "open_limitations": [], "status": "QUALIFIED",
+                },
+                "evidence": {
+                    "solver": "CalculiX",
+                    "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
+                    "quantities": [
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 65.0, "unit": "W", "mode": "cryo", "source_sha256": src_sha, "cad_sha256": step_sha, "provenance": "computed_solver", "status": "QUALIFIED"},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec_bu, _ = extract_solver_run({"runId": "th", "mode": "cryo", "unitSystem": "SI-m", "path": str(bad_unit_json)}, base_dir=tmp_path)
+    assert rec_bu["runCompleted"] is False and rec_bu["solverErrors"] >= 1
+
+    # P1: reqId="sorryAx" on a genuinely refuted package MUST still return REFUTED (not INDETERMINATE)!
+    ch_sorry = {
+        "projectName": "SorryIdTest",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+        "requiredModes": [{"name": "m", "kind": "physics"}],
+        "allowedDetachedParts": [], "allowedCollisions": [],
+        "requirements": [{"reqId": "sorryAx", "type": "runUpperBound", "mode": "m", "runId": "r1", "metric": "x", "maxVal": 10}],
+    }
+    ev_sorry = {
+        "revision": "s", "cad": {"cadHash": step_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+        "runs": [{"runId": "r1", "mode": "m", "solver": "CalculiX", "unitSystem": "SI_m_kg_s", "bundleSha256": src_sha, "cadHash": step_sha, "runCompleted": True, "solverErrors": 0, "metrics": [{"key": "x", "value": 99}], "intervals": []}],
+        "gci": [], "rkdPackages": [], "artifacts": [], "externalChecks": [], "workingClearances": [],
+    }
+    rep_sorry = verify_package(ch_sorry, ev_sorry)
+    assert rep_sorry["outcome"] == "REFUTED" and rep_sorry["kernel_verified"] is True
+
+    # P0-5: Deleting `hasAgentAssumption` or `envelopeStatusOk` from externalCheck in verify MUST raise ValueError!
+    ev_strip = copy.deepcopy(ev_sorry)
+    ev_strip["externalChecks"] = [{"checkId": "c1", "ownerTool": "mechdfx", "toolVersion": "0.5", "scope": "ssot_bom", "inputSha256": src_sha, "reportSha256": src_sha, "cadHash": step_sha, "status": "pass"}]
+    with pytest.raises(ValueError, match="missing mandatory security field"):
+        verify_package(ch_sorry, ev_strip)
+
+    # P0-4: Nested provenance={"mass":{"kind":"agent_assumption"}} + wrong-type skipped_checks={"bom":"skipped"} + modes_checked mismatch
+    rep_nested = tmp_path / "nested_ext.json"
+    in_f = tmp_path / "in.json"
+    in_f.write_text("{}\n", encoding="utf-8")
+    in_sha_f = _sha256(in_f)
+    from engcert.pipeline import _extract_external_check_record
+    rep_nested.write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "provenance": {"mass": {"kind": "agent_assumption"}},
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "mechdfx", "tool_version": "0.5.0",
+                    "check_type": "ssot_bom", "revision": "Rev 1", "cad_sha256": step_sha,
+                    "input_sha256": in_sha_f, "modes_checked": ["ambient"],
+                    "checked_items": ["bom"], "skipped_checks": {"bom": "skipped"},
+                    "open_limitations": [], "status": "PASS",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ec_rec, _ = _extract_external_check_record(
+        {"checkId": "c1", "reportJsonPath": str(rep_nested), "inputPath": str(in_f)}, base_dir=tmp_path
+    )
+    assert ec_rec["hasAgentAssumption"] is True
+    assert ec_rec["envelopeStatusOk"] is False
+
+
+def test_rt30_astra_pass2_remaining_exploits_all_blocked(tmp_path):
+    """Explicit regression suite for ALL Astra 6.3 Pass-2 findings."""
+    from engcert.invalidation import compute_invalidation_impact
+    from engcert.pipeline import _extract_external_check_record, canonical_evidence_sha256, verify_package
+    from engcert.requirements import export_charter_to_triad_requirements, validate_triad_charter_alignment
+
+    step_sha = hashlib.sha256(b"pass2_step").hexdigest()
+    src_sha = hashlib.sha256(b"pass2_src").hexdigest()
+
+    # 1. FEMis JSON with empty quantities[] and legacy results/model MUST fail closed!
+    legacy_json = tmp_path / "legacy_femis.json"
+    legacy_json.write_text(
+        json.dumps(
+            {
+                "status": "QUALIFIED",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "femis", "tool_version": "1.4.0",
+                    "check_type": "solver_evidence", "revision": "Rev 1", "cad_sha256": step_sha,
+                    "input_sha256": src_sha, "modes_checked": ["modal"], "checked_items": ["modes"],
+                    "skipped_checks": [], "open_limitations": [], "status": "QUALIFIED",
+                },
+                "evidence": {
+                    "solver": "CalculiX",
+                    "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
+                    "quantities": [],
+                    "model": {"total_mass": 0.314},
+                    "results": {"modes_hz": [{"freq_hz": 200.0, "status": "DIAGNOSTIC"}]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec_leg, _ = extract_solver_run({"runId": "m", "mode": "modal", "unitSystem": "SI-m", "path": str(legacy_json)}, base_dir=tmp_path)
+    assert rec_leg["runCompleted"] is False and rec_leg["metrics"] == []
+
+    # 2. Permuted out-of-order quantities (step=2 before step=1) MUST NOT revive step-1 interval!
+    perm_json = tmp_path / "permuted.json"
+    perm_json.write_text(
+        json.dumps(
+            {
+                "status": "QUALIFIED",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "femis", "tool_version": "1.4.0",
+                    "check_type": "solver_evidence", "revision": "Rev 1", "cad_sha256": step_sha,
+                    "input_sha256": src_sha, "modes_checked": ["cryo"], "checked_items": ["temp"],
+                    "skipped_checks": [], "open_limitations": [], "status": "QUALIFIED",
+                },
+                "evidence": {
+                    "solver": "CalculiX",
+                    "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
+                    "quantities": [
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 90.0, "unit": "K", "mode": "cryo", "step": 2, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": None, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 65.0, "unit": "K", "mode": "cryo", "step": 1, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec_perm, _ = extract_solver_run({"runId": "th", "mode": "cryo", "unitSystem": "SI-m", "path": str(perm_json)}, base_dir=tmp_path)
+    assert rec_perm["intervals"] == []
+    assert {m["key"]: m["value"] for m in rec_perm["metrics"]}["max_temp_mK"] == 90000
+
+    # 3. High-precision 68.000000000000001 ± 2 K <= 70 K -> exact Decimal outward rounding -> INDETERMINATE!
+    hp_json = tmp_path / "hp.json"
+    hp_json.write_text(
+        '{"status":"QUALIFIED","triad_envelope":{"schema":"triad_envelope.v1","tool":"femis","tool_version":"1.4.0",'
+        '"check_type":"solver_evidence","revision":"Rev 1","cad_sha256":"' + step_sha + '","input_sha256":"' + src_sha + '",'
+        '"modes_checked":["cryo"],"checked_items":["temp"],"skipped_checks":[],"open_limitations":[],"status":"QUALIFIED"},'
+        '"evidence":{"solver":"CalculiX","diagnostics":{"run_completed":true,"errors":0,"journal_conflict":false},'
+        '"quantities":[{"schema":"femis.quantity.v1","quantity_id":"temp_max_K","value":68.000000000000001,"unit":"K",'
+        '"mode":"cryo","purpose":"absolute_accuracy","source_sha256":"' + src_sha + '","cad_sha256":"' + step_sha + '",'
+        '"uncertainty":{"kind":"gci_bound","half_width":2.0,"unit":"K"},"provenance":"computed_solver","status":"QUALIFIED"}]}}',
+        encoding="utf-8",
+    )
+    rec_hp, _ = extract_solver_run({"runId": "th", "mode": "cryo", "unitSystem": "SI-m", "path": str(hp_json)}, base_dir=tmp_path)
+    assert rec_hp["intervals"][0]["nominal"] + rec_hp["intervals"][0]["halfWidth"] > 70000
+
+    # 4. Empty modes_checked=[] AND whitespace skipped_checks=[" "] MUST fail closed!
+    in_f = tmp_path / "in2.json"
+    in_f.write_text("{}\n", encoding="utf-8")
+    in_sha = _sha256(in_f)
+    ws_rep = tmp_path / "ws_skip.json"
+    ws_rep.write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "mechdfx", "tool_version": "0.5.0",
+                    "check_type": "ssot_bom", "revision": "Rev 1", "cad_sha256": step_sha,
+                    "input_sha256": in_sha, "modes_checked": [],
+                    "checked_items": ["bom"], "skipped_checks": [" "],
+                    "open_limitations": [], "status": "PASS",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ec_ws, _ = _extract_external_check_record({"checkId": "c_ws", "reportJsonPath": str(ws_rep), "inputPath": str(in_f)}, base_dir=tmp_path)
+    assert ec_ws["envelopeStatusOk"] is False
+
+    # 5. VCRM semantic metric mismatch (mass vs workingClearance), exact == vs tolerance, 1000.4 vs 1000, reqId="T]1"
+    with pytest.raises(ValueError, match="Semantic mismatch"):
+        validate_triad_charter_alignment(
+            [{"id": "C1", "mode": "cryo", "criterion": {"metric": "mass_g", "op": ">=", "limit": 1000.0, "unit": "g"}}],
+            [{"reqId": "C1", "type": "workingClearance", "mode": "cryo", "clearanceId": "x", "gReqUm": 1000, "allowedUncertaintyKinds": ["gci_bound"]}],
+        )
+    with pytest.raises(ValueError, match="Semantic mismatch"):
+        validate_triad_charter_alignment(
+            [{"id": "C2", "mode": "cryo", "criterion": {"metric": "g_work_min_um", "op": ">=", "limit": 1000.4, "unit": "um"}}],
+            [{"reqId": "C2", "type": "workingClearance", "mode": "cryo", "clearanceId": "x", "gReqUm": 1000, "allowedUncertaintyKinds": ["gci_bound"]}],
+        )
+    with pytest.raises(ValueError, match="Semantic mismatch"):
+        validate_triad_charter_alignment(
+            [{"id": "T1", "mode": "cryo", "criterion": {"metric": "max_temp_mK", "op": "==", "limit": 70.0, "unit": "K"}}],
+            [{"reqId": "T1", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "max_temp_mK", "target": 70000, "absTol": 5000, "relTolPermille": 0}],
+        )
+    exp_bracket = export_charter_to_triad_requirements(
+        {"projectName": "Br", "requirements": [{"reqId": "T]1", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "x", "maxVal": 10}]},
+        report={"outcome": "REFUTED", "kernel_verified": True, "open_obligations": ["[REQ/T]1] runUpperBound(r.x <= 10, mode=m): mode=m, val=some 99"]},
+    )
+    assert exp_bracket[0]["analysis_status"] == "REFUTED"
+
+    # 6. Shared-file transitive invalidation in `invalidation.py`
+    ch_sf = {
+        "projectName": "SharedFile",
+        "requirements": [
+            {"reqId": "R_RUN", "type": "runUpperBound", "mode": "m", "runId": "r1", "metric": "max_mises_kPa", "maxVal": 100, "dependsOn": ["material:S1"]},
+            {"reqId": "R_EXT", "type": "externalCheckPassed", "mode": "m", "checkId": "ext1", "expectedOwner": "femis", "expectedScope": "solver_evidence", "allowWarn": False},
+        ],
+    }
+    mf_sf = {
+        "runs": [{"runId": "r1", "path": "fem/shared_femis.json"}],
+        "externalChecks": [{"checkId": "ext1", "reportJsonPath": "fem/shared_femis.json"}],
+    }
+    imp_sf = compute_invalidation_impact(ch_sf, ["material:S1"], manifest=mf_sf)
+    assert "ext1" in imp_sf["rerun_checks"]["external_checks"]
+    assert "R_EXT" not in imp_sf["unaffected_requirements"]
+
+    # 7. Whitespace arJustification="   " rejected in Lean & non-str arJustification=False raises ValueError!
+    ch_ar = {
+        "projectName": "ArWhitespace",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+        "requiredModes": [{"name": "rkd", "kind": "rkd"}],
+        "allowedDetachedParts": [], "allowedCollisions": [],
+        "requirements": [{"reqId": "R1", "type": "rkdPackage", "mode": "rkd", "packageId": "p1", "rkdCharter": {"massRollupTolPermille": 0, "requireMaterialOnDraws": True, "requireE4Schematic": False, "allowedStandards": []}}],
+    }
+    ev_ar = {
+        "revision": "r",
+        "cad": {"cadHash": step_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+        "runs": [], "gci": [], "artifacts": [], "externalChecks": [], "workingClearances": [],
+        "rkdPackages": [{
+            "packageId": "p1", "packageSha256": src_sha, "embeddedCadStepSha": step_sha, "declaredTotalMassMg": 1000,
+            "sourceDigests": [{"artifactKey": "cad_step", "expectedSha256": step_sha, "actualSha256": step_sha}],
+            "cadParts": [{"partNumber": "P1", "qty": 1, "massEachMg": 1000, "material": "SS"}],
+            "bomItems": [
+                {"partNumber": "P1", "balloon": "1", "qty": 1, "qtyKind": "discrete", "arJustification": "", "massEachMg": 1000, "material": "SS", "cadStatus": "modeled"},
+                {"partNumber": "P2", "balloon": "2", "qty": 0, "qtyKind": "asRequired", "arJustification": "   ", "massEachMg": 0, "material": "Glue", "cadStatus": "consumable"},
+            ],
+            "drawingCallouts": [
+                {"balloon": "1", "partNumber": "P1", "qty": 1, "qtyKind": "discrete", "material": "SS"},
+                {"balloon": "2", "partNumber": "P2", "qty": 0, "qtyKind": "asRequired", "material": "Glue"},
+            ],
+            "schematicDesigs": [], "bomDesigs": [], "citedStandards": [],
+        }],
+    }
+    assert verify_package(ch_ar, ev_ar)["outcome"] == "REFUTED"
+    ev_ar["rkdPackages"][0]["bomItems"][1]["arJustification"] = False
+    with pytest.raises(ValueError, match="arJustification must be a string"):
+        verify_package(ch_ar, ev_ar)
+
+    # 8. Sub-mg mass_each_kg=0.0000004 raises ValueError (zero silent truncation!) + unknown provenance / DIAGNOSTIC RKD fails closed!
+    dummy_s = tmp_path / "d.step"
+    dummy_s.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    ds_sha = _sha256(dummy_s)
+    submg_p = tmp_path / "submg.json"
+    submg_p.write_text(
+        json.dumps({
+            "document_header": {"designation": "SM-1", "revision": "Rev 1"},
+            "declared_total_mass_kg": 0.0,
+            "source_artifacts": {"cad_step": {"path": "d.step", "sha256": ds_sha}},
+            "cad_parts": [],
+            "bom_items": [{"balloon": "1", "part_number": "TINY", "qty": 1000000.5, "mass_each_kg": 0.0000004, "material": "Film", "cad_status": "bulk_consumable"}],
+            "drawing_callouts": [{"balloon": "1", "part_number": "TINY", "qty": 1000000.5, "material": "Film"}],
+            "schematic_designators": [], "bom_designators": [],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="sub-milligram"):
+        extract_rkd_package({"packageId": "sm", "ssotPackagePath": str(submg_p)}, base_dir=tmp_path)
+
+    diag_rkd_p = tmp_path / "diag_rkd.json"
+    diag_rkd_p.write_text(
+        json.dumps({
+            "status": "DIAGNOSTIC",
+            "document_header": {"designation": "D-1", "revision": "Rev 1"},
+            "declared_total_mass_kg": 0.1,
+            "source_artifacts": {"cad_step": {"path": "d.step", "sha256": ds_sha}},
+            "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "SS"}],
+            "bom_items": [{"balloon": "1", "part_number": "P1", "qty": 1, "mass_each_kg": 0.1, "material": "SS", "cad_status": "modeled", "provenance": "unknown"}],
+            "drawing_callouts": [{"balloon": "1", "part_number": "P1", "qty": 1, "material": "SS"}],
+            "schematic_designators": [], "bom_designators": [],
+        }),
+        encoding="utf-8",
+    )
+    rec_dr, prov_dr = extract_rkd_package({"packageId": "dr", "ssotPackagePath": str(diag_rkd_p)}, base_dir=tmp_path)
+    assert rec_dr["embeddedCadStepSha"] == "" and prov_dr["bad_package_status"] is True
+
+    # 9. `eng-cert verify --expected-evidence-sha256` blocks tampered evidence!
+    ev_file = tmp_path / "ev_pin.json"
+    ev_ar["rkdPackages"][0]["bomItems"][1]["arJustification"] = "uom=ml"
+    ev_file.write_text(json.dumps(ev_ar), encoding="utf-8")
+    ch_file = tmp_path / "ch_pin.json"
+    ch_file.write_text(json.dumps(ch_ar), encoding="utf-8")
+    good_ev_sha = canonical_evidence_sha256(ev_ar)
+    res_good = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "eng-cert"), "verify", "--charter", str(ch_file), "--evidence", str(ev_file), "--expected-evidence-sha256", good_ev_sha, "--json"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    assert res_good.returncode == 0, res_good.stdout + res_good.stderr
+    res_bad_pin = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "eng-cert"), "verify", "--charter", str(ch_file), "--evidence", str(ev_file), "--expected-evidence-sha256", "0" * 64, "--json"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    assert res_bad_pin.returncode != 0 and "Evidence SHA-256 mismatch" in res_bad_pin.stderr

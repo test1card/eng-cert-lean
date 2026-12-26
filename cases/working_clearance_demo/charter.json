@@ -1,0 +1,61 @@
+{
+  "projectName": "Cryostat Shield S1 Working Clearance Demo (Triad 1.0)",
+  "geometryPolicy": {
+    "volTolMm3": 0.001,
+    "contactTolMm": 0.2
+  },
+  "requiredModes": [
+    {
+      "name": "cryo_4K_70K",
+      "kind": "physics"
+    }
+  ],
+  "allowedDetachedParts": [],
+  "allowedCollisions": [],
+  "artifactPolicies": {},
+  "runAuditPolicies": {},
+  "triadRequirements": [
+    {
+      "schema": "triad_requirement.v1",
+      "id": "CLR-001",
+      "statement": "Guaranteed radial working clearance between Shield S1 and Vacuum Vessel >= 1.0 mm (1000 um) under cryo 70 K cooldown and 1 bar vacuum deflection",
+      "source_ref": "TZ section 3.2 (thermal isolation clearance)",
+      "mode": "cryo_4K_70K",
+      "load_spec": "70 K cooldown + 1 bar external vacuum load",
+      "target_object": "Shield_S1 <-> Vacuum_Vessel",
+      "verification_method": "analysis+test",
+      "owner_tool": "engcert",
+      "criterion": {
+        "metric": "g_work_min_um",
+        "op": ">=",
+        "limit": 1000.0,
+        "unit": "um"
+      },
+      "depends_on": [
+        "material:Shield_S1",
+        "wall_thickness:Shield_S1",
+        "load_case:cryo_4K_70K"
+      ],
+      "analysis_status": "PENDING",
+      "experimental_status": "PENDING_HARDWARE"
+    }
+  ],
+  "requirements": [
+    {
+      "reqId": "CLR-001",
+      "type": "workingClearance",
+      "mode": "cryo_4K_70K",
+      "clearanceId": "shield_s1_to_vessel_radial",
+      "gReqUm": 1000,
+      "allowedUncertaintyKinds": [
+        "gci_bound",
+        "interval_bound"
+      ],
+      "dependsOn": [
+        "material:Shield_S1",
+        "wall_thickness:Shield_S1",
+        "load_case:cryo_4K_70K"
+      ]
+    }
+  ]
+}

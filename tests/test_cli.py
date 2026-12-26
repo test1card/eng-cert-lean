@@ -31,15 +31,28 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_check_spec_v41_all_13_theorems():
+def test_check_spec_v43_all_29_theorems():
     res = _run_cli("check-spec")
     assert res.returncode == 0, res.stderr + res.stdout
     for thm in (
         "EngCert.Core.unit_system_scales_positive",
         "EngCert.Core.unit_system_power_consistent",
         "EngCert.Core.gci_sound_forbids_tied_or_divergent",
+        "EngCert.Core.evalUpperBound_proved_sound",
+        "EngCert.Core.evalUpperBound_refuted_sound",
+        "EngCert.Core.evalUpperBound_indeterminate_straddles",
+        "EngCert.Core.evalLowerBound_proved_sound",
+        "EngCert.Core.evalLowerBound_refuted_sound",
+        "EngCert.Core.evalLowerBound_indeterminate_straddles",
+        "EngCert.Core.interval_add_encloses",
+        "EngCert.Core.interval_sub_encloses",
+        "EngCert.Core.temp_reference_examples",
+        "EngCert.Core.working_clearance_proved_sound",
+        "EngCert.Core.working_clearance_refuted_sound",
+        "EngCert.Core.working_clearance_monotonic_in_penalties",
         "EngCert.Core.rkd_cad_bom_qty_parity",
         "EngCert.Core.rkd_no_ghost_callout",
+        "EngCert.Core.rkd_qty_kind_discipline",
         "EngCert.Core.rkd_schematic_designators_closed",
         "EngCert.Core.rkd_all_source_digests_verified",
         "EngCert.qualified_physics_modes_backed_by_solver_physics",
@@ -47,6 +60,9 @@ def test_check_spec_v41_all_13_theorems():
         "EngCert.qualified_gci_bound_to_run_and_monotone",
         "EngCert.qualified_cross_solver_truly_independent",
         "EngCert.qualified_forbids_unauthorized_cad_defects",
+        "EngCert.qualified_working_clearance_guaranteed",
+        "EngCert.qualified_external_check_content_verified",
+        "EngCert.package_indeterminate_implies_not_qualified",
         "EngCert.diagnose_iff_qualified",
     ):
         assert thm in res.stdout, f"Missing theorem {thm} in check-spec output"
@@ -257,3 +273,121 @@ def test_domain3_kti2_rev34_full_805_solids_and_125row_rkd_go():
     assert d34["extraction"]["step"]["static_collisions"] == 0
     assert d34["extraction"]["rkdPackages"][0]["n_bom_items"] == 125
     assert d34["extraction"]["rkdPackages"][0]["n_source_digests"] == 17
+    # Triad 1.0 §4 completeness warning: cryo_4K_70K has heat_abs_mW with zero temp_* bounds!
+    cw_codes = [w["code"] for w in d34.get("completeness_warnings", [])]
+    assert "THERMAL_MODE_MISSING_TEMP_BOUND" in cw_codes, d34.get("completeness_warnings")
+
+
+def test_domain4_working_clearance_demo_all_5_states(tmp_path):
+    """Triad 1.0 §7 live cross-disciplinary Working Clearance demo across all 5 states."""
+    ch = "cases/working_clearance_demo/charter.json"
+    cert = tmp_path / "WcCert.lean"
+
+    # 1. PROVED (GO, exit 0)
+    r_ok = _run_cli(
+        "audit", "--charter", ch,
+        "--manifest", "cases/working_clearance_demo/manifest_proved.json",
+        "--out-cert", str(cert), "--json",
+    )
+    assert r_ok.returncode == 0, r_ok.stderr + r_ok.stdout
+    d_ok = json.loads(r_ok.stdout)
+    assert d_ok["verdict"] == "GO"
+    assert d_ok["outcome"] == "PROVED"
+    assert d_ok["kernel_verified"] is True
+    assert cert.is_file()
+    assert any(w["code"] == "EXPERIMENTAL_VERIFICATION_OPEN" for w in d_ok["completeness_warnings"])
+
+    # 2. INDETERMINATE (NO-GO, exit 3, kernel-proved PackageIndeterminate!)
+    r_ind = _run_cli(
+        "audit", "--charter", ch,
+        "--manifest", "cases/working_clearance_demo/manifest_indeterminate.json",
+        "--out-cert", str(cert), "--json",
+    )
+    assert r_ind.returncode == 3, r_ind.stderr + r_ind.stdout
+    assert not cert.exists(), "Stale Cert.lean MUST be deleted on INDETERMINATE!"
+    d_ind = json.loads(r_ind.stdout)
+    assert d_ind["verdict"] == "NO-GO"
+    assert d_ind["outcome"] == "INDETERMINATE"
+    assert d_ind["status"] == "INDETERMINATE"
+    assert d_ind["kernel_verified"] is True
+
+    # 3. REFUTED (NO-GO, exit 2 — clearance definitively violated)
+    r_ref = _run_cli(
+        "audit", "--charter", ch,
+        "--manifest", "cases/working_clearance_demo/manifest_refuted.json", "--json",
+    )
+    assert r_ref.returncode == 2, r_ref.stderr + r_ref.stdout
+    d_ref = json.loads(r_ref.stdout)
+    assert d_ref["verdict"] == "NO-GO"
+    assert d_ref["outcome"] == "REFUTED"
+    assert d_ref["kernel_verified"] is True
+
+    # 4. NO-GO on agent_assumption provenance (exit 2)
+    r_aa = _run_cli(
+        "audit", "--charter", ch,
+        "--manifest", "cases/working_clearance_demo/manifest_agent_assumption.json", "--json",
+    )
+    assert r_aa.returncode == 2, r_aa.stderr + r_aa.stdout
+    d_aa = json.loads(r_aa.stdout)
+    assert d_aa["outcome"] == "REFUTED"
+    assert any("noAgentAssump=false" in ob for ob in d_aa["open_obligations"])
+
+    # 5. NO-GO on CAD SHA-256 mismatch between CAD and FEM (exit 2)
+    r_mm = _run_cli(
+        "audit", "--charter", ch,
+        "--manifest", "cases/working_clearance_demo/manifest_cad_mismatch.json", "--json",
+    )
+    assert r_mm.returncode == 2, r_mm.stderr + r_mm.stdout
+    d_mm = json.loads(r_mm.stdout)
+    assert d_mm["outcome"] == "REFUTED"
+    assert any("femShaMatch=false" in ob for ob in d_mm["open_obligations"])
+
+
+def test_cli_impact_selective_invalidation_and_fail_closed():
+    """Triad 1.0 §9: selective invalidation via `eng-cert impact` + fail-closed on unknown facet."""
+    # 1. drawing_designation affects ONLY RKD, NOT FEA solver runs!
+    r_doc = _run_cli(
+        "impact",
+        "--charter", "cases/hx200_flange/charter.json",
+        "--manifest", "cases/hx200_flange/manifest_ok.json",
+        "--changed", "drawing_designation:HX200.000.000",
+        "--json",
+    )
+    assert r_doc.returncode == 0, r_doc.stderr + r_doc.stdout
+    d_doc = json.loads(r_doc.stdout)
+    assert d_doc["schema"] == "triad_invalidation.v1"
+    assert d_doc["fail_closed_full_invalidation"] is False
+    assert d_doc["rerun_checks"]["rkd_packages"] == ["hx200_rkd"]
+    assert d_doc["rerun_checks"]["solver_runs"] == []
+    assert d_doc["unaffected_count"] >= 8
+
+    # 2. load_case:pressure_2p5MPa affects ONLY pressure_2p5MPa runs/GCI, NOT modal_cover or rkd!
+    r_lc = _run_cli(
+        "impact",
+        "--charter", "cases/hx200_flange/charter.json",
+        "--changed", "load_case:pressure_2p5MPa",
+        "--json",
+    )
+    assert r_lc.returncode == 0
+    d_lc = json.loads(r_lc.stdout)
+    assert d_lc["fail_closed_full_invalidation"] is False
+    assert "cover_static_fine" in d_lc["rerun_checks"]["solver_runs"]
+    assert "hx200_cover_disp_gci" in d_lc["rerun_checks"]["gci_studies"]
+    assert "cover_modal_fine" not in d_lc["rerun_checks"]["solver_runs"]
+    assert d_lc["rerun_checks"]["rkd_packages"] == []
+
+    # 3. Unknown facet MUST fail closed and invalidate ALL requirements and checks!
+    r_unk = _run_cli(
+        "impact",
+        "--charter", "cases/hx200_flange/charter.json",
+        "--manifest", "cases/hx200_flange/manifest_ok.json",
+        "--changed", "unknown_magic_param:xyz",
+        "--json",
+    )
+    assert r_unk.returncode == 0
+    d_unk = json.loads(r_unk.stdout)
+    assert d_unk["fail_closed_full_invalidation"] is True
+    assert d_unk["affected_count"] == d_unk["total_requirements"]
+    assert d_unk["unaffected_count"] == 0
+    assert "cover_static_fine" in d_unk["rerun_checks"]["solver_runs"]
+    assert "hx200_rkd" in d_unk["rerun_checks"]["rkd_packages"]
