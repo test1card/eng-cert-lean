@@ -1,7 +1,6 @@
 {
   "step_sha256": "dd23f8b6231f9bd2e2b3fb974e4894bfdb686afff4842929891fc68ee91a78e3",
-  "inp_sha256": "0be8c05ee76340e9f32583904d5294ad212f225f03c49bb66013ebdf293d65b6",
-  "dat_sha256": "5ad9ab7a749e3ae366ae1242bf1e88906ee2922af0e63c77fd62c6d29a603e51",
-  "solver": "CalculiX",
+  "inp_sha256": "7536249c7b2c35f88f34098c610623ed1b94ad8759af0efdaa00d7f05cef8203",
+  "dat_sha256": "328e6650c66f66c4d64d8ccf0d0541c07fc0015d8bd9a11101aac3a7876bb5b3",
   "unit_system": "SI-m"
 }

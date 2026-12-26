@@ -49,7 +49,7 @@ def strStartsWith (s pre : String) : Bool :=
     - Thermal metrics (`max_temp_mK`, `min_temp_mK`, `temp_*`, `heat_*`) require `.thermal` or `.thermoMechanical`.
     - Modal metrics (`mode_*`) require `.modal`.
     - Buckling metrics (`buckling_*`, `has_negative_buckling`, `min_signed_buckling_*`) require `.buckling`.
-    - Reaction forces (`reaction_*`) allow `.static`, `.thermoMechanical`, or prestressed `.buckling` (forbids `.modal`/`.thermal`/`.unknown`).
+    - Reaction forces (`reaction_*`) strictly require `.static` or `.thermoMechanical` (§2.2, E3).
     - Structural response metrics (`max_disp_um`, `max_mises_kPa`, `stress_elset_coverage_permille`,
       `rf_boundary_coverage_permille`, `applied_pressure_kPa*`) require `.static` or `.thermoMechanical`.
     - Mass and general mesh checks (`mesh_mass_g`, etc.) require any known non-`.unknown` kind. -/
@@ -65,7 +65,7 @@ def metricAllowedForAnalysisKind (metric : String) (ak : AnalysisKind) : Bool :=
           strStartsWith metric "min_signed_buckling" then
     ak == .buckling
   else if strStartsWith metric "reaction_" then
-    ak == .static || ak == .thermoMechanical || ak == .buckling
+    ak == .static || ak == .thermoMechanical
   else if metric == "max_disp_um" || metric == "max_mises_kPa" ||
           metric == "stress_elset_coverage_permille" ||
           metric == "rf_boundary_coverage_permille" ||

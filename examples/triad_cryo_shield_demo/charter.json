@@ -20,10 +20,10 @@
     {
       "schema": "triad_requirement.v1",
       "id": "CLR-001",
-      "statement": "Guaranteed radial working clearance between Shield_S1 and Vacuum_Vessel >= 1.0 mm (1000 um) under 70 K cooldown + 1 bar vacuum load",
-      "source_ref": "Cryo-Shield TZ §3.2",
+      "statement": "Guaranteed radial working clearance between Shield_S1 and Vacuum_Vessel >= 1.0 mm (1000 um) under didactic 3D strip thermo-mechanical cooldown (293 K -> 70 K) + 1 bar uniform vacuum *DLOAD",
+      "source_ref": "Cryo-Shield TZ §3.2 (didactic 3D coaxial strip model)",
       "mode": "cryo_4K_70K",
-      "load_spec": "70 K cooldown + 1 bar external vacuum",
+      "load_spec": "Didactic 3D strip segment (20x100x6 mm walls): 1 bar (0.1 MPa) uniform *DLOAD on vessel + 293 K->70 K cooldown + 0.2 bar lateral *DLOAD on shield",
       "target_object": "Shield_S1 <-> Vacuum_Vessel",
       "verification_method": "analysis+test",
       "owner_tool": "engcert",
@@ -56,7 +56,7 @@
       "mode": "cryo_4K_70K",
       "studyId": "cryo_disp_gci",
       "targetRunId": "thermo_fine",
-      "qoiKey": "max_disp_um",
+      "qoiKey": "clearance_closure_x_um:SHIELD_OUTER:VESSEL_INNER",
       "formalOrderMilli": 2000,
       "maxGciPermille": 50,
       "allowMarginal": false

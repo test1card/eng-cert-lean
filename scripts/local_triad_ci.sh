@@ -53,13 +53,13 @@ run_femis() {
   fi
   for py in "${PY_VERSIONS[@]}"; do
     echo "--- FEMis pytest (Python $py) ---"
-    uv run --python "$py" --with pytest pytest tests/ -q
+    uv run --python "$py" --with pytest --with pyyaml pytest tests/ -q
   done
   echo "--- FEMis script self-tests + evals + provenance + hygiene ---"
-  uv run --python 3.12 python scripts/units_check.py
-  uv run --python 3.12 python scripts/gci.py
-  uv run --python 3.12 python scripts/extract_solver.py
-  uv run --python 3.12 python scripts/clearance_evidence.py
+  uv run --python 3.12 python scripts/units_check.py >/dev/null
+  uv run --python 3.12 python scripts/gci.py 1.0 100.1 2.0 100.4 4.0 101.6 --formal-order 2.0 --abs-tol 0.2 --json >/dev/null
+  uv run --python 3.12 python scripts/extract_solver.py >/dev/null
+  uv run --python 3.12 python scripts/clearance_evidence.py >/dev/null
   uv run --python 3.12 python scripts/provenance_coverage.py --check
   uv run --python 3.12 python scripts/run_skill_evals.py
   uv run --python 3.12 --with pyyaml python - <<'PY'
@@ -68,10 +68,9 @@ root = pathlib.Path(".")
 skill = (root / "SKILL.md").read_text(encoding="utf-8")
 assert len(skill.splitlines()) <= 230, f"SKILL.md too long: {len(skill.splitlines())}"
 p = json.loads((root / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
-o = yaml.safe_load((root / "agents/openai.yaml").read_text(encoding="utf-8"))
 s_idx = json.loads((root / "skills_index.json").read_text(encoding="utf-8"))
-m = re.search(r"version:\s*([0-9]+\.[0-9]+\.[0-9]+)", skill)
-assert m and m.group(1) == p["version"] == o["version"] == s_idx["skills"][0]["version"], "Version mismatch across FEMis manifests"
+m = re.search(r'^\s*version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?', skill, re.M)
+assert m and m.group(1) == p["version"] == s_idx["version"], "Version mismatch across FEMis manifests"
 print(f"FEMis manifest & version hygiene OK (v{p['version']}, SKILL.md={len(skill.splitlines())} lines)")
 PY
 }

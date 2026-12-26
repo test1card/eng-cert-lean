@@ -16,6 +16,8 @@ Python 3.11+ compatible, stdlib-only.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from decimal import Decimal, InvalidOperation
@@ -23,6 +25,37 @@ from fractions import Fraction
 from typing import Any
 
 TRIAD_REQUIREMENT_SCHEMA = "triad_requirement.v1"
+
+
+def canonical_charter_sha256(charter: dict[str, Any]) -> str:
+    """Deterministic SHA-256 of canonical Charter semantics (invariant to omitted default fields between raw & normalized Charter dicts)."""
+    gp = charter.get("geometryPolicy") or {}
+    raw_treqs = charter.get("triadRequirements") or []
+    norm_treqs: list[Any] = []
+    for i, tr in enumerate(raw_treqs):
+        if isinstance(tr, dict):
+            try:
+                norm_treqs.append(validate_triad_requirement(tr, idx=i))
+            except Exception:
+                norm_treqs.append(tr)
+        else:
+            norm_treqs.append(tr)
+    canon = {
+        "projectName": str(charter.get("projectName") or ""),
+        "geometryPolicy": {
+            "volTolMm3": float(gp.get("volTolMm3", 0.001)),
+            "contactTolMm": float(gp.get("contactTolMm", 0.20)),
+        },
+        "requiredModes": list(charter.get("requiredModes") or []),
+        "allowedDetachedParts": [str(x) for x in (charter.get("allowedDetachedParts") or [])],
+        "allowedCollisions": list(charter.get("allowedCollisions") or []),
+        "artifactPolicies": dict(charter.get("artifactPolicies") or {}),
+        "runAuditPolicies": dict(charter.get("runAuditPolicies") or {}),
+        "requirements": list(charter.get("requirements") or []),
+        "triadRequirements": norm_treqs,
+    }
+    blob = json.dumps(canon, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
 
 # Addendum 1.0.1 §9.2 exact shared canonical enums (1:1 with MechDfX triad_contract.py)
 VALID_OWNER_TOOLS = {"mechdfx", "femis", "engcert"}
@@ -178,7 +211,17 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
     a_st = str(req.get("analysis_status", "PENDING")).strip().upper()
     if a_st not in VALID_ANALYSIS_STATUSES:
         raise ValueError(f"triad_requirement[{req['id']}] invalid analysis_status {a_st!r}")
-    e_st = str(req.get("experimental_status", "NOT_REQUIRED")).strip().upper()
+    # E4: Read BOTH `experimental_status` and `experimentalStatus` aliases; reject conflicts fail-closed!
+    exp_vals_raw: list[tuple[str, str]] = []
+    for alias in ("experimental_status", "experimentalStatus"):
+        if alias in req and req.get(alias) is not None:
+            exp_vals_raw.append((alias, str(req.get(alias)).strip().upper()))
+    if len(exp_vals_raw) == 2 and exp_vals_raw[0][1] != exp_vals_raw[1][1]:
+        raise ValueError(
+            f"triad_requirement[{req['id']}] conflicting experimental_status={exp_vals_raw[0][1]!r} "
+            f"vs experimentalStatus={exp_vals_raw[1][1]!r}"
+        )
+    e_st = exp_vals_raw[0][1] if exp_vals_raw else "NOT_REQUIRED"
     if e_st not in VALID_EXPERIMENTAL_STATUSES:
         raise ValueError(f"triad_requirement[{req['id']}] invalid experimental_status {e_st!r}")
 
@@ -589,6 +632,12 @@ def map_triad_requirement_to_charter_req(
         return (math.floor(f) + 1) if strict else math.ceil(f)
 
     extra_prov = {"provenance": treq["provenance"]} if "provenance" in treq else {}
+    # E5: Always propagate experimental_status through every Charter mapping branch!
+    extra_meta: dict[str, Any] = {
+        "experimentalStatus": treq["experimental_status"],
+        "verificationMethod": treq["verification_method"],
+        **extra_prov,
+    }
 
     if b.get("clearanceId"):
         if op not in (">=", ">"):
@@ -607,7 +656,7 @@ def map_triad_requirement_to_charter_req(
             "gReqUm": _lower_int(scaled_frac, op == ">"),
             "allowedUncertaintyKinds": list(b.get("allowedUncertaintyKinds") or ["gci_bound", "interval_bound"]),
             "dependsOn": list(treq["depends_on"]),
-            **extra_prov,
+            **extra_meta,
         }
         if b.get("solverRunId"):
             out_wc["solverRunId"] = str(b["solverRunId"])
@@ -631,7 +680,7 @@ def map_triad_requirement_to_charter_req(
                     "limit": _upper_int(scaled_frac, op == "<"),
                     "allowedUncertaintyKinds": kinds,
                     "dependsOn": list(treq["depends_on"]),
-                    **extra_prov,
+                    **extra_meta,
                 }
             if op in (">=", ">"):
                 return {
@@ -643,7 +692,7 @@ def map_triad_requirement_to_charter_req(
                     "limit": _lower_int(scaled_frac, op == ">"),
                     "allowedUncertaintyKinds": kinds,
                     "dependsOn": list(treq["depends_on"]),
-                    **extra_prov,
+                    **extra_meta,
                 }
         if op in ("<=", "<"):
             return {
@@ -654,7 +703,7 @@ def map_triad_requirement_to_charter_req(
                 "metric": m_key,
                 "maxVal": _upper_int(scaled_frac, op == "<"),
                 "dependsOn": list(treq["depends_on"]),
-                **extra_prov,
+                **extra_meta,
             }
         if op in (">=", ">"):
             return {
@@ -665,7 +714,7 @@ def map_triad_requirement_to_charter_req(
                 "metric": m_key,
                 "minVal": _lower_int(scaled_frac, op == ">"),
                 "dependsOn": list(treq["depends_on"]),
-                **extra_prov,
+                **extra_meta,
             }
         if op == "==":
             return {
@@ -678,7 +727,7 @@ def map_triad_requirement_to_charter_req(
                 "absTol": int(b.get("absTol", 0)),
                 "relTolPermille": int(b.get("relTolPermille", 0)),
                 "dependsOn": list(treq["depends_on"]),
-                **extra_prov,
+                **extra_meta,
             }
         if op == "within":
             # N2 & N12: exact normalized tolerances (no degC +273.15 shift on ΔT, no silent override by binding!)
@@ -707,7 +756,7 @@ def map_triad_requirement_to_charter_req(
                 "absTol": crit_abs_tol,
                 "relTolPermille": crit_rel_tol,
                 "dependsOn": list(treq["depends_on"]),
-                **extra_prov,
+                **extra_meta,
             }
 
     if b.get("artifactId"):
@@ -758,7 +807,7 @@ def map_triad_requirement_to_charter_req(
             "minVal": lo,
             "maxVal": hi,
             "dependsOn": list(treq["depends_on"]),
-            **extra_prov,
+            **extra_meta,
         }
 
     if b.get("checkId") and b.get("expectedScope"):
@@ -773,7 +822,7 @@ def map_triad_requirement_to_charter_req(
             "requiredItems": list(b.get("requiredItems") or []),
             "allowedSkipped": list(b.get("allowedSkipped") or []),
             "dependsOn": list(treq["depends_on"]),
-            **extra_prov,
+            **extra_meta,
         }
 
     if b.get("packageId") and b.get("rkdCharter"):
@@ -784,10 +833,57 @@ def map_triad_requirement_to_charter_req(
             "packageId": str(b["packageId"]),
             "rkdCharter": dict(b["rkdCharter"]),
             "dependsOn": list(treq["depends_on"]),
-            **extra_prov,
+            **extra_meta,
         }
 
     return None
+
+
+def _extract_entry_exp_statuses(entry: dict[str, Any]) -> list[str]:
+    """E4: Collect all non-empty experimental status values from BOTH aliases (`experimental_status`, `experimentalStatus`)."""
+    vals: list[str] = []
+    for alias in ("experimental_status", "experimentalStatus"):
+        if alias in entry and entry.get(alias) is not None:
+            v = str(entry.get(alias)).strip().upper()
+            if v:
+                vals.append(v)
+    return vals
+
+
+_EXP_STATUS_EXPORT_PRIORITY = {
+    "FAILED": 0,
+    "FAIL": 1,
+    "INCONCLUSIVE": 2,
+    "PENDING_HARDWARE": 3,
+    "IN_PROGRESS": 4,
+    "PASS": 5,
+    "NOT_REQUIRED": 6,
+}
+
+
+def _merge_experimental_status_for_export(
+    rid: str,
+    existing_entry: dict[str, Any] | None,
+    req_entry: dict[str, Any] | None,
+) -> str:
+    """E4/E5: Merge experimental status across BOTH twin entries and BOTH aliases before branching.
+    FAIL/FAILED unconditionally overrides PASS/NOT_REQUIRED; invalid statuses raise ValueError unless a failed status dominates."""
+    vals: list[str] = []
+    if existing_entry is not None:
+        vals.extend(_extract_entry_exp_statuses(existing_entry))
+    if req_entry is not None:
+        vals.extend(_extract_entry_exp_statuses(req_entry))
+    if not vals:
+        return "NOT_REQUIRED"
+    if any(v in FAILED_EXPERIMENTAL_STATUSES for v in vals):
+        return "FAILED" if "FAILED" in vals else "FAIL"
+    for v in vals:
+        if v not in VALID_EXPERIMENTAL_STATUSES:
+            raise ValueError(
+                f"Invalid experimentalStatus {v!r} on requirement {rid!r}; "
+                f"allowed: {sorted(VALID_EXPERIMENTAL_STATUSES)}"
+            )
+    return min(vals, key=lambda s: _EXP_STATUS_EXPORT_PRIORITY.get(s, 99))
 
 
 def export_charter_to_triad_requirements(
@@ -796,19 +892,27 @@ def export_charter_to_triad_requirements(
 ) -> list[dict[str, Any]]:
     """Export canonical `triad_requirement.v1` entries from a Charter + optional audit report.
 
-    NEVER emits `APPROVED` and NEVER emits `PROVED` unless `report["kernel_verified"] is True`
-    and zero package-level integrity failures exist!
+    NEVER emits `APPROVED` and NEVER emits `PROVED` unless `report["kernel_verified"] is True`,
+    zero package-level integrity failures exist, zero failed hardware tests exist, AND the report
+    matches this exact Charter (when `charter_canonical_sha256` is recorded on `report`)!
     """
     validated_treqs = [validate_triad_requirement(raw, idx=i) for i, raw in enumerate(charter.get("triadRequirements", []))]
     validate_triad_charter_alignment(validated_treqs, list(charter.get("requirements", [])))
     existing_by_id = {v["id"]: v for v in validated_treqs}
+    failed_exp_ids = set(collect_failed_experimental_reqs(charter))
 
     req_ids_sorted = sorted((str(r["reqId"]) for r in charter.get("requirements", [])), key=len, reverse=True)
     failed_ids: set[str] = set()
     indet_ids: set[str] = set()
     has_integrity_failure = False
+    report_stale = False
     kernel_verified = bool(report.get("kernel_verified") is True) if isinstance(report, dict) else False
     if report:
+        rep_canon = report.get("charter_canonical_sha256")
+        if isinstance(rep_canon, str) and rep_canon.strip():
+            if rep_canon.strip().lower() != canonical_charter_sha256(charter).lower():
+                report_stale = True
+                has_integrity_failure = True
         for ob in report.get("open_obligations", []):
             s = str(ob)
             matched_rid: str | None = None
@@ -829,7 +933,7 @@ def export_charter_to_triad_requirements(
     for req in charter.get("requirements", []):
         rid = str(req["reqId"])
         seen.add(rid)
-        if report is None:
+        if report is None or report_stale:
             a_status = "PENDING"
         elif not kernel_verified:
             a_status = "INDETERMINATE" if report.get("outcome") == "INDETERMINATE" else "PENDING"
@@ -837,22 +941,25 @@ def export_charter_to_triad_requirements(
             a_status = "INDETERMINATE"
         elif rid in failed_ids:
             a_status = "REFUTED"
-        elif has_integrity_failure:
+        elif has_integrity_failure or bool(failed_exp_ids):
             a_status = "PENDING"
         elif report.get("outcome") in ("PROVED", "INDETERMINATE"):
             a_status = "PROVED"
         else:
             a_status = "PROVED"
 
-        # N1: Merge provenance from BOTH triadRequirements and Charter requirements BEFORE branching!
+        # N1 + E4/E5: Merge provenance AND experimental_status across BOTH twin entries and BOTH aliases BEFORE branching!
         existing_entry = existing_by_id.get(rid)
         merged_prov = _merge_requirement_provenance(
             rid,
             existing_entry.get("provenance") if existing_entry is not None else None,
             req.get("provenance"),
         )
+        merged_exp = _merge_experimental_status_for_export(rid, existing_entry, req)
         if merged_prov == "agent_assumption" and a_status == "PROVED":
             a_status = "INCONCLUSIVE"
+        if merged_exp in FAILED_EXPERIMENTAL_STATUSES and a_status == "PROVED":
+            a_status = "PENDING"
 
         if existing_entry is not None:
             entry = dict(existing_entry)
@@ -864,6 +971,7 @@ def export_charter_to_triad_requirements(
                 crit_e["rel_tol"] = _lossless_export_float(crit_e["rel_tol"], field=f"{rid}.criterion.rel_tol")
             entry["criterion"] = crit_e
             entry["analysis_status"] = a_status
+            entry["experimental_status"] = merged_exp
             if merged_prov is not None:
                 entry["provenance"] = merged_prov
             out.append(entry)
@@ -882,12 +990,7 @@ def export_charter_to_triad_requirements(
         else:
             owner = "femis"
 
-        exp_status = str(req.get("experimentalStatus") or "NOT_REQUIRED").strip().upper()
-        if exp_status not in VALID_EXPERIMENTAL_STATUSES:
-            raise ValueError(
-                f"Invalid experimentalStatus {exp_status!r} on requirement {rid!r}; "
-                f"allowed: {sorted(VALID_EXPERIMENTAL_STATUSES)}"
-            )
+        exp_status = merged_exp
 
         raw_metric = str(req.get("metric") or req.get("qoiKey") or "")
         crit_obj: dict[str, Any]
@@ -968,44 +1071,70 @@ def export_charter_to_triad_requirements(
 
 
 def collect_failed_experimental_reqs(charter: dict[str, Any]) -> list[str]:
-    """Triad 1.1 §3: Collect sorted unique requirement IDs with failed physical hardware tests (`FAIL` / `FAILED`)."""
+    """Triad 1.1 §3 + E4: Collect sorted unique requirement IDs with failed OR conflicting hardware tests
+    across BOTH `triadRequirements` and `requirements` and BOTH aliases (`experimental_status`, `experimentalStatus`)."""
+    by_id: dict[str, set[str]] = {}
     failed: set[str] = set()
+
+    def _record(entry: dict[str, Any], id_key: str) -> None:
+        rid = str(entry.get(id_key) or "").strip()
+        vals = _extract_entry_exp_statuses(entry)
+        if not vals:
+            return
+        key = rid or "<unnamed>"
+        bucket = by_id.setdefault(key, set())
+        bucket.update(vals)
+        if any(v in FAILED_EXPERIMENTAL_STATUSES for v in vals):
+            failed.add(key)
+
     for raw in charter.get("triadRequirements", []):
-        if not isinstance(raw, dict):
-            continue
-        st = str(raw.get("experimental_status") or "").strip().upper()
-        if st in FAILED_EXPERIMENTAL_STATUSES:
-            rid = str(raw.get("id") or "").strip()
-            if rid:
-                failed.add(rid)
+        if isinstance(raw, dict):
+            _record(raw, "id")
     for req in charter.get("requirements", []):
-        if not isinstance(req, dict):
-            continue
-        st_raw = req.get("experimentalStatus") if req.get("experimentalStatus") is not None else req.get("experimental_status")
-        st = str(st_raw or "").strip().upper()
-        if st in FAILED_EXPERIMENTAL_STATUSES:
-            rid = str(req.get("reqId") or "").strip()
-            if rid:
-                failed.add(rid)
+        if isinstance(req, dict):
+            _record(req, "reqId")
+    for rid, vals in by_id.items():
+        if len(vals) > 1:
+            # Any conflicting experimental status on the same requirement ID fails closed!
+            failed.add(rid)
     return sorted(failed)
 
 
 def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str]]:
-    """Detect coverage gaps & failed physical tests in Charter & Triad requirements (§4, Triad 1.1 §3).
+    """Detect coverage gaps & failed physical tests in Charter & Triad requirements (§4, Triad 1.1 §3, E4, E8).
 
     - Thermal/cryogenic mode (`cryo*`, `thermal*`, `hot*`) checking heat flows (`heat_*`)
       with ZERO temperature-bound requirements emits `THERMAL_MODE_MISSING_TEMP_BOUND`.
-    - ANY requirement (in `triadRequirements` OR `requirements`) with `experimental_status` in
-      `{"FAIL", "FAILED"}` emits `EXPERIMENTAL_VERIFICATION_FAILED` (`severity: "ERROR"`),
-      regardless of `verification_method`.
-    - Physical test requirement with `experimental_status` in `{"PENDING_HARDWARE", "IN_PROGRESS", ""}`
-      emits `EXPERIMENTAL_VERIFICATION_OPEN` (`severity: "INFO"`).
+    - ANY requirement (in `triadRequirements` OR `requirements`, checking BOTH `experimental_status`
+      and `experimentalStatus`) with `FAIL`/`FAILED` or conflicting statuses on the same ID emits
+      `EXPERIMENTAL_VERIFICATION_FAILED` (`severity: "ERROR"`), dominating any open warning for that ID.
+    - Explicit `PENDING_HARDWARE` or `IN_PROGRESS` emits `EXPERIMENTAL_VERIFICATION_OPEN` (`severity: "INFO"`)
+      regardless of `verification_method`; empty status `""` emits it when `"test"` is in `verification_method`.
     """
     warnings: list[dict[str, str]] = []
     mode_heat_metrics: dict[str, set[str]] = {}
     mode_temp_bound_metrics: dict[str, set[str]] = {}
-    seen_failed_ids: set[str] = set()
-    seen_open_ids: set[str] = set()
+
+    # E4 + E8: Merge experimental statuses & verification methods per requirement ID across both collections.
+    exp_by_id: dict[str, dict[str, Any]] = {}
+    ordered_ids: list[str] = []
+
+    def _rec_exp(rid: str, mode: str, vm: str, entry: dict[str, Any]) -> None:
+        key = rid.strip() or "<unnamed>"
+        rec = exp_by_id.get(key)
+        if rec is None:
+            rec = {"mode": mode or "global", "vms": [], "statuses": set(), "saw_empty": False}
+            exp_by_id[key] = rec
+            ordered_ids.append(key)
+        elif rec["mode"] == "global" and mode:
+            rec["mode"] = mode
+        if vm:
+            rec["vms"].append(vm)
+        vals = _extract_entry_exp_statuses(entry)
+        if vals:
+            rec["statuses"].update(vals)
+        else:
+            rec["saw_empty"] = True
 
     for ms in charter.get("requiredModes", []):
         if isinstance(ms, dict) and ms.get("name"):
@@ -1031,37 +1160,8 @@ def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str
                 # Only actual limit/bound checks satisfy temperature bounds (NOT gciConverged alone!)
                 if _TEMP_METRIC_RE.search(mval) and rtype in _TEMP_BOUND_REQ_TYPES:
                     tset.add(mval)
-        exp_raw = req.get("experimentalStatus") if req.get("experimentalStatus") is not None else req.get("experimental_status")
-        exp_st = str(exp_raw or "").strip().upper()
         vm = str(req.get("verificationMethod") or req.get("verification_method") or "").lower()
-        if exp_st in FAILED_EXPERIMENTAL_STATUSES and rid not in seen_failed_ids:
-            seen_failed_ids.add(rid)
-            warnings.append(
-                {
-                    "code": "EXPERIMENTAL_VERIFICATION_FAILED",
-                    "severity": "ERROR",
-                    "mode": mode or "global",
-                    "requirement_id": rid,
-                    "message": (
-                        f"Requirement '{rid}' has failed physical hardware verification "
-                        f"(experimental_status={exp_st}); package is fail-closed NO-GO / REFUTED."
-                    ),
-                }
-            )
-        elif "test" in vm and exp_st in ("PENDING_HARDWARE", "IN_PROGRESS", "") and rid not in seen_open_ids:
-            seen_open_ids.add(rid)
-            warnings.append(
-                {
-                    "code": "EXPERIMENTAL_VERIFICATION_OPEN",
-                    "severity": "INFO",
-                    "mode": mode or "global",
-                    "requirement_id": rid,
-                    "message": (
-                        f"Requirement '{rid}' requires physical test ({vm}) and "
-                        f"experimental_status={exp_st or 'PENDING_HARDWARE'}; analysis PROVED does NOT grant APPROVED."
-                    ),
-                }
-            )
+        _rec_exp(rid, mode, vm, req)
 
     triad_reqs = charter.get("triadRequirements", [])
     for raw in triad_reqs:
@@ -1076,33 +1176,54 @@ def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str
                 mode_heat_metrics.setdefault(mode, set()).add(mval)
             if _TEMP_METRIC_RE.search(mval):
                 mode_temp_bound_metrics.setdefault(mode, set()).add(mval)
-        vm = str(raw.get("verification_method") or "").lower()
-        exp_st = str(raw.get("experimental_status") or "").strip().upper()
-        if exp_st in FAILED_EXPERIMENTAL_STATUSES and rid not in seen_failed_ids:
-            seen_failed_ids.add(rid)
+        vm = str(raw.get("verification_method") or raw.get("verificationMethod") or "").lower()
+        _rec_exp(rid, mode, vm, raw)
+
+    for rid in ordered_ids:
+        rec = exp_by_id[rid]
+        statuses: set[str] = rec["statuses"]
+        mode = rec["mode"]
+        vms = rec["vms"]
+        has_failed = any(s in FAILED_EXPERIMENTAL_STATUSES for s in statuses)
+        has_conflict = len(statuses) > 1
+        if has_failed or has_conflict:
+            st_desc = "/".join(sorted(statuses))
             warnings.append(
                 {
                     "code": "EXPERIMENTAL_VERIFICATION_FAILED",
                     "severity": "ERROR",
-                    "mode": mode or "global",
+                    "mode": mode,
                     "requirement_id": rid,
                     "message": (
-                        f"Requirement '{rid}' has failed physical hardware verification "
-                        f"(experimental_status={exp_st}); package is fail-closed NO-GO / REFUTED."
+                        f"Requirement '{rid}' has failed or conflicting physical hardware verification "
+                        f"(experimental_status={st_desc}); package is fail-closed NO-GO / REFUTED."
                     ),
                 }
             )
-        elif "test" in vm and exp_st in ("PENDING_HARDWARE", "IN_PROGRESS", "") and rid not in seen_open_ids:
-            seen_open_ids.add(rid)
+        elif any(s in ("PENDING_HARDWARE", "IN_PROGRESS") for s in statuses):
+            st_desc = "/".join(sorted(s for s in statuses if s in ("PENDING_HARDWARE", "IN_PROGRESS")))
             warnings.append(
                 {
                     "code": "EXPERIMENTAL_VERIFICATION_OPEN",
                     "severity": "INFO",
-                    "mode": mode or "global",
+                    "mode": mode,
                     "requirement_id": rid,
                     "message": (
-                        f"Requirement '{rid}' requires physical test ({vm}) and "
-                        f"experimental_status={exp_st or 'PENDING_HARDWARE'}; analysis PROVED does NOT grant APPROVED."
+                        f"Requirement '{rid}' has open physical verification "
+                        f"(experimental_status={st_desc}); analysis PROVED does NOT grant APPROVED."
+                    ),
+                }
+            )
+        elif not statuses and rec["saw_empty"] and any("test" in vm for vm in vms):
+            warnings.append(
+                {
+                    "code": "EXPERIMENTAL_VERIFICATION_OPEN",
+                    "severity": "INFO",
+                    "mode": mode,
+                    "requirement_id": rid,
+                    "message": (
+                        f"Requirement '{rid}' requires physical test ({vms[0]}) and "
+                        "experimental_status=PENDING_HARDWARE; analysis PROVED does NOT grant APPROVED."
                     ),
                 }
             )

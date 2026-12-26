@@ -3339,3 +3339,359 @@ def test_rt38_triad11_holes_1_2_3_and_solver_binding(tmp_path):
         w["code"] == "EXPERIMENTAL_VERIFICATION_OPEN" and w["severity"] == "INFO"
         for w in rep_hw3["completeness_warnings"]
     )
+
+
+def test_rt39_astra_triad11_round1_all(tmp_path):
+    """Direct regressions for EVERY Astra Triad 1.1 Round-1 finding:
+    E1 (live OCCT re-verification of measured_cad), E2 (pre-extracted JSON analysis_kind/raw bundle),
+    E3 (forbid buckling for reaction_* unless prestressed), E4/E5/E8 (experimental_status aliases,
+    mapping propagation, export merge + stale report guard, open warnings), X1/X2 (CCX & MAPDL
+    analysis_kind conflicts & comments), E9/F2/F3 (snake_case, strict source_nsets, unit_system parity),
+    E7/P2 (CI micromamba & CLI v4.4 help).
+    """
+    from bridge.python_gate import check_package_outcome
+    from engcert.fem_extractor import detect_analysis_kind
+    from engcert.pipeline import _validate_working_clearance_envelope, verify_package
+    from engcert.requirements import (
+        compute_completeness_warnings,
+        export_charter_to_triad_requirements,
+        map_triad_requirement_to_charter_req,
+        validate_triad_requirement,
+    )
+    from engcert.step_extractor import sha256_file
+
+    demo = ROOT / "cases" / "working_clearance_demo"
+    step_p = demo / "shield_s1_vessel.step"
+    base_ch = json.loads((demo / "charter.json").read_text(encoding="utf-8"))
+    base_cad = json.loads((demo / "cad_clearance_ok.json").read_text(encoding="utf-8"))
+    base_fem = json.loads((demo / "fem_clearance_proved.json").read_text(encoding="utf-8"))
+    thermo_dat = demo / "shield_s1_thermo.dat"
+    thermo_mm = demo / "shield_s1_thermo_mesh_manifest.json"
+    cryo_demo = ROOT / "examples" / "triad_cryo_shield_demo"
+
+    def _run_wc(
+        tag: str,
+        *,
+        ch_d: dict | None = None,
+        cad_d: dict | None = None,
+        fem_d: dict | None = None,
+        step_use: Path = step_p,
+        run_path: Path = thermo_dat,
+        run_mm: Path | None = thermo_mm,
+        want: str,
+    ) -> tuple[dict, dict]:
+        ch_use = copy.deepcopy(base_ch if ch_d is None else ch_d)
+        cad_use = copy.deepcopy(base_cad if cad_d is None else cad_d)
+        fem_use = copy.deepcopy(base_fem if fem_d is None else fem_d)
+        cp = tmp_path / f"ch_{tag}.json"
+        cadp = tmp_path / f"cad_{tag}.json"
+        femp = tmp_path / f"fem_{tag}.json"
+        mp = tmp_path / f"mf_{tag}.json"
+        ep = tmp_path / f"ev_{tag}.json"
+        cp.write_text(json.dumps(ch_use), encoding="utf-8")
+        cadp.write_text(json.dumps(cad_use), encoding="utf-8")
+        femp.write_text(json.dumps(fem_use), encoding="utf-8")
+        run_spec: dict = {
+            "runId": "shield_s1_thermo",
+            "mode": "cryo_4K_70K",
+            "unitSystem": "SI_m_kg_s",
+            "path": str(run_path),
+        }
+        if run_mm is not None:
+            run_spec["meshManifestPath"] = str(run_mm)
+        mp.write_text(
+            json.dumps(
+                {
+                    "revision": "Rev 1",
+                    "geometry": {"stepPath": str(step_use)},
+                    "runs": [run_spec],
+                    "gciStudies": [],
+                    "rkdPackages": [],
+                    "artifacts": [],
+                    "externalChecks": [],
+                    "workingClearances": [
+                        {
+                            "clearanceId": "shield_s1_to_vessel_radial",
+                            "cadReportPath": str(cadp),
+                            "femReportPath": str(femp),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rep_a = audit_project(cp, mp, out_evidence=ep, cache_dir=tmp_path / "cache")
+        pkg = json.loads(ep.read_text(encoding="utf-8"))["evidence"]
+        rep_v = verify_package(ch_use, pkg, charter_sha256=sha256_file(cp))
+        py_out = check_package_outcome(ch_use, pkg)[0]
+        assert rep_a["outcome"] == rep_v["outcome"] == py_out == want, (
+            tag,
+            rep_a["outcome"],
+            rep_v["outcome"],
+            py_out,
+            rep_a["open_obligations"],
+        )
+        return rep_a, pkg
+
+    # --- E1: Relabeled CAD witness claiming 7499 um on Rev A (live OCCT gap = 1500 um) -> REFUTED ---
+    rev_a_step = cryo_demo / "cad" / "cryo_shield_rev_a.step"
+    rev_a_sha = sha256_file(rev_a_step)
+    cad_relabel = copy.deepcopy(base_cad)
+    cad_relabel["cad_sha256"] = rev_a_sha
+    cad_relabel["triad_envelope"]["cad_sha256"] = rev_a_sha
+    cad_relabel["g_cad_min_um"] = 7499
+    fem_reva = copy.deepcopy(base_fem)
+    fem_reva["cad_sha256"] = rev_a_sha
+    fem_reva["triad_envelope"]["cad_sha256"] = rev_a_sha
+    mm_reva = tmp_path / "mm_reva.json"
+    mm_reva.write_text(
+        json.dumps(
+            {
+                "step_sha256": rev_a_sha,
+                "inp_sha256": sha256_file(thermo_dat.with_suffix(".inp")),
+                "dat_sha256": sha256_file(thermo_dat),
+            }
+        ),
+        encoding="utf-8",
+    )
+    ch_reva = copy.deepcopy(base_ch)
+    ch_reva["allowedDetachedParts"] = ["Shield_S1"]
+    rep_e1, _ = _run_wc(
+        "e1_relabeled_cad",
+        ch_d=ch_reva,
+        cad_d=cad_relabel,
+        fem_d=fem_reva,
+        step_use=rev_a_step,
+        run_mm=mm_reva,
+        want="REFUTED",
+    )
+    assert rep_e1["extraction"]["workingClearances"][0]["cadEnvelopeValid"] is False
+
+    # --- E2: Pre-extracted solver_evidence JSON cannot self-certify analysis_kind or qualify WC ---
+    modal_dat = cryo_demo / "fem" / "modal_shield.dat"
+    modal_sha = sha256_file(modal_dat)
+    bad_json_run = tmp_path / "spoof_solver.json"
+    bad_json_run.write_text(
+        json.dumps(
+            {
+                "status": "QUALIFIED",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1",
+                    "tool": "femis",
+                    "tool_version": "1.5.0",
+                    "check_type": "solver_evidence",
+                    "revision": "Rev 1",
+                    "cad_sha256": sha256_file(step_p),
+                    "input_sha256": modal_sha,
+                    "modes_checked": ["cryo_4K_70K"],
+                    "checked_items": ["solver_health"],
+                    "skipped_checks": [],
+                    "open_limitations": [],
+                    "status": "QUALIFIED",
+                },
+                "evidence": {
+                    "solver": "CalculiX",
+                    "analysis_kind": "thermo_mechanical",
+                    "analysis_kinds": ["modal"],
+                    "primary_artifact": {"sha256": modal_sha},
+                    "diagnostics": {"errors": 0, "run_completed": True},
+                    "results": {"modes_hz": [{"mode": 1, "freq_hz": 488.8}]},
+                    "quantities": [
+                        {
+                            "schema": "femis.quantity.v1",
+                            "quantity_id": "mode_1_hz",
+                            "value": 488.8,
+                            "unit": "Hz",
+                            "status": "QUALIFIED",
+                            "provenance": "computed_solver",
+                            "source_sha256": modal_sha,
+                            "cad_sha256": sha256_file(step_p),
+                            "mode": "cryo_4K_70K",
+                            "purpose": "absolute_accuracy",
+                            "step": 1,
+                            "increment": 1,
+                            "time": 1.0,
+                            "uncertainty": {"kind": "gci_bound", "half_width": 0.01, "unit": "Hz"},
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    fem_e2 = copy.deepcopy(base_fem)
+    fem_e2["solver_sha256"] = modal_sha
+    fem_e2["triad_envelope"]["input_sha256"] = modal_sha
+    _run_wc("e2_json_spoof", fem_d=fem_e2, run_path=bad_json_run, run_mm=None, want="REFUTED")
+
+    # --- E3: reaction_* on buckling MUST be REFUTED unless hasPrestressedStaticStep=True ---
+    rep_ok, pkg_ok = _run_wc("e3_base_ok", want="PROVED")
+    for typ in ("runUpperBound", "runLowerBound", "runParity", "intervalUpperBound", "intervalLowerBound"):
+        ch_e3 = {
+            "projectName": f"E3_{typ}",
+            "requiredModes": [{"name": "cryo_4K_70K", "kind": "physics"}],
+            "allowedDetachedParts": [],
+            "allowedCollisions": [],
+            "requirements": [
+                {
+                    "reqId": "R_E3",
+                    "type": typ,
+                    "mode": "cryo_4K_70K",
+                    "runId": "shield_s1_thermo",
+                    "metric": "reaction_fx_mN",
+                    "minVal": 45,
+                    "maxVal": 55,
+                    "target": 50,
+                    "absTol": 1,
+                    "relTolPermille": 0,
+                    "limit": 55 if "Upper" in typ else 45,
+                    "allowedUncertaintyKinds": ["gci_bound"],
+                }
+            ],
+        }
+        pkg_e3 = copy.deepcopy(pkg_ok)
+        pkg_e3["workingClearances"] = []
+        pkg_e3["runs"][0].update(
+            analysisKind="buckling",
+            hasPrestressedStaticStep=False,
+            metrics=[{"key": "reaction_fx_mN", "value": 50}, {"key": "max_disp_um", "value": 50}],
+            intervals=[
+                {
+                    "metric": "reaction_fx_mN",
+                    "nominal": 50,
+                    "halfWidth": 1,
+                    "uncertaintyKind": "gciBound",
+                    "provenance": "computedSolver",
+                }
+            ],
+        )
+        assert verify_package(ch_e3, pkg_e3)["outcome"] == "REFUTED"
+        assert check_package_outcome(ch_e3, pkg_e3)[0] == "REFUTED"
+
+    # Prestressed buckling allows reaction_fx_mN, but STILL rejects max_disp_um!
+    pkg_e3_pre = copy.deepcopy(pkg_e3)
+    pkg_e3_pre["runs"][0]["hasPrestressedStaticStep"] = True
+    ch_e3_rx = {
+        "projectName": "E3_Prestress_Rx",
+        "requiredModes": [{"name": "cryo_4K_70K", "kind": "physics"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [
+            {"reqId": "R_RX", "type": "runUpperBound", "mode": "cryo_4K_70K", "runId": "shield_s1_thermo", "metric": "reaction_fx_mN", "maxVal": 55}
+        ],
+    }
+    assert verify_package(ch_e3_rx, pkg_e3_pre)["outcome"] == "PROVED"
+    assert check_package_outcome(ch_e3_rx, pkg_e3_pre)[0] == "PROVED"
+    ch_e3_disp = copy.deepcopy(ch_e3_rx)
+    ch_e3_disp["requirements"][0]["metric"] = "max_disp_um"
+    assert verify_package(ch_e3_disp, pkg_e3_pre)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_e3_disp, pkg_e3_pre)[0] == "REFUTED"
+
+    # --- E4 + E5 + E8: experimental_status aliases, conflicts, mapping propagation, stale export, open warnings ---
+    # E4: camelCase experimentalStatus on triadRequirements & dual conflicting aliases on requirements
+    ch_camel = copy.deepcopy(base_ch)
+    del ch_camel["triadRequirements"][0]["experimental_status"]
+    ch_camel["triadRequirements"][0]["experimentalStatus"] = "FAILED"
+    _run_wc("e4_triad_only_camel", ch_d=ch_camel, want="REFUTED")
+
+    ch_dual = copy.deepcopy(base_ch)
+    ch_dual["requirements"][0].update(experimentalStatus="PASS", experimental_status="FAILED")
+    rep_dual, _ = _run_wc("e4_dual_conflict", ch_d=ch_dual, want="REFUTED")
+    assert any(w["code"] == "EXPERIMENTAL_VERIFICATION_FAILED" and w["severity"] == "ERROR" for w in rep_dual["completeness_warnings"])
+    assert not any(w["code"] == "EXPERIMENTAL_VERIFICATION_OPEN" for w in rep_dual["completeness_warnings"])
+
+    # E5: map_triad_requirement_to_charter_req preserves FAILED; export merges FAILED & blocks stale report!
+    t_fail = validate_triad_requirement(dict(base_ch["triadRequirements"][0], experimental_status="FAILED"))
+    mapped = map_triad_requirement_to_charter_req(t_fail, binding=base_ch["requirements"][0])
+    assert mapped is not None and mapped["experimentalStatus"] == "FAILED"
+    ch_mapped = copy.deepcopy(base_ch)
+    ch_mapped["triadRequirements"] = []
+    ch_mapped["requirements"] = [mapped]
+    _run_wc("e5_mapped_failed", ch_d=ch_mapped, want="REFUTED")
+
+    # Stale PROVED report from base_ch CANNOT export PROVED when Charter now has FAILED!
+    ch_after_fail = copy.deepcopy(base_ch)
+    ch_after_fail["triadRequirements"][0]["experimental_status"] = "PASS"
+    ch_after_fail["requirements"][0]["experimentalStatus"] = "FAILED"
+    exp_rows = export_charter_to_triad_requirements(ch_after_fail, rep_ok)
+    assert exp_rows[0]["experimental_status"] == "FAILED"
+    assert exp_rows[0]["analysis_status"] != "PROVED"
+
+    # E8: explicit PENDING_HARDWARE / IN_PROGRESS emits INFO even without verification_method='test'
+    for st_open in ("PENDING_HARDWARE", "IN_PROGRESS"):
+        ch_open = copy.deepcopy(base_ch)
+        ch_open["triadRequirements"] = []
+        ch_open["requirements"][0]["experimentalStatus"] = st_open
+        ws_o = compute_completeness_warnings(ch_open)
+        assert any(w["code"] == "EXPERIMENTAL_VERIFICATION_OPEN" and w["severity"] == "INFO" for w in ws_o)
+
+    # --- X1 + X2: CalculiX & MAPDL analysis_kind conflict & comment handling ---
+    # X1: hybrid (thermo .inp + modal .dat), heatStatic, plainBanner, ccxCommentOnly -> unknown!
+    x1_dir = tmp_path / "x1"
+    x1_dir.mkdir()
+    th_inp_txt = (cryo_demo / "fem" / "thermo_fine.inp").read_text(encoding="utf-8")
+    (x1_dir / "hybrid.inp").write_text(th_inp_txt, encoding="utf-8")
+    (x1_dir / "hybrid.dat").write_text(modal_dat.read_text(encoding="utf-8"), encoding="utf-8")
+    assert detect_analysis_kind({}, solver="CalculiX", solver_path=x1_dir / "hybrid.dat", inp_path=x1_dir / "hybrid.inp", include_files=[], is_json_report=False) == "unknown"
+
+    (x1_dir / "heat_static.inp").write_text("*STEP\n*HEAT TRANSFER\n*END STEP\n*STEP\n*STATIC\n*END STEP\n", encoding="utf-8")
+    (x1_dir / "heat_static.dat").write_text((cryo_demo / "fem" / "thermo_fine.dat").read_text(encoding="utf-8"), encoding="utf-8")
+    assert detect_analysis_kind({}, solver="CalculiX", solver_path=x1_dir / "heat_static.dat", inp_path=x1_dir / "heat_static.inp", include_files=[], is_json_report=False) == "unknown"
+
+    (x1_dir / "comment_only.inp").write_text("** *STATIC\n", encoding="utf-8")
+    (x1_dir / "comment_only.dat").write_text((cryo_demo / "fem" / "thermo_fine.dat").read_text(encoding="utf-8"), encoding="utf-8")
+    assert detect_analysis_kind({}, solver="CalculiX", solver_path=x1_dir / "comment_only.dat", inp_path=x1_dir / "comment_only.inp", include_files=[], is_json_report=False) == "unknown"
+
+    # X2: MAPDL comments, numeric ANTYPE,2, MODAL ANALYSIS + PRNSOL,U, TUNIF
+    x2_dir = tmp_path / "x2"
+    x2_dir.mkdir()
+    for fname, body, exp_ak in (
+        ("c_modal.out", "! ANTYPE,MODAL\nANTYPE,STATIC\nPRNSOL,U\nRUN COMPLETED\n", "static"),
+        ("c_buckle.out", "! ANTYPE,BUCKLE\nANTYPE,STATIC\nPRNSOL,U\nRUN COMPLETED\n", "static"),
+        ("modal_u.out", "MODAL ANALYSIS\nPRNSOL,U\nRUN COMPLETED\n", "unknown"),
+        ("tunif.out", "ANTYPE,STATIC\nTUNIF,70\nPRNSOL,U\nRUN COMPLETED\n", "thermoMechanical"),
+        ("antype2_conflict.out", "ANTYPE,2\nANTYPE,STATIC\nPRNSOL,U\nRUN COMPLETED\n", "unknown"),
+    ):
+        fp = x2_dir / fname
+        fp.write_text(body, encoding="utf-8")
+        assert detect_analysis_kind({}, solver="Ansys MAPDL", solver_path=fp, inp_path=None, include_files=[], is_json_report=False) == exp_ak, fname
+
+    # --- E9 + F2/F3: camelCase analysis_kind rejected, strict source_nsets, unit_system parity ---
+    fem_camel = copy.deepcopy(base_fem)
+    fem_camel["analysis_kind"] = "thermoMechanical"
+    _run_wc("e9_camel_ak", fem_d=fem_camel, want="REFUTED")
+
+    for bad_sn in (
+        {},
+        {"nset_a": "A", "nset_b": "B"},
+        {"nset_a": "A", "nset_b": "B", "method": "directional", "extra": "x"},
+        {"nset_a": " A", "nset_b": "B", "method": "directional"},
+        {"nset_a": "VESSEL_INNER", "nset_b": "vessel_inner", "method": "directional"},
+        {"nset_a": "A", "nset_b": "B", "method": "bogus"},
+    ):
+        f_bad = copy.deepcopy(base_fem)
+        f_bad["source_nsets"] = bad_sn
+        ok_env, _ = _validate_working_clearance_envelope(
+            f_bad,
+            expected_schema="working_clearance_fem.v1",
+            expected_tool="femis",
+            expected_check_type="working_clearance_fem",
+        )
+        assert ok_env is False, bad_sn
+
+    fem_us_bad = copy.deepcopy(base_fem)
+    fem_us_bad["unit_system"] = "MM-N-tonne-s"
+    _run_wc("e9_unit_mismatch", fem_d=fem_us_bad, want="REFUTED")
+
+    fem_us_ok = copy.deepcopy(base_fem)
+    fem_us_ok["unit_system"] = "SI-m"
+    fem_us_ok["source_nsets"] = {"nset_a": "SHIELD_OUTER", "nset_b": "VESSEL_INNER", "method": "directional", "direction": "+x"}
+    _run_wc("e9_unit_and_nsets_ok", fem_d=fem_us_ok, want="PROVED")
+
+    # --- E7 & P2 hygiene ---
+    ci_txt = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "setup-micromamba@v2" in ci_txt
+    assert "apt-get install -y freecad" not in ci_txt
+    assert "examples/triad_cryo_shield_demo/run_demo.py" in ci_txt
+    help_proc = subprocess.run([sys.executable, str(ROOT / "bin" / "eng-cert"), "--help"], capture_output=True, text=True, check=True)
+    assert "v4.4 / Triad 1.1" in help_proc.stdout

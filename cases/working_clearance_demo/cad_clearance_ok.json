@@ -2,7 +2,7 @@
   "schema": "working_clearance_cad.v1",
   "clearance_id": "shield_s1_to_vessel_radial",
   "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
-  "g_cad_min_um": 2500,
+  "g_cad_min_um": 2499,
   "dg_mfg_um": 350,
   "dg_asm_um": 250,
   "provenance": {

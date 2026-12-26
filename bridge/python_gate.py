@@ -80,12 +80,19 @@ def metric_allowed_for_analysis_kind(metric: str, ak_raw: Any) -> bool:
     if metric.startswith(("buckling_", "min_signed_buckling")) or metric == "has_negative_buckling":
         return ak == "buckling"
     if metric.startswith("reaction_"):
-        return ak in ("static", "thermoMechanical", "buckling")
+        return ak in ("static", "thermoMechanical")
     if metric in (
         "max_disp_um", "max_mises_kPa", "stress_elset_coverage_permille", "rf_boundary_coverage_permille"
     ) or metric.startswith("applied_pressure_kPa"):
         return ak in ("static", "thermoMechanical")
     return True
+
+
+def metric_allowed_for_run(metric: str, run: dict[str, Any]) -> bool:
+    ak = _norm_ak(run.get("analysisKind"))
+    if metric_allowed_for_analysis_kind(metric, ak):
+        return True
+    return bool(metric.startswith("reaction_") and ak == "buckling" and run.get("hasPrestressedStaticStep") is True)
 
 
 def _norm_part_group(raw: Any) -> list[str]:
@@ -118,19 +125,37 @@ def _has_part_volume_key(cad: dict[str, Any], part_name: str) -> bool:
 
 
 def _collect_failed_experimental_reqs(charter: dict[str, Any]) -> list[str]:
+    """E4: Scan BOTH `experimental_status` and `experimentalStatus` across BOTH `triadRequirements`
+    and `requirements`; FAIL/FAILED wins unconditionally and conflicting statuses on the same ID fail closed."""
+    by_id: dict[str, set[str]] = {}
     failed: set[str] = set()
+
+    def _record(entry: dict[str, Any], id_key: str) -> None:
+        rid = str(entry.get(id_key) or "").strip()
+        vals: set[str] = set()
+        for alias in ("experimental_status", "experimentalStatus"):
+            if alias in entry and entry.get(alias) is not None:
+                v = str(entry.get(alias)).strip().upper()
+                if v:
+                    vals.add(v)
+        if not vals:
+            return
+        key = rid or "<unnamed>"
+        bucket = by_id.setdefault(key, set())
+        bucket.update(vals)
+        if any(v in _FAILED_EXPERIMENTAL_STATUSES for v in vals):
+            failed.add(key)
+
     for raw in charter.get("triadRequirements", []):
-        if isinstance(raw, dict) and str(raw.get("experimental_status") or "").strip().upper() in _FAILED_EXPERIMENTAL_STATUSES:
-            rid = str(raw.get("id") or "").strip()
-            if rid:
-                failed.add(rid)
+        if isinstance(raw, dict):
+            _record(raw, "id")
     for req in charter.get("requirements", []):
         if isinstance(req, dict):
-            st_raw = req.get("experimentalStatus") if req.get("experimentalStatus") is not None else req.get("experimental_status")
-            if str(st_raw or "").strip().upper() in _FAILED_EXPERIMENTAL_STATUSES:
-                rid = str(req.get("reqId") or "").strip()
-                if rid:
-                    failed.add(rid)
+            _record(req, "reqId")
+    for rid, vals in by_id.items():
+        if len(vals) > 1:
+            # Conflicting experimental status values across aliases or twin records fail closed!
+            failed.add(rid)
     return sorted(failed)
 
 
@@ -413,7 +438,7 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
 
     if t == "runParity":
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")):
+        if r and r["mode"] == req["mode"] and metric_allowed_for_run(req["metric"], r):
             b = _lookup_metric_bounds(r["metrics"], req["metric"])
             if b is not None:
                 lo, hi = b
@@ -422,13 +447,13 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                     return "proved"
     elif t == "runLowerBound":
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")):
+        if r and r["mode"] == req["mode"] and metric_allowed_for_run(req["metric"], r):
             b = _lookup_metric_bounds(r["metrics"], req["metric"])
             if b is not None and b[0] >= req["minVal"]:
                 return "proved"
     elif t == "runUpperBound":
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")):
+        if r and r["mode"] == req["mode"] and metric_allowed_for_run(req["metric"], r):
             b = _lookup_metric_bounds(r["metrics"], req["metric"])
             if b is not None and b[1] <= req["maxVal"]:
                 return "proved"
@@ -446,7 +471,7 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
             and (("*" not in pnames) or len(parts) == 1)
         )
         r = _lookup_by_id(runs, "runId", req["runId"])
-        if dom_ok and r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind("mesh_mass_g", r.get("analysisKind")):
+        if dom_ok and r and r["mode"] == req["mode"] and metric_allowed_for_run("mesh_mass_g", r):
             b = _lookup_metric_bounds(r["metrics"], "mesh_mass_g")
             exp_lo = 0
             exp_hi = 0
@@ -481,8 +506,8 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
             and rB["mode"] == req["mode"]
             and rA["solver"] != rB["solver"]
             and rA["bundleSha256"] != rB["bundleSha256"]
-            and metric_allowed_for_analysis_kind(req["metric"], rA.get("analysisKind"))
-            and metric_allowed_for_analysis_kind(req["metric"], rB.get("analysisKind"))
+            and metric_allowed_for_run(req["metric"], rA)
+            and metric_allowed_for_run(req["metric"], rB)
         ):
             bA = _lookup_metric_bounds(rA["metrics"], req["metric"])
             bB = _lookup_metric_bounds(rB["metrics"], req["metric"])
@@ -514,7 +539,7 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
     elif t in ("intervalUpperBound", "intervalLowerBound"):
         r = _lookup_by_id(runs, "runId", req["runId"])
         kinds = [_norm_uk(k) for k in req.get("allowedUncertaintyKinds", req.get("allowedKinds", []))]
-        if r and r["mode"] == req["mode"] and metric_allowed_for_analysis_kind(req["metric"], r.get("analysisKind")) and kinds:
+        if r and r["mode"] == req["mode"] and metric_allowed_for_run(req["metric"], r) and kinds:
             im = _lookup_interval(r.get("intervals", []), req["metric"])
             if im and im["halfWidth"] >= 0 and _norm_prov(im["provenance"]) != "agentAssumption" and _norm_uk(im["uncertaintyKind"]) in kinds:
                 return _eval_upper(im["nominal"], im["halfWidth"], req["limit"]) if t == "intervalUpperBound" else _eval_lower(im["nominal"], im["halfWidth"], req["limit"])

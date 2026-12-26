@@ -183,13 +183,21 @@ structure SolverRun where
   unitSystem        : UnitSystem
   bundleSha256      : String          -- valid 64-hex SHA-256 of complete solver bundle (including *INCLUDEs)
   primaryFileSha256 : String := ""    -- valid 64-hex SHA-256 of primary raw solver file (.dat/.out)
-  cadHash           : String          -- verified STEP SHA-256 from run/mesh provenance manifest
-  analysisKind      : AnalysisKind := .unknown
-  runCompleted      : Bool
-  solverErrors      : Nat
-  metrics           : List MetricValue
-  intervals         : List IntervalMeasurement := []
+  cadHash                  : String          -- verified STEP SHA-256 from run/mesh provenance manifest
+  analysisKind             : AnalysisKind := .unknown
+  hasPrestressedStaticStep : Bool := false   -- E3: true ONLY when raw deck/out proves explicit static prestress (PSTRES,ON + FSUM)
+  runCompleted             : Bool
+  solverErrors             : Nat
+  metrics                  : List MetricValue
+  intervals                : List IntervalMeasurement := []
   deriving Repr, DecidableEq
+
+/-- E3: Metric admissibility for a concrete `SolverRun`.
+    `metricAllowedForAnalysisKind` strictly enforces §2.2 (`reaction_*` requires `.static` or `.thermoMechanical`);
+    a `.buckling` run may satisfy `reaction_*` ONLY when `hasPrestressedStaticStep = true` is attested from raw solver output. -/
+def metricAllowedForRun (metric : String) (r : SolverRun) : Bool :=
+  metricAllowedForAnalysisKind metric r.analysisKind ||
+  (strStartsWith metric "reaction_" && r.analysisKind == .buckling && r.hasPrestressedStaticStep)
 
 /-- Stage 4: Raw hashed external JSON artifact with verified CAD revision provenance. -/
 structure ArtifactRecord where
@@ -442,7 +450,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
+          metricAllowedForRun metric r = true ∧
           match lookupMetricBounds r.metrics metric with
           | none          => False
           | some (lo, hi) =>
@@ -453,7 +461,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
+          metricAllowedForRun metric r = true ∧
           match lookupMetricBounds r.metrics metric with
           | none         => False
           | some (lo, _) => lo ≥ minVal
@@ -462,7 +470,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
+          metricAllowedForRun metric r = true ∧
           match lookupMetricBounds r.metrics metric with
           | none         => False
           | some (_, hi) => hi ≤ maxVal
@@ -475,7 +483,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       match lookupRun p.runs runId, resolvePartVolumes p.cad parts with
       | some r, some resolved =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind "mesh_mass_g" r.analysisKind = true ∧
+          metricAllowedForRun "mesh_mass_g" r = true ∧
           match lookupMetricBounds r.metrics "mesh_mass_g" with
           | none          => False
           | some (lo, hi) => multiMaterialMassParityBounds lo hi resolved tol
@@ -488,8 +496,8 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           rB.mode = mode ∧
           rA.solver ≠ rB.solver ∧
           rA.bundleSha256 ≠ rB.bundleSha256 ∧
-          metricAllowedForAnalysisKind metric rA.analysisKind = true ∧
-          metricAllowedForAnalysisKind metric rB.analysisKind = true ∧
+          metricAllowedForRun metric rA = true ∧
+          metricAllowedForRun metric rB = true ∧
           match lookupMetricBounds rA.metrics metric, lookupMetricBounds rB.metrics metric with
           | some (loA, hiA), some (loB, hiB) =>
               absOrRelWithin loA loB absTol relTol ∧ absOrRelWithin loB loA absTol relTol ∧
@@ -512,7 +520,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
+          metricAllowedForRun metric r = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -525,7 +533,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
+          metricAllowedForRun metric r = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -662,7 +670,7 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
+          metricAllowedForRun metric r = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -675,7 +683,7 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          metricAllowedForAnalysisKind metric r.analysisKind = true ∧
+          metricAllowedForRun metric r = true ∧
           allowedKinds ≠ [] ∧
           match lookupInterval r.intervals metric with
           | none    => False
@@ -1115,7 +1123,7 @@ theorem qualified_thermal_bound_forbids_modal_or_unknown (c : Charter) (p : Evid
   | some r =>
     rw [hr] at hsat
     have hAk := hsat.2.1
-    cases hkind : r.analysisKind <;> simp [metricAllowedForAnalysisKind, hkind] at hAk
+    cases hkind : r.analysisKind <;> simp [metricAllowedForRun, metricAllowedForAnalysisKind, strStartsWith, hkind] at hAk
     · exact ⟨r, rfl, Or.inl hkind, by rw [hkind]; decide, by rw [hkind]; decide⟩
     · exact ⟨r, rfl, Or.inr hkind, by rw [hkind]; decide, by rw [hkind]; decide⟩
 

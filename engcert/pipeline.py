@@ -40,13 +40,14 @@ from engcert.fem_extractor import (
 from engcert.requirements import (
     assert_no_unconfirmed_requirement_provenance,
     build_engineering_summary,
+    canonical_charter_sha256,
     collect_failed_experimental_reqs,
     compute_completeness_warnings,
     validate_triad_charter_alignment,
     validate_triad_requirement,
 )
 from engcert.rkd_extractor import extract_rkd_package
-from engcert.step_extractor import extract_step_evidence, sha256_file
+from engcert.step_extractor import extract_step_evidence, extract_step_group_clearance_um, sha256_file
 
 ROOT = Path(__file__).resolve().parent.parent
 VALID_GCI_STATUSES = {"pass", "marginal", "warn", "inconclusive", "reject"}
@@ -260,14 +261,24 @@ def _lean_rkd_charter(rc: dict[str, Any]) -> str:
     )
 
 
-ANALYSIS_KIND_MAP: dict[str, str] = {
+CANONICAL_JSON_ANALYSIS_KINDS: dict[str, str] = {
     "static": "static",
     "thermal": "thermal",
     "thermo_mechanical": "thermoMechanical",
-    "thermoMechanical": "thermoMechanical",
     "modal": "modal",
     "buckling": "buckling",
     "unknown": "unknown",
+}
+
+_SOURCE_NSETS_METHODS = frozenset({"directional", "radial_xy", "radial_xz", "radial_yz", "omnidirectional"})
+_SOURCE_NSETS_KEY_SETS = (
+    frozenset({"nset_a", "nset_b", "method"}),
+    frozenset({"nset_a", "nset_b", "method", "direction"}),
+)
+
+ANALYSIS_KIND_MAP: dict[str, str] = {
+    **CANONICAL_JSON_ANALYSIS_KINDS,
+    "thermoMechanical": "thermoMechanical",
 }
 
 
@@ -536,6 +547,7 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         f"      primaryFileSha256 := {_lean_str(str(r.get('primaryFileSha256', '')))},\n"
         f"      cadHash := {_lean_str(r['cadHash'])},\n"
         f"      analysisKind := {_lean_analysis_kind(r.get('analysisKind', 'unknown'))},\n"
+        f"      hasPrestressedStaticStep := {_lean_bool(bool(r.get('hasPrestressedStaticStep', False)))},\n"
         f"      runCompleted := {_lean_bool(_strict_bool(r['runCompleted'], 'runCompleted'))},\n"
         f"      solverErrors := {_lean_nat(r['solverErrors'])},\n"
         f"      metrics := {_lean_metrics(r.get('metrics', []))},\n"
@@ -774,6 +786,7 @@ def verify_package(
     comp_warnings = compute_completeness_warnings(charter)
 
     def _finalize(rep: dict[str, Any]) -> dict[str, Any]:
+        rep["charter_canonical_sha256"] = canonical_charter_sha256(charter)
         rep["completeness_warnings"] = comp_warnings
         rep["engineering_summary"] = build_engineering_summary(charter, rep)
         return rep
@@ -1415,6 +1428,7 @@ _WC_FEM_ALLOWED_TOP_KEYS = frozenset({
     "status",
     "triad_envelope",
     "source_nsets",
+    "unit_system",
 })
 
 
@@ -1510,21 +1524,34 @@ def _validate_working_clearance_envelope(
         u_val = payload.get("u_num_um")
         if u_kind == "gci_bound" and (isinstance(u_val, bool) or not isinstance(u_val, int) or u_val <= 0):
             return False, top_st
-        # Triad 1.1 §§1.2–2.1: validate group_a, group_b, analysis_kind, and optional source_nsets
+        # Triad 1.1 §§1.2–2.1 + E9 + F2/F3: validate group_a, group_b, canonical snake_case analysis_kind,
+        # optional unit_system, and strict source_nsets!
         fem_ga = _normalize_part_group(payload.get("group_a"), "group_a", allow_empty_on_invalid=True)
         fem_gb = _normalize_part_group(payload.get("group_b"), "group_b", allow_empty_on_invalid=True)
         if not fem_ga or not fem_gb or (set(fem_ga) & set(fem_gb)):
             return False, top_st
         ak_raw = payload.get("analysis_kind")
-        if not isinstance(ak_raw, str) or ak_raw not in ANALYSIS_KIND_MAP:
+        if not isinstance(ak_raw, str) or ak_raw != ak_raw.strip() or ak_raw not in CANONICAL_JSON_ANALYSIS_KINDS:
             return False, top_st
+        if "unit_system" in payload:
+            us_raw = payload.get("unit_system")
+            if not isinstance(us_raw, str) or not us_raw.strip() or us_raw != us_raw.strip():
+                return False, top_st
+            try:
+                normalize_unit_system(us_raw)
+            except ValueError:
+                return False, top_st
         if "source_nsets" in payload:
             sn = payload.get("source_nsets")
-            if not isinstance(sn, dict):
+            if not isinstance(sn, dict) or frozenset(sn.keys()) not in _SOURCE_NSETS_KEY_SETS:
                 return False, top_st
             for sk, sv in sn.items():
-                if not isinstance(sk, str) or not isinstance(sv, str) or not sv.strip():
+                if not isinstance(sv, str) or not sv.strip() or sv != sv.strip():
                     return False, top_st
+            if sn["nset_a"].upper() == sn["nset_b"].upper():
+                return False, top_st
+            if sn["method"] not in _SOURCE_NSETS_METHODS:
+                return False, top_st
     env_in_sha = str(env_obj.get("input_sha256") or "").strip()
     if not _is_hex64(env_in_sha):
         return False, top_st
@@ -1607,7 +1634,21 @@ def _extract_working_clearance_record(
     fem_ga = _normalize_part_group(fem_raw.get("group_a"), f"{fem_path.name}.group_a", allow_empty_on_invalid=True)
     fem_gb = _normalize_part_group(fem_raw.get("group_b"), f"{fem_path.name}.group_b", allow_empty_on_invalid=True)
     fem_ak_raw = fem_raw.get("analysis_kind")
-    fem_ak = ANALYSIS_KIND_MAP.get(fem_ak_raw.strip(), "unknown") if isinstance(fem_ak_raw, str) else "unknown"
+    if isinstance(fem_ak_raw, str) and fem_ak_raw == fem_ak_raw.strip() and fem_ak_raw in CANONICAL_JSON_ANALYSIS_KINDS:
+        fem_ak = CANONICAL_JSON_ANALYSIS_KINDS[fem_ak_raw]
+    else:
+        fem_ak = "unknown"
+        fem_env_ok = False
+    fem_unit_sys_norm: str | None = None
+    if "unit_system" in fem_raw:
+        us_raw = fem_raw.get("unit_system")
+        if isinstance(us_raw, str) and us_raw.strip() and us_raw == us_raw.strip():
+            try:
+                fem_unit_sys_norm = normalize_unit_system(us_raw)
+            except ValueError:
+                fem_env_ok = False
+        else:
+            fem_env_ok = False
 
     cad_rec = {
         "clearanceId": str(cad_raw.get("clearance_id") or ""),
@@ -1668,6 +1709,7 @@ def _extract_working_clearance_record(
         "femQualified": fem_rec["femQualified"],
         "cadEnvelopeValid": cad_env_ok,
         "femEnvelopeValid": fem_env_ok,
+        "femUnitSystem": fem_unit_sys_norm,
     }
     return rec, prov
 
@@ -1863,8 +1905,59 @@ def audit_project(
         ext_prov.append(prov)
 
     wcs, wc_prov = [], []
+    run_by_id = {str(r["runId"]): r for r in runs}
+    run_prov_by_id = {str(rp["runId"]): rp for rp in run_prov}
+    wc_bound_runs: dict[str, set[str]] = {}
+    for req in charter["requirements"]:
+        if req.get("type") == "workingClearance" and req.get("clearanceId") and req.get("solverRunId"):
+            wc_bound_runs.setdefault(str(req["clearanceId"]), set()).add(str(req["solverRunId"]))
+
     for wc_spec in raw_manifest.get("workingClearances", []):
         rec, prov = _extract_working_clearance_record(wc_spec, base_dir=base_dir)
+        cad_sub = rec["cad"]
+        fem_sub = rec["fem"]
+        # E1 (P0): When CAD witness claims `measured_cad`, independently re-measure exact 3D B-Rep
+        # clearance between `groupA` and `groupB` directly on the live STEP file!
+        if (
+            cad_sub.get("envelopeValid") is True
+            and cad_sub.get("provGCad") == "measuredCad"
+            and cad_sub.get("cadSha256", "").lower() == step_report["sha256"].lower()
+            and cad_sub.get("groupA")
+            and cad_sub.get("groupB")
+        ):
+            live_clr = extract_step_group_clearance_um(
+                step_file,
+                cad_sub["groupA"],
+                cad_sub["groupB"],
+                vol_tol_mm3=vol_tol_mm3,
+                cache_dir=cache_dir,
+            )
+            prov["liveOcctClearanceCheck"] = live_clr
+            if (
+                live_clr.get("ok") is not True
+                or (live_clr.get("collision") is True and cad_sub["gCadMinUm"] > 0)
+                or cad_sub["gCadMinUm"] > int(live_clr["min_dist_um_floor"])
+            ):
+                cad_sub["envelopeValid"] = False
+                prov["cadEnvelopeValid"] = False
+        # E2 + F3 (P0): Every SolverRun bound to a workingClearance MUST come from a verified raw solver
+        # bundle with explicit step header (NOT a standalone pre-extracted JSON!), and if FEM witness
+        # specifies `unit_system`, it MUST match the bound SolverRun's `unitSystem`!
+        cid_k = str(rec["clearanceId"])
+        fem_us = prov.get("femUnitSystem")
+        for srid in sorted(wc_bound_runs.get(cid_k, set())):
+            br = run_by_id.get(srid)
+            brp = run_prov_by_id.get(srid)
+            if br is None or brp is None:
+                continue
+            if not brp.get("from_raw_bundle") or not brp.get("has_explicit_step_header"):
+                fem_sub["envelopeValid"] = False
+                prov["femEnvelopeValid"] = False
+                prov["femRunBindingError"] = f"bound_run_not_raw_explicit_bundle({srid})"
+            if fem_us is not None and fem_us != br["unitSystem"]:
+                fem_sub["envelopeValid"] = False
+                prov["femEnvelopeValid"] = False
+                prov["femUnitMismatch"] = f"fem={fem_us},run={br['unitSystem']}"
         wcs.append(rec)
         wc_prov.append(prov)
 

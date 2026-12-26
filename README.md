@@ -12,7 +12,7 @@ and outputs a Lean 4 kernel-verified **`PROVED` (`GO`, exit `0`)**, **`REFUTED` 
 
 ## Triad End-to-End Demo (CAD → FEM → Lean 4)
 
-A single reproducible command runs the full Triad 1.1 pipeline (`MechDfX v0.6.0` OCCT STEP extraction → `FEMis v1.5.0` CalculiX C3D8I thermo-mechanical closure & GCI → `EngCert v4.4.0` Lean 4 kernel verification) on a 3-solid cryogenic shield assembly (`Shield_S1`, `Vacuum_Vessel`, `Sensor_Bracket`):
+A single reproducible command runs the full Triad 1.1 pipeline (`MechDfX v0.6.0` OCCT STEP extraction → `FEMis v1.5.0` CalculiX C3D20 thermo-mechanical gap closure & exact gap-closure GCI → `EngCert v4.4.0` Lean 4 kernel verification) on a 3-solid cryogenic shield assembly (`Shield_S1`, `Vacuum_Vessel`, `Sensor_Bracket`, didactic 3D strip FEA model):
 
 ```bash
 FEMIS_SCRIPTS_DIR=/path/to/femis-skill/scripts \
@@ -22,11 +22,11 @@ MECHDFX_SCRIPTS_DIR=/path/to/mechdfx-skill/scripts \
 
 | Scenario | Input | Verdict / Outcome | What the Lean 4 Kernel Catches / Proves |
 |---|---|---|---|
-| **1. Rev A (thin gap)** | `cryo_shield_rev_a.step` (1.5 mm gap) + CCX thermo-mech | `NO-GO / REFUTED` | `g_work_min = 448 um < 1000 um` |
+| **1. Rev A (thin gap)** | `cryo_shield_rev_a.step` (1.5 mm gap) + CCX C3D20 `*DLOAD` | `NO-GO / REFUTED` | `g_work_min = 411 um < 1000 um` |
 | **2. Rev A + Part-Pair Swap** | CAD & FEM swapped to `Sensor_Bracket` (7.5 mm) | `NO-GO / REFUTED` | `groupPairMatches = false` (Charter expects `Shield_S1 <-> Vacuum_Vessel`) |
 | **3. Rev B + Modal Swap** | Forged `QUALIFIED` wrapper pointing to `modal_shield.dat` | `NO-GO / REFUTED` | Raw solver `analysisKind = modal` rejected under thermo-mechanical clearance |
 | **4. Rev B + Failed Hardware Test** | `experimental_status = "FAILED"` in `triadRequirements` | `NO-GO / REFUTED` | `Charter.failedExperimentalReqs ≠ []` (`EXPERIMENTAL_VERIFICATION_FAILED`) |
-| **5. Rev B (valid design)** | `cryo_shield_rev_b.step` (3.0 mm gap) + CCX C3D8I + GCI `PASS` | `GO / PROVED` | `g_work_min = 1948 um >= 1000 um`, 0 open obligations, standard axioms only |
+| **5. Rev B (valid design)** | `cryo_shield_rev_b.step` (3.0 mm gap) + CCX C3D20 + gap GCI `PASS` | `GO / PROVED` | `g_work_min = 1911 um >= 1000 um`, 0 open obligations, standard axioms only |
 
 See [`examples/triad_cryo_shield_demo/README.md`](examples/triad_cryo_shield_demo/README.md) for full geometry, CalculiX deck, and GCI details.
 

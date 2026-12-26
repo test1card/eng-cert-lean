@@ -526,6 +526,259 @@ def extract_step_evidence(
     return evidence
 
 
+_CLEARANCE_SCHEMA_VERSION = "engcert.step_clearance.v1"
+
+_FREECAD_CLEARANCE_WORKER_CODE = r"""
+import json, math, sys, time
+from decimal import Decimal
+from fractions import Fraction
+import FreeCAD, Import, Part
+
+cfg_path = sys.argv[-2]
+out_path = sys.argv[-1]
+cfg = json.loads(open(cfg_path, "r", encoding="utf-8").read())
+step_path = cfg["step_path"]
+group_a = list(cfg["group_a"])
+group_b = list(cfg["group_b"])
+vol_tol = float(cfg.get("vol_tol_mm3", 1e-3))
+
+try:
+    FreeCAD.Console.SetStatus("Console", "Log", False)
+    FreeCAD.Console.SetStatus("Console", "Msg", False)
+    FreeCAD.Console.SetStatus("Console", "Wrn", False)
+except Exception:
+    pass
+
+t0 = time.perf_counter()
+solids = []
+raw_names = []
+
+doc = FreeCAD.newDocument("engcert_step_clearance")
+try:
+    Import.insert(step_path, doc.Name)
+
+    def _collect_shape(world_shape, base_lbl):
+        obj_solids = list(world_shape.Solids)
+        if obj_solids:
+            if len(obj_solids) == 1:
+                solids.append(obj_solids[0])
+                raw_names.append(base_lbl)
+            else:
+                for k, s in enumerate(obj_solids):
+                    solids.append(s)
+                    raw_names.append(f"{base_lbl}#{k}")
+
+    for obj in doc.Objects:
+        tid = getattr(obj, "TypeId", "")
+        if tid in ("Part::Feature", "PartDesign::Body"):
+            sh = getattr(obj, "Shape", None)
+            if sh is None or sh.isNull():
+                continue
+            gpl = obj.getGlobalPlacement()
+            parent_pl = gpl.multiply(obj.Placement.inverse())
+            wsh = sh.copy()
+            if not parent_pl.isIdentity():
+                wsh.transformShape(parent_pl.toMatrix())
+            base_lbl = str(obj.Label or obj.Name or "Solid").strip()
+            _collect_shape(wsh, base_lbl)
+        elif tid == "App::Link":
+            linked = getattr(obj, "LinkedObject", None)
+            if linked is not None and hasattr(linked, "Shape") and linked.Shape and not linked.Shape.isNull():
+                gpl_fn = getattr(obj, "getGlobalPlacement", None)
+                gpl = gpl_fn() if callable(gpl_fn) else getattr(obj, "Placement", FreeCAD.Placement())
+                wsh = linked.Shape.copy()
+                if not gpl.isIdentity():
+                    wsh.transformShape(gpl.toMatrix())
+                base_lbl = str(obj.Label or obj.Name or "Link").strip()
+                _collect_shape(wsh, base_lbl)
+finally:
+    try:
+        FreeCAD.closeDocument(doc.Name)
+    except Exception:
+        pass
+
+if not solids:
+    shape = Part.read(step_path)
+    solids = list(shape.Solids)
+    raw_names = [f"Solid_{i}" for i in range(len(solids))]
+
+used_names = set()
+by_name = {}
+for s, nm in zip(solids, raw_names):
+    cand = nm
+    suffix = 2
+    while cand in used_names:
+        cand = f"{nm}__{suffix}"
+        suffix += 1
+    used_names.add(cand)
+    by_name[cand] = s
+
+missing = [nm for nm in (group_a + group_b) if nm not in by_name]
+if missing:
+    res = {"ok": False, "error": "missing_parts", "missing": missing, "elapsed_s": round(time.perf_counter() - t0, 3)}
+else:
+    min_dist_mm = None
+    collision = False
+    closest_pair = None
+    for na in group_a:
+        sa = by_name[na]
+        for nb in group_b:
+            sb = by_name[nb]
+            try:
+                d = float(sa.distToShape(sb)[0])
+            except Exception as exc:
+                res = {"ok": False, "error": f"dist_error:{exc}", "elapsed_s": round(time.perf_counter() - t0, 3)}
+                open(out_path, "w", encoding="utf-8").write(json.dumps(res, indent=2) + "\n")
+                sys.exit(0)
+            if d <= 1e-6:
+                try:
+                    cvol = float(sa.common(sb).Volume)
+                    if cvol > vol_tol:
+                        collision = True
+                        d = 0.0
+                except Exception:
+                    collision = True
+                    d = 0.0
+            if min_dist_mm is None or d < min_dist_mm:
+                min_dist_mm = d
+                closest_pair = [na, nb]
+    if min_dist_mm is None or not math.isfinite(min_dist_mm) or min_dist_mm < 0.0:
+        res = {"ok": False, "error": "invalid_distance", "elapsed_s": round(time.perf_counter() - t0, 3)}
+    else:
+        if collision:
+            min_um_floor = 0
+            min_um_ceil = 0
+            min_dist_mm = 0.0
+        else:
+            f_um = Fraction(Decimal(str(min_dist_mm))) * 1000
+            min_um_floor = math.floor(f_um)
+            min_um_ceil = math.ceil(f_um)
+        res = {
+            "ok": True,
+            "collision": collision,
+            "min_dist_mm": round(min_dist_mm, 6),
+            "min_dist_um_floor": min_um_floor,
+            "min_dist_um_ceil": min_um_ceil,
+            "closest_pair": closest_pair,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+        }
+
+open(out_path, "w", encoding="utf-8").write(json.dumps(res, indent=2) + "\n")
+"""
+
+
+def extract_step_group_clearance_um(
+    step_path: str | Path,
+    group_a: list[str],
+    group_b: list[str],
+    *,
+    vol_tol_mm3: float = 1e-3,
+    cache_dir: str | Path | None = None,
+    timeout_s: int = 120,
+) -> dict[str, Any]:
+    """Triad 1.1 E1: Independently measure exact 3D B-Rep minimum clearance between `group_a` and `group_b`
+    on the live STEP file using isolated FreeCAD/OpenCASCADE (`distToShape` + `common().Volume` collision check)."""
+    path = Path(step_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"STEP file not found: {path}")
+    ga = sorted(set(str(x).strip() for x in group_a if isinstance(x, str) and x.strip()))
+    gb = sorted(set(str(x).strip() for x in group_b if isinstance(x, str) and x.strip()))
+    if not ga or not gb or (set(ga) & set(gb)):
+        return {"ok": False, "error": "invalid_or_overlapping_groups"}
+
+    file_hash = sha256_file(path)
+    pair_key = sorted([ga, gb])
+    cache_key = hashlib.sha256(
+        json.dumps(
+            {
+                "schema": _CLEARANCE_SCHEMA_VERSION,
+                "sha256": file_hash,
+                "pair": pair_key,
+                "vol_tol_mm3": vol_tol_mm3,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+
+    cache_file: Path | None = None
+    if cache_dir is not None:
+        cdir = Path(cache_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        cache_file = cdir / f"step_clr_{cache_key}.json"
+        if cache_file.is_file():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("schema") == _CLEARANCE_SCHEMA_VERSION
+                    and cached.get("sha256") == file_hash
+                    and cached.get("pair") == pair_key
+                    and cached.get("vol_tol_mm3") == vol_tol_mm3
+                    and cached.get("cache_digest") == _cache_payload_digest(cached)
+                ):
+                    cached["cached"] = True
+                    return cached
+            except Exception:
+                pass
+
+    freecad = shutil.which("freecadcmd") or shutil.which("FreeCADCmd")
+    if not freecad:
+        raise RuntimeError("`freecadcmd` not found on PATH; cannot run live OCCT clearance re-verification (fail-closed).")
+
+    with tempfile.TemporaryDirectory(prefix="engcert_step_clr_") as tmpdir:
+        tmp = Path(tmpdir)
+        iso_home = tmp / "fc_home"
+        iso_home.mkdir()
+        script_path = tmp / "clr_worker.py"
+        cfg_path = tmp / "cfg.json"
+        out_path = tmp / "out.json"
+        script_path.write_text(_FREECAD_CLEARANCE_WORKER_CODE, encoding="utf-8")
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "step_path": str(path),
+                    "group_a": ga,
+                    "group_b": gb,
+                    "vol_tol_mm3": vol_tol_mm3,
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["FREECAD_USER_HOME"] = str(iso_home)
+        env["XDG_CONFIG_HOME"] = str(iso_home / ".config")
+        env["XDG_DATA_HOME"] = str(iso_home / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(iso_home / ".cache")
+        proc = subprocess.run(
+            [freecad, str(script_path), str(cfg_path), str(out_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if proc.returncode != 0 or not out_path.is_file():
+            return {
+                "ok": False,
+                "error": f"freecad_rc_{proc.returncode}",
+                "stderr": proc.stderr[-400:],
+            }
+        raw = json.loads(out_path.read_text(encoding="utf-8"))
+
+    res: dict[str, Any] = {
+        "schema": _CLEARANCE_SCHEMA_VERSION,
+        "sha256": file_hash,
+        "pair": pair_key,
+        "vol_tol_mm3": vol_tol_mm3,
+        "cached": False,
+        **raw,
+    }
+    res["cache_digest"] = _cache_payload_digest(res)
+    if cache_file is not None and res.get("ok") is True:
+        cache_file.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    return res
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hardened OpenCASCADE STEP geometry extractor (v4.3).")
     parser.add_argument("step_file", help="Path to .step / .stp file.")

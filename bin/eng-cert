@@ -183,10 +183,10 @@ def _print_human_report(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.3 / Triad 1.0).")
+    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.4 / Triad 1.1).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check-spec", help="Build EngCert v4.3 and audit all universal theorems.")
+    sub.add_parser("check-spec", help="Build EngCert v4.4 and audit all 32 universal theorems.")
 
     p_init = sub.add_parser("init", help="Scan a project directory into separate charter.draft.json, manifest.draft.json, and scan_report.json.")
     p_init.add_argument("project_dir", help="Project root directory containing STEP, solver files, and/or RKD SSOT JSONs.")

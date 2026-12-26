@@ -34,7 +34,7 @@ if str(ENGCERT_ROOT) not in sys.path:
     sys.path.insert(0, str(ENGCERT_ROOT))
 
 from bridge.python_gate import check_package_outcome
-from engcert.fem_extractor import _parse_ccx_field_peaks_last_step
+from engcert.fem_extractor import _parse_ccx_directional_closure_last_step
 
 
 def _sha256_file(path: Path) -> str:
@@ -56,12 +56,20 @@ def _resolve_sibling_scripts(env_var: str, candidates: list[Path], probe_file: s
     )
 
 
-def _run_cmd(cmd: list[str], *, cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    check: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     elan_bin = str(Path.home() / ".elan" / "bin")
     if elan_bin not in env.get("PATH", ""):
         env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -100,27 +108,50 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="triad11_cryo_demo_") as td:
         work = Path(td)
         cache_dir = ENGCERT_ROOT / ".eng-cert-cache"
+        # D1: Always propagate resolved sibling scripts directories to child processes (works with clean env!)
+        child_env = {
+            "FEMIS_SCRIPTS_DIR": str(femis_scripts),
+            "MECHDFX_SCRIPTS_DIR": str(mechdfx_scripts),
+        }
 
-        # 1. Live FEMis GCI on real CalculiX C3D8I coarse/med/fine max_disp in SI-m (meters, matching --unit-system SI-m)
-        f_coarse = _parse_ccx_field_peaks_last_step(fem_dir / "thermo_coarse.dat")["max_disp"]
-        f_med = _parse_ccx_field_peaks_last_step(fem_dir / "thermo_med.dat")["max_disp"]
-        f_fine = _parse_ccx_field_peaks_last_step(fem_dir / "thermo_fine.dat")["max_disp"]
-        gci_out = work / "gci_report.json"
-        proc_gci = _run_cmd(
-            [
-                sys.executable,
-                str(femis_scripts / "gci.py"),
-                "1.0", f"{f_fine:.12e}",
-                "2.0", f"{f_med:.12e}",
-                "4.0", f"{f_coarse:.12e}",
-                "--formal-order", "2.0",
-                "--json",
-                "--canonical-status",
-            ],
-            cwd=ENGCERT_ROOT,
+        # 1. E6: Live FEMis GCI directly on the EXACT gap-closure QoI `max(Ux_SHIELD_OUTER) - min(Ux_VESSEL_INNER)`
+        # in SI-m (meters, matching --unit-system SI-m) across the 3 C3D20 *DLOAD meshes!
+        f_coarse, _ = _parse_ccx_directional_closure_last_step(
+            fem_dir / "thermo_coarse.dat", nset_a="SHIELD_OUTER", nset_b="VESSEL_INNER", axis="x"
         )
-        gci_payload = json.loads(proc_gci.stdout)
-        gci_out.write_text(json.dumps(gci_payload, indent=2) + "\n", encoding="utf-8")
+        f_med, _ = _parse_ccx_directional_closure_last_step(
+            fem_dir / "thermo_med.dat", nset_a="SHIELD_OUTER", nset_b="VESSEL_INNER", axis="x"
+        )
+        f_fine, _ = _parse_ccx_directional_closure_last_step(
+            fem_dir / "thermo_fine.dat", nset_a="SHIELD_OUTER", nset_b="VESSEL_INNER", axis="x"
+        )
+
+        def _run_gci(step_p: Path, rev: str, out_p: Path) -> dict[str, Any]:
+            proc_gci = _run_cmd(
+                [
+                    sys.executable,
+                    str(femis_scripts / "gci.py"),
+                    "1.0", f"{f_fine:.12e}",
+                    "2.0", f"{f_med:.12e}",
+                    "4.0", f"{f_coarse:.12e}",
+                    "--formal-order", "2.0",
+                    "--mode", "cryo_4K_70K",
+                    "--revision", rev,
+                    "--cad-sha256", _sha256_file(step_p),
+                    "--json",
+                    "--canonical-status",
+                ],
+                cwd=ENGCERT_ROOT,
+                extra_env=child_env,
+            )
+            payload = json.loads(proc_gci.stdout)
+            out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            return payload
+
+        gci_rev_a_out = work / "gci_report_rev_a.json"
+        gci_rev_b_out = work / "gci_report_rev_b.json"
+        _run_gci(cad_rev_a, "Rev A", gci_rev_a_out)
+        gci_payload = _run_gci(cad_rev_b, "Rev B", gci_rev_b_out)
 
         def _mechdfx_cad_clearance(step_p: Path, group_a: str, group_b: str, rev: str, out_p: Path) -> dict[str, Any]:
             proc = _run_cmd(
@@ -142,6 +173,7 @@ def main() -> int:
                     "--json",
                 ],
                 cwd=ENGCERT_ROOT,
+                extra_env=child_env,
             )
             payload = json.loads(proc.stdout)
             out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -151,6 +183,7 @@ def main() -> int:
             step_p: Path,
             solver_dat: Path,
             mesh_manifest: Path,
+            gci_report_p: Path,
             group_a: str,
             group_b: str,
             rev: str,
@@ -174,13 +207,14 @@ def main() -> int:
                     "--closure-mode", "directional",
                     "--axis", "x",
                     "--unit-system", "SI-m",
-                    "--gci-report", str(gci_out),
+                    "--gci-report", str(gci_report_p),
                     "--revision", rev,
                     "--qualified",
                     "--out", str(out_p),
                 ],
                 cwd=ENGCERT_ROOT,
                 check=expect_ok,
+                extra_env=child_env,
             )
             if not out_p.is_file():
                 raise RuntimeError(f"FEMis did not emit {out_p}: {proc.stderr}")
@@ -202,20 +236,20 @@ def main() -> int:
 
         fem_a = _femis_fem_clearance(
             cad_rev_a, fem_dir / "thermo_fine.dat", fem_dir / "thermo_fine_mesh_manifest_rev_a.json",
-            "Shield_S1", "Vacuum_Vessel", "Rev A", fem_a_p,
+            gci_rev_a_out, "Shield_S1", "Vacuum_Vessel", "Rev A", fem_a_p,
         )
         fem_a_swap = _femis_fem_clearance(
             cad_rev_a, fem_dir / "thermo_fine.dat", fem_dir / "thermo_fine_mesh_manifest_rev_a.json",
-            "Shield_S1", "Sensor_Bracket", "Rev A", fem_a_swap_p,
+            gci_rev_a_out, "Shield_S1", "Sensor_Bracket", "Rev A", fem_a_swap_p,
         )
         fem_b = _femis_fem_clearance(
             cad_rev_b, fem_dir / "thermo_fine.dat", fem_dir / "thermo_fine_mesh_manifest_rev_b.json",
-            "Shield_S1", "Vacuum_Vessel", "Rev B", fem_b_p,
+            gci_rev_b_out, "Shield_S1", "Vacuum_Vessel", "Rev B", fem_b_p,
         )
         # Modal attack: FEMis rejects modal_shield.dat for QUALIFIED (emits DIAGNOSTIC or fails closed)
         _femis_fem_clearance(
             cad_rev_b, fem_dir / "modal_shield.dat", fem_dir / "modal_shield_mesh_manifest_rev_b.json",
-            "Shield_S1", "Vacuum_Vessel", "Rev B", fem_b_modal_p,
+            gci_rev_b_out, "Shield_S1", "Vacuum_Vessel", "Rev B", fem_b_modal_p,
             expect_ok=False,
         )
         # Even if an attacker forges a QUALIFIED wrapper pointing to modal_shield.dat, Lean blocks via SolverRun.analysisKind!
@@ -244,7 +278,7 @@ def main() -> int:
                     {
                         "studyId": "cryo_disp_gci",
                         "mode": "cryo_4K_70K",
-                        "qoiKey": "max_disp_um",
+                        "qoiKey": "clearance_closure_x_um:SHIELD_OUTER:VESSEL_INNER",
                         "unitSystem": "SI_m_kg_s",
                         "formalOrder": 2.0,
                         "hValuesMm": [1.0, 2.0, 4.0],
@@ -365,9 +399,9 @@ def main() -> int:
         print(f"  MechDfX CAD gap (Rev A): Shield_S1 <-> Vacuum_Vessel = {cad_a['g_cad_min_um']} um "
               f"(spoofed Sensor_Bracket = {cad_a_swap['g_cad_min_um']} um)")
         print(f"  MechDfX CAD gap (Rev B): Shield_S1 <-> Vacuum_Vessel = {cad_b['g_cad_min_um']} um")
-        print(f"  FEMis CCX C3D8I thermo-mechanical closure: dg_thermal={fem_b['dg_thermal_um']} um, "
+        print(f"  FEMis CCX C3D20 thermo-mechanical gap closure: dg_thermal={fem_b['dg_thermal_um']} um, "
               f"dg_mech={fem_b['dg_mech_um']} um, u_num={fem_b['u_num_um']} um "
-              f"(GCI_fine={gci_payload['gci_fine_pct']:.3f}%, p={gci_payload['observed_order_p']:.2f}, {gci_payload['status']})")
+              f"(gap GCI_fine={gci_payload['gci_fine_pct']:.3f}%, p={gci_payload['observed_order_p']:.2f}, {gci_payload['status']})")
         print("--------------------------------------------------------------------------------")
 
         for label, ch_p, ch_sha, mf_p, want_outcome, want_rc, want_ob_sub in scenarios:
@@ -386,8 +420,15 @@ def main() -> int:
                 ],
                 cwd=ENGCERT_ROOT,
                 check=False,
+                extra_env=child_env,
             )
-            rep = json.loads(proc.stdout)
+            try:
+                rep = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"{label}: eng-cert did not emit JSON (rc={proc.returncode}): {exc}\n"
+                    f"STDOUT:\n{proc.stdout[-1200:]}\nSTDERR:\n{proc.stderr[-1200:]}"
+                ) from exc
             ev_bundle = json.loads(ev_p.read_text(encoding="utf-8"))
             py_outcome, _ = check_package_outcome(json.loads(ch_p.read_text(encoding="utf-8")), ev_bundle["evidence"])
             assert proc.returncode == want_rc, f"{label}: rc={proc.returncode} != {want_rc}\n{proc.stdout}"
