@@ -6,7 +6,7 @@ name: CI
 
 jobs:
   lean-and-unit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -36,7 +36,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
 
-      - name: Build Lean 4 kernel library & verify all 32 universal theorems (0 sorryAx, 0 ofReduceBool)
+      - name: Build Lean 4 kernel library & verify all universal theorems (0 sorryAx, 0 ofReduceBool)
         run: |
           lake build
           ./bin/eng-cert check-spec

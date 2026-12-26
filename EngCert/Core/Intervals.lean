@@ -285,6 +285,7 @@ structure WorkingClearanceFem where
   sourceNsetB     : String := ""
   sourceMethod    : String := ""
   sourceDirection : String := ""
+  liveDgVerified  : Bool := false
   liveDgUm        : Int := 0
   dgThermalUm     : Int
   dgMechUm        : Int
@@ -297,7 +298,104 @@ structure WorkingClearanceFem where
   envelopeValid   : Bool
   deriving Repr, DecidableEq
 
-/-- Canonical inversion of signed Cartesian axis direction (`+x <-> -x`, `+y <-> -y`, `+z <-> -z`). -/
+/-- Canonical closure method whitelist (R3-12, 1:1 with FEMis). -/
+def isValidClosureMethod (m : String) : Bool :=
+  m == "directional" || m == "radial_xy" || m == "radial_xz" || m == "radial_yz" || m == "omnidirectional"
+
+/-- Strict trimmed non-empty node set name check (rejects leading/trailing spaces & wildcards). -/
+def isValidNsetName (s : String) : Bool :=
+  let cs := s.toList
+  match cs with
+  | [] => false
+  | _  =>
+    let hasEdgeWs :=
+      match cs.head?, cs.getLast? with
+      | some c1, some c2 => c1.isWhitespace || c2.isWhitespace
+      | _, _ => true
+    !hasEdgeWs && cs.all (fun c => c != '*' && c != '?')
+
+/-- Canonical signed Cartesian axis token check (rejects unsigned `"x"` / `"y"` / `"z"`). -/
+def isValidAxisDirection (d : String) : Bool :=
+  d == "+x" || d == "-x" || d == "+y" || d == "-y" || d == "+z" || d == "-z"
+
+private def splitCharListAux (sep : Char) (cur : List Char) : List Char → List (List Char)
+  | []      => [cur.reverse]
+  | c :: cs =>
+    if c == sep then cur.reverse :: splitCharListAux sep [] cs
+    else splitCharListAux sep (c :: cur) cs
+
+private def splitCharList (sep : Char) (cs : List Char) : List (List Char) :=
+  splitCharListAux sep [] cs
+
+private def parseDigitsNat : List Char → Option Nat
+  | [] => none
+  | cs =>
+    cs.foldlM (fun acc c =>
+      if '0' ≤ c && c ≤ '9' then some (acc * 10 + (c.toNat - '0'.toNat))
+      else none) 0
+
+private def pow10Nat : Nat → Nat
+  | 0     => 1
+  | n + 1 => 10 * pow10Nat n
+
+/-- Parse a strict canonical decimal token (optional leading `-`, digits, optional `.digits`; no spaces or `+`)
+    into exact `(numerator : Int, denominator : Nat)` with `denominator > 0`.
+    Uses pure structural list recursion so it reduces cleanly inside Lean 4 `decide` with 0 `ofReduceBool`. -/
+def parseDecChars (cs : List Char) : Option (Int × Nat) :=
+  let (neg, rest) := match cs with
+    | '-' :: r => (true, r)
+    | _        => (false, cs)
+  if rest.isEmpty then none
+  else
+    match splitCharList '.' rest with
+    | [intPart] =>
+      match parseDigitsNat intPart with
+      | some n => some (if neg then -(Int.ofNat n) else Int.ofNat n, 1)
+      | none   => none
+    | [intPart, fracPart] =>
+      if fracPart.isEmpty then none
+      else
+        match parseDigitsNat intPart, parseDigitsNat fracPart with
+        | some ni, some nf =>
+          let den := pow10Nat fracPart.length
+          let mag := ni * den + nf
+          some (if neg then -(Int.ofNat mag) else Int.ofNat mag, den)
+        | _, _ => none
+    | _ => none
+
+def parseDecTok (tok : String) : Option (Int × Nat) :=
+  parseDecChars tok.toList
+
+/-- Exact rational check that `"nx,ny,nz"` is a canonical 3D unit vector (`| ||n||^2 - 1 | <= 3e-6`, R3-12/R3-13). -/
+def isValidUnitNormalVec (d : String) : Bool :=
+  match splitCharList ',' d.toList with
+  | [s1, s2, s3] =>
+    match parseDecChars s1, parseDecChars s2, parseDecChars s3 with
+    | some (n1, d1), some (n2, d2), some (n3, d3) =>
+      let bigD : Int := Int.ofNat (d1 * d2 * d3)
+      let a : Int := n1 * Int.ofNat (d2 * d3)
+      let b : Int := n2 * Int.ofNat (d1 * d3)
+      let c : Int := n3 * Int.ofNat (d1 * d2)
+      let normSq : Int := a * a + b * b + c * c
+      let dSq : Int := bigD * bigD
+      dSq > 0 && Int.natAbs (normSq - dSq) * 1000000 ≤ 3 * Int.natAbs dSq
+    | _, _, _ => false
+  | _ => false
+
+/-- Strict direction validator (R3-12): either canonical signed axis `±x/±y/±z` or canonical unit normal `"nx,ny,nz"`. -/
+def isValidDirection (d : String) : Bool :=
+  isValidAxisDirection d || isValidUnitNormalVec d
+
+private def negateDecChars (cs : List Char) : List Char :=
+  match parseDecChars cs with
+  | some (0, _) => ['0']
+  | some (_, _) =>
+    match cs with
+    | '-' :: rest => rest
+    | _           => '-' :: cs
+  | none => []
+
+/-- Canonical inversion of signed Cartesian axis (`+x <-> -x`) or canonical unit normal (`0.6,0.8,0 <-> -0.6,-0.8,0`, R3-13). -/
 def invertDirection (d : String) : String :=
   if d == "+x" then "-x"
   else if d == "-x" then "+x"
@@ -305,45 +403,53 @@ def invertDirection (d : String) : String :=
   else if d == "-y" then "+y"
   else if d == "+z" then "-z"
   else if d == "-z" then "+z"
+  else if isValidUnitNormalVec d then
+    match splitCharList ',' d.toList with
+    | [s1, s2, s3] =>
+      String.ofList (negateDecChars s1 ++ [','] ++ negateDecChars s2 ++ [','] ++ negateDecChars s3)
+    | _            => ""
   else ""
 
-/-- Q1: Verify that FEM `source_nsets` orientation matches Charter's `(expA, expB, expMethod, expDir)`
-    or simultaneously swaps `(expB, expA)` with the inverted direction (for `directional` mode).
-    Swapping only NSETs without flipping direction, or flipping direction without swapping NSETs,
-    returns `false`! -/
+/-- Q1 + R3-12 + R3-13: Strictly validate BOTH Charter `(expA, expB, expMethod, expDir)` and FEM
+    `(sA, sB, sMethod, sDir)` independently, then verify exact orientation match or simultaneous
+    NSET swap + inverted direction (including canonical unit normal vectors!). -/
 def clearanceOrientationMatches (sA sB sMethod sDir expA expB expMethod expDir : String) : Bool :=
-  if expA == "" && expB == "" && expMethod == "" && expDir == "" then
-    true
-  else if sA == "" || sB == "" || sMethod == "" || sA == sB then
+  if !isValidNsetName sA || !isValidNsetName sB || !isValidNsetName expA || !isValidNsetName expB then
     false
-  else if sMethod != expMethod then
+  else if sA == sB || expA == expB then
+    false
+  else if !isValidClosureMethod sMethod || !isValidClosureMethod expMethod || sMethod != expMethod then
     false
   else if expMethod == "directional" then
-    let inv := invertDirection expDir
-    (sA == expA && sB == expB && sDir == expDir && expDir != "") ||
-    (sA == expB && sB == expA && inv != "" && sDir == inv)
+    if !isValidDirection expDir || !isValidDirection sDir then false
+    else
+      let inv := invertDirection expDir
+      (sA == expA && sB == expB && sDir == expDir) ||
+      (sA == expB && sB == expA && inv != "" && sDir == inv)
   else
     sDir == "" && expDir == "" &&
       ((sA == expA && sB == expB) || (sA == expB && sB == expA))
 
-/-- Q2: Verify that a GCI study's `qoiKey` matches the Charter's clearance closure target
-    (supporting both `x` and `+x` shorthand as well as simultaneously inverted `(B, A, -dir)`). -/
+/-- Q2 + R3-13: Verify that a GCI study's `qoiKey` matches the Charter's clearance closure target
+    (supporting both `x` and `+x` shorthand, canonical unit normals, and simultaneously inverted `(B, A, -dir)`). -/
 def gciQoiMatchesClearance (qoiKey expA expB expMethod expDir : String) : Bool :=
-  if expA == "" && expB == "" && expMethod == "" && expDir == "" then
-    strStartsWith qoiKey "clearance_closure_"
+  if !isValidNsetName expA || !isValidNsetName expB || expA == expB || !isValidClosureMethod expMethod then
+    false
   else if expMethod == "directional" then
-    let axFwd := if expDir == "+x" then "x" else if expDir == "+y" then "y" else if expDir == "+z" then "z" else expDir
-    let inv := invertDirection expDir
-    let axInv := if inv == "+x" then "x" else if inv == "+y" then "y" else if inv == "+z" then "z" else inv
-    (expDir != "" &&
+    if !isValidDirection expDir then false
+    else
+      let axFwd := if expDir == "+x" then "x" else if expDir == "+y" then "y" else if expDir == "+z" then "z" else expDir
+      let inv := invertDirection expDir
+      let axInv := if inv == "+x" then "x" else if inv == "+y" then "y" else if inv == "+z" then "z" else inv
       (qoiKey == "clearance_closure_" ++ expDir ++ "_um:" ++ expA ++ ":" ++ expB ||
-       qoiKey == "clearance_closure_" ++ axFwd ++ "_um:" ++ expA ++ ":" ++ expB)) ||
-    (inv != "" &&
-      (qoiKey == "clearance_closure_" ++ inv ++ "_um:" ++ expB ++ ":" ++ expA ||
-       qoiKey == "clearance_closure_" ++ axInv ++ "_um:" ++ expB ++ ":" ++ expA))
+       qoiKey == "clearance_closure_" ++ axFwd ++ "_um:" ++ expA ++ ":" ++ expB) ||
+      (inv != "" &&
+        (qoiKey == "clearance_closure_" ++ inv ++ "_um:" ++ expB ++ ":" ++ expA ||
+         qoiKey == "clearance_closure_" ++ axInv ++ "_um:" ++ expB ++ ":" ++ expA))
   else
-    qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expA ++ ":" ++ expB ||
-    qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expB ++ ":" ++ expA
+    expDir == "" &&
+      (qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expA ++ ":" ++ expB ||
+       qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expB ++ ":" ++ expA)
 
 /-- Combined cross-disciplinary working clearance evidence bound to one STEP revision. -/
 structure WorkingClearanceRecord where
@@ -397,6 +503,7 @@ def WorkingClearanceIntegrity (liveCadHash : String) (wc : WorkingClearanceRecor
   (wc.fem.analysisKind = .thermoMechanical ∨ (wc.fem.dgThermalUm = 0 ∧ wc.fem.analysisKind = .static)) ∧
   wc.cad.dgMfgUm ≥ 0 ∧
   wc.cad.dgAsmUm ≥ 0 ∧
+  wc.fem.liveDgVerified = true ∧
   wc.fem.liveDgUm ≥ 0 ∧
   wc.fem.dgThermalUm ≥ 0 ∧
   wc.fem.dgMechUm ≥ 0 ∧
@@ -482,7 +589,7 @@ theorem working_clearance_proved_sound (liveCadHash : String) (wc : WorkingClear
     wc.fem.uncertaintyKind.isDeterministicBound = true ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
   rcases h with ⟨hInt, _, _, hPairCad, hPairFem, _, hAllDet, hKind, hEval⟩
-  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, hAk, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
+  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, hAk, _, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
   have hNe : ∀ p : ProvenanceKind, p.isQualified = true → p ≠ .agentAssumption := by
     intro p hp heq; subst heq; cases hp
   refine ⟨hCadSha.trans hFemSha.symm, hCadSha, hPairCad, hPairFem, hAk,
@@ -502,7 +609,7 @@ theorem working_clearance_refuted_sound (liveCadHash : String) (wc : WorkingClea
     (hRef : evalWorkingClearance wc gReqUm = .refuted) :
     wc.minUm ≤ wc.maxUm ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → ¬ (gTrue ≥ gReqUm)) := by
-  rcases hInt with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUNonNeg, _, _, _, _, _, _, _⟩
+  rcases hInt with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUNonNeg, _, _, _, _, _, _, _⟩
   refine ⟨?_, ?_⟩
   · unfold WorkingClearanceRecord.minUm WorkingClearanceRecord.maxUm; omega
   · intro gTrue ⟨_, hHi⟩

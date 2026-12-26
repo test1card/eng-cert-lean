@@ -167,7 +167,8 @@ structure GciRawStudy where
   f2Scaled           : Int       -- medium QoI in same units
   f3Scaled           : Int       -- coarse QoI in same units
   gciFinePermille    : Nat       -- conservative ceiling of GCI_fine in permille (10 = 1.0%)
-  gciFineAbsUmCeil   : Nat := 0  -- Q2: conservative integer ceiling of GCI_fine_abs in um (for clearance/disp QoIs)
+  gciFinePpm         : Nat := 0  -- R3-08: conservative ceiling of GCI_fine in ppm (10000 = 1.0%)
+  gciFineAbsUmCeil   : Nat := 0  -- Q2/R3-08: conservative integer ceiling of GCI_fine_abs in um
   formalOrderMilli   : Nat       -- formal order used for corroboration (e.g. 2000 = 2.0, 3000 = 3.0)
   status             : GciStatus
   deriving Repr, DecidableEq

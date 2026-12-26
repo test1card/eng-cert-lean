@@ -190,6 +190,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "f2Scaled": 478976,
         "f3Scaled": 455297,
         "gciFinePermille": 5,
+        "gciFinePpm": 4145,
         "gciFineAbsUmCeil": 3,
         "formalOrderMilli": 2000,
         "status": "pass",
@@ -224,6 +225,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
             "sourceNsetB": "NSET_B",
             "sourceMethod": "directional",
             "sourceDirection": "+x",
+            "liveDgVerified": True,
             "liveDgUm": 485,
             "dgThermalUm": 650,
             "dgMechUm": 150,
@@ -476,6 +478,24 @@ def test_anti_gaming_exploits_all_blocked_v41():
         ("wc_u_num_below_live_gci_abs_q2", lambda c, e: e["workingClearances"][0]["fem"].update({"uNumUm": 2})),
         ("wc_gci_wrong_qoi_q2", lambda c, e: e["gci"][1].update({"qoiKey": "max_disp_um"})),
         ("wc_gci_abs_tampered_below_permille_q2", lambda c, e: e["gci"][1].update({"gciFineAbsUmCeil": 1})),
+        ("wc_gci_ceil_2_below_primary_f_r3_08", lambda c, e: (
+            e["gci"][1].update({"gciFineAbsUmCeil": 2}),
+            e["workingClearances"][0]["fem"].update({"uNumUm": 2}),
+        )),
+        ("wc_live_dg_zero_vs_gci_f1_r3_09", lambda c, e: e["workingClearances"][0]["fem"].update({"liveDgUm": 0})),
+        ("wc_live_dg_unverified_r3_09", lambda c, e: e["workingClearances"][0]["fem"].update({"liveDgVerified": False})),
+        ("wc_typo_direction_r3_12", lambda c, e: (
+            c["requirements"][13].update({"direction": "oops"}),
+            e["workingClearances"][0]["fem"].update({"sourceDirection": "oops", "uncertaintyKind": "intervalBound"}),
+        )),
+        ("wc_bad_method_r3_12", lambda c, e: (
+            c["requirements"][13].update({"closureMode": "typo", "direction": ""}),
+            e["workingClearances"][0]["fem"].update({"sourceMethod": "typo", "sourceDirection": "", "uncertaintyKind": "intervalBound"}),
+        )),
+        ("wc_non_unit_normal_r3_12", lambda c, e: (
+            c["requirements"][13].update({"direction": "6,8,0"}),
+            e["workingClearances"][0]["fem"].update({"sourceDirection": "6,8,0", "uncertaintyKind": "intervalBound"}),
+        )),
         ("wc_dg_below_live_dg_q7", lambda c, e: e["workingClearances"][0]["fem"].update({"dgThermalUm": 0, "dgMechUm": 100})),
         ("thermal_metric_on_modal_run_blocked", lambda c, e: e["runs"][0].update({"analysisKind": "modal"})),
         ("failed_hardware_test_blocks_go", lambda c, e: c["requirements"][0].update({"experimentalStatus": "FAILED"})),
@@ -503,6 +523,13 @@ def test_anti_gaming_exploits_all_blocked_v41():
     ch_rn, ev_rn = copy.deepcopy(base_ch), copy.deepcopy(base_ev)
     ev_rn["workingClearances"][0]["fem"].update({"sourceNsetA": "NSET_B", "sourceNsetB": "NSET_A", "sourceDirection": "-x"})
     _assert_lean_matches_python(ch_rn, ev_rn, expect_go=True, expect_outcome="PROVED")
+
+    # Positive control (R3-13): simultaneous NSET swap + canonical unit-normal vector inversion MUST be PROVED
+    ch_vec, ev_vec = copy.deepcopy(base_ch), copy.deepcopy(base_ev)
+    ch_vec["requirements"][13]["direction"] = "0.6,0.8,0"
+    ev_vec["gci"][1]["qoiKey"] = "clearance_closure_0.6,0.8,0_um:NSET_A:NSET_B"
+    ev_vec["workingClearances"][0]["fem"].update({"sourceNsetA": "NSET_B", "sourceNsetB": "NSET_A", "sourceDirection": "-0.6,-0.8,0"})
+    _assert_lean_matches_python(ch_vec, ev_vec, expect_go=True, expect_outcome="PROVED")
 
 
 def test_500_row_rkd_package_proves_without_timeout():

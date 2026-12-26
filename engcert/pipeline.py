@@ -313,11 +313,33 @@ def _normalize_part_group(raw: Any, field_name: str, *, allow_empty_on_invalid: 
     return sorted(out)
 
 
-def _norm_clearance_direction(raw: Any) -> str:
-    s = str(raw or "").strip().lower()
-    if s in ("x", "y", "z"):
-        return f"+{s}"
-    return s
+_CANONICAL_AXIS_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
+_CANONICAL_DEC_TOK_RE = re.compile(r"^-?(?:[0-9]+)(?:\.[0-9]+)?\Z")
+_CAD_DERIVED_MEASUREMENT_SOURCES = frozenset({"step_occt", "cad_report", "cad_facts"})
+
+
+def _is_valid_canonical_direction(raw: Any) -> bool:
+    """R3-12 (1:1 with FEMis & Lean): ONLY signed Cartesian axes `±x/±y/±z` or canonical unit normal `nx,ny,nz`."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        return False
+    if raw in _CANONICAL_AXIS_DIRS:
+        return True
+    parts = raw.split(",")
+    if len(parts) != 3:
+        return False
+    nums: list[Fraction] = []
+    for p in parts:
+        if not _CANONICAL_DEC_TOK_RE.match(p):
+            return False
+        try:
+            d = Decimal(p)
+        except InvalidOperation:
+            return False
+        if not d.is_finite():
+            return False
+        nums.append(Fraction(d))
+    norm_sq = nums[0] * nums[0] + nums[1] * nums[1] + nums[2] * nums[2]
+    return norm_sq > 0 and abs(norm_sq - Fraction(1)) <= Fraction(3, 1_000_000)
 
 
 def _lean_requirement(req: dict[str, Any]) -> str:
@@ -378,11 +400,12 @@ def _lean_requirement(req: dict[str, Any]) -> str:
         solver_run_id = str(req.get("solverRunId") or "")
         exp_a = _normalize_part_group(req.get("expectedGroupA"), f"requirements[{req['reqId']}].expectedGroupA", allow_empty_on_invalid=True)
         exp_b = _normalize_part_group(req.get("expectedGroupB"), f"requirements[{req['reqId']}].expectedGroupB", allow_empty_on_invalid=True)
-        gci_sid = str(req.get("gciStudyId") or "").strip()
-        exp_na = str(req.get("nsetA") or "").strip()
-        exp_nb = str(req.get("nsetB") or "").strip()
-        exp_cm = str(req.get("closureMode") or "").strip()
-        exp_dir = _norm_clearance_direction(req.get("direction")) if exp_cm == "directional" else ""
+        # R3-12: Pass raw Charter orientation fields WITHOUT silent strip/prefix normalization!
+        gci_sid = req.get("gciStudyId") if isinstance(req.get("gciStudyId"), str) else ""
+        exp_na = req.get("nsetA") if isinstance(req.get("nsetA"), str) else ""
+        exp_nb = req.get("nsetB") if isinstance(req.get("nsetB"), str) else ""
+        exp_cm = req.get("closureMode") if isinstance(req.get("closureMode"), str) else ""
+        exp_dir = req.get("direction") if isinstance(req.get("direction"), str) else ""
         return (
             f".workingClearance {rid} {_lean_str(req['mode'])} {_lean_str(req['clearanceId'])} "
             f"{_lean_str(solver_run_id)} {_lean_str_list(exp_a)} {_lean_str_list(exp_b)} "
@@ -486,6 +509,19 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
     cad_gb = _normalize_part_group(c.get("groupB"), "cad.groupB", allow_empty_on_invalid=True)
     fem_ga = _normalize_part_group(f.get("groupA"), "fem.groupA", allow_empty_on_invalid=True)
     fem_gb = _normalize_part_group(f.get("groupB"), "fem.groupB", allow_empty_on_invalid=True)
+    # R3-09: NEVER silently default missing `liveDgUm` to 0!
+    if "liveDgUm" not in f:
+        raise ValueError(f"workingClearances[{wc['clearanceId']}].fem.liveDgUm is required (cannot default to 0).")
+    live_dg_val = _lean_int(f["liveDgUm"])
+    live_dg_verified = _strict_bool(
+        f.get("liveDgVerified", False),
+        f"workingClearances[{wc['clearanceId']}].fem.liveDgVerified",
+    )
+    # R3-12: Pass raw sourceNset* strings WITHOUT silent stripping/normalization!
+    s_na = f.get("sourceNsetA") if isinstance(f.get("sourceNsetA"), str) else ""
+    s_nb = f.get("sourceNsetB") if isinstance(f.get("sourceNsetB"), str) else ""
+    s_cm = f.get("sourceMethod") if isinstance(f.get("sourceMethod"), str) else ""
+    s_dir = f.get("sourceDirection") if isinstance(f.get("sourceDirection"), str) else ""
     return (
         "    {\n"
         f"      clearanceId := {_lean_str(wc['clearanceId'])},\n"
@@ -514,11 +550,12 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
         f"        groupA := {_lean_str_list(fem_ga)},\n"
         f"        groupB := {_lean_str_list(fem_gb)},\n"
         f"        analysisKind := {_lean_analysis_kind(f.get('analysisKind', 'unknown'))},\n"
-        f"        sourceNsetA := {_lean_str(str(f.get('sourceNsetA') or '').strip())},\n"
-        f"        sourceNsetB := {_lean_str(str(f.get('sourceNsetB') or '').strip())},\n"
-        f"        sourceMethod := {_lean_str(str(f.get('sourceMethod') or '').strip())},\n"
-        f"        sourceDirection := {_lean_str(_norm_clearance_direction(f.get('sourceDirection')))},\n"
-        f"        liveDgUm := {_lean_int(f.get('liveDgUm', 0))},\n"
+        f"        sourceNsetA := {_lean_str(s_na)},\n"
+        f"        sourceNsetB := {_lean_str(s_nb)},\n"
+        f"        sourceMethod := {_lean_str(s_cm)},\n"
+        f"        sourceDirection := {_lean_str(s_dir)},\n"
+        f"        liveDgVerified := {_lean_bool(live_dg_verified)},\n"
+        f"        liveDgUm := {live_dg_val},\n"
         f"        dgThermalUm := {_lean_int(f['dgThermalUm'])},\n"
         f"        dgMechUm := {_lean_int(f['dgMechUm'])},\n"
         f"        uNumUm := {_lean_int(f['uNumUm'])},\n"
@@ -610,6 +647,7 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
             f"      f2Scaled := {_lean_int(g['f2Scaled'])},\n"
             f"      f3Scaled := {_lean_int(g['f3Scaled'])},\n"
             f"      gciFinePermille := {_lean_nat(g['gciFinePermille'])},\n"
+            f"      gciFinePpm := {_lean_nat(g.get('gciFinePpm', 0))},\n"
             f"      gciFineAbsUmCeil := {_lean_nat(g.get('gciFineAbsUmCeil', 0))},\n"
             f"      formalOrderMilli := {_lean_nat(g['formalOrderMilli'])},\n"
             f"      status := .{st}\n"
@@ -1523,12 +1561,18 @@ def _validate_working_clearance_envelope(
     if env_rev_raw is not None and top_rev_raw is not None and env_rev_raw.strip() != top_rev_raw.strip():
         return False, top_st
     if expected_check_type == "working_clearance_cad":
-        # Triad 1.1 §1.1: require concrete disjoint group_a/group_b and `"part_pair_binding"` in checked_items
+        # Triad 1.1 §1.1 + R3-07: require concrete disjoint group_a/group_b, `"part_pair_binding"` in checked_items,
+        # and consistency between CAD-derived `measurement_source` and `provenance.g_cad_min_um == "measured_cad"`!
         if not set(_REQUIRED_WC_CAD_CHECKS).issubset(set(checked_items)):
             return False, top_st
         cad_ga = _normalize_part_group(payload.get("group_a"), "group_a", allow_empty_on_invalid=True)
         cad_gb = _normalize_part_group(payload.get("group_b"), "group_b", allow_empty_on_invalid=True)
         if not cad_ga or not cad_gb or (set(cad_ga) & set(cad_gb)):
+            return False, top_st
+        msrc = str(payload.get("measurement_source") or "").strip()
+        prov_obj = payload.get("provenance") if isinstance(payload.get("provenance"), dict) else {}
+        g_cad_prov = str(prov_obj.get("g_cad_min_um") or "").strip()
+        if msrc in _CAD_DERIVED_MEASUREMENT_SOURCES and g_cad_prov != "measured_cad":
             return False, top_st
     if expected_check_type == "working_clearance_fem" and top_st == "QUALIFIED":
         # N8 + Triad 1.1 §1.2: Strict top-level key allowlist for QUALIFIED working_clearance_fem.v1
@@ -1579,10 +1623,12 @@ def _validate_working_clearance_envelope(
                 return False, top_st
             if sn["method"] not in _SOURCE_NSETS_METHODS:
                 return False, top_st
-            # Q1 parity with FEMis @ 0401d91: `directional` REQUIRES `direction`; other methods FORBID `direction`.
-            if sn["method"] == "directional" and "direction" not in sn:
-                return False, top_st
-            if sn["method"] != "directional" and "direction" in sn:
+            # Q1 + R3-12 parity with FEMis @ 0401d91: `directional` REQUIRES canonical `direction`
+            # (`±x/±y/±z` or unit normal `nx,ny,nz`); other methods FORBID `direction`.
+            if sn["method"] == "directional":
+                if "direction" not in sn or not _is_valid_canonical_direction(sn["direction"]):
+                    return False, top_st
+            elif "direction" in sn:
                 return False, top_st
     env_in_sha = str(env_obj.get("input_sha256") or "").strip()
     if not _is_hex64(env_in_sha):
@@ -1697,11 +1743,12 @@ def _extract_working_clearance_record(
         "provDgAsm": _map_prov(cad_prov_map, "dg_asm_um"),
         "envelopeValid": cad_env_ok,
     }
+    # R3-12: Preserve raw `source_nsets` strings without silent stripping or prefix normalization!
     sn_raw = fem_raw.get("source_nsets") if isinstance(fem_raw.get("source_nsets"), dict) else {}
-    sn_a = str(sn_raw.get("nset_a") or "").strip()
-    sn_b = str(sn_raw.get("nset_b") or "").strip()
-    sn_method = str(sn_raw.get("method") or "").strip()
-    sn_dir = _norm_clearance_direction(sn_raw.get("direction")) if sn_method == "directional" else ""
+    sn_a = sn_raw.get("nset_a") if isinstance(sn_raw.get("nset_a"), str) else ""
+    sn_b = sn_raw.get("nset_b") if isinstance(sn_raw.get("nset_b"), str) else ""
+    sn_method = sn_raw.get("method") if isinstance(sn_raw.get("method"), str) else ""
+    sn_dir = sn_raw.get("direction") if isinstance(sn_raw.get("direction"), str) else ""
 
     fem_rec = {
         "clearanceId": str(fem_raw.get("clearance_id") or ""),
@@ -1717,6 +1764,7 @@ def _extract_working_clearance_record(
         "sourceNsetB": sn_b,
         "sourceMethod": sn_method,
         "sourceDirection": sn_dir,
+        "liveDgVerified": False,
         "liveDgUm": 0,
         "dgThermalUm": _strict_int(fem_raw["dg_thermal_um"], f"{fem_path.name}.dg_thermal_um"),
         "dgMechUm": _strict_int(fem_raw["dg_mech_um"], f"{fem_path.name}.dg_mech_um"),
@@ -1959,12 +2007,10 @@ def audit_project(
         rec, prov = _extract_working_clearance_record(wc_spec, base_dir=base_dir)
         cad_sub = rec["cad"]
         fem_sub = rec["fem"]
-        # E1 + Q6 (P0): When CAD witness claims `measured_cad`, independently re-measure exact 3D B-Rep
-        # clearance between `groupA` and `groupB` directly on the live STEP file!
-        # NEVER read external `--cache-dir` files on disk (`cache_dir=None`, Q6).
+        # E1 + Q6 + R3-07 (P0): Whenever a live STEP and concrete `(groupA, groupB)` exist, ALWAYS run
+        # independent 3D B-Rep OCCT re-measurement (no disk cache!) regardless of `provenance.g_cad_min_um`!
         if (
             cad_sub.get("envelopeValid") is True
-            and cad_sub.get("provGCad") == "measuredCad"
             and cad_sub.get("cadSha256", "").lower() == step_report["sha256"].lower()
             and cad_sub.get("groupA")
             and cad_sub.get("groupB")
@@ -1984,19 +2030,18 @@ def audit_project(
             ):
                 cad_sub["envelopeValid"] = False
                 prov["cadEnvelopeValid"] = False
-        # E2 + F3 + Q1 + Q7 (P0): Every SolverRun bound to a workingClearance MUST come from a verified raw solver
-        # bundle with explicit step header (NOT a standalone pre-extracted JSON!), match `unit_system` when present,
-        # AND for `computed_solver` clearances independently re-extract `live_dg_um` from the bound raw solver file
-        # using Charter's pinned `(nsetA, nsetB, closureMode, direction)` and enforce `dg_thermal + dg_mech >= live_dg_um`!
+        # E2 + F3 + Q1 + Q7 + R3-06 + R3-09 + R3-12 (P0):
+        # Obligatory live closure re-extraction is dictated strictly by the frozen Charter binding (`solverRunId`),
+        # NEVER disabled by changing `provenance` labels in the FEM JSON report!
         cid_k = str(rec["clearanceId"])
         fem_us = prov.get("femUnitSystem")
-        uses_solver = (
-            fem_sub.get("provDgThermal") == "computedSolver"
-            or fem_sub.get("provDgMech") == "computedSolver"
-        )
         for req in wc_bound_reqs.get(cid_k, []):
             srid = str(req.get("solverRunId") or "")
             if not srid:
+                fem_sub["envelopeValid"] = False
+                fem_sub["liveDgVerified"] = False
+                prov["femEnvelopeValid"] = False
+                prov["femLiveClosureError"] = "missing_charter_solverRunId"
                 continue
             br = run_by_id.get(srid)
             brp = run_prov_by_id.get(srid)
@@ -2010,39 +2055,51 @@ def audit_project(
                 fem_sub["envelopeValid"] = False
                 prov["femEnvelopeValid"] = False
                 prov["femUnitMismatch"] = f"fem={fem_us},run={br['unitSystem']}"
-            if uses_solver:
-                exp_na = str(req.get("nsetA") or "").strip()
-                exp_nb = str(req.get("nsetB") or "").strip()
-                exp_cm = str(req.get("closureMode") or "").strip()
-                exp_dir = _norm_clearance_direction(req.get("direction")) if exp_cm == "directional" else ""
-                if not exp_na or not exp_nb or not exp_cm or (exp_cm == "directional" and not exp_dir):
-                    fem_sub["envelopeValid"] = False
-                    prov["femEnvelopeValid"] = False
-                    prov["femLiveClosureError"] = "missing_charter_nset_orientation"
-                else:
-                    try:
-                        _, live_ceil_um, live_ln = extract_solver_clearance_closure_strict(
-                            Path(brp["path"]),
-                            solver=str(br["solver"]),
-                            nset_a=exp_na,
-                            nset_b=exp_nb,
-                            length_to_um=UNIT_SCALES[br["unitSystem"]]["length_to_um"],
-                            closure_mode=exp_cm,
-                            direction=exp_dir or None,
-                        )
-                        fem_sub["liveDgUm"] = max(int(fem_sub.get("liveDgUm", 0)), int(live_ceil_um))
-                        prov["liveDgUm"] = fem_sub["liveDgUm"]
-                        prov["liveDgLine"] = live_ln
-                        if int(fem_sub["dgThermalUm"]) + int(fem_sub["dgMechUm"]) < int(fem_sub["liveDgUm"]):
-                            fem_sub["envelopeValid"] = False
-                            prov["femEnvelopeValid"] = False
-                            prov["femLiveClosureError"] = (
-                                f"claimed_dg_below_live({fem_sub['dgThermalUm']}+{fem_sub['dgMechUm']}<{fem_sub['liveDgUm']})"
-                            )
-                    except ValueError as exc:
+            exp_na = req.get("nsetA") if isinstance(req.get("nsetA"), str) else ""
+            exp_nb = req.get("nsetB") if isinstance(req.get("nsetB"), str) else ""
+            exp_cm = req.get("closureMode") if isinstance(req.get("closureMode"), str) else ""
+            exp_dir = req.get("direction") if isinstance(req.get("direction"), str) else ""
+            orient_valid = (
+                bool(exp_na) and exp_na == exp_na.strip()
+                and bool(exp_nb) and exp_nb == exp_nb.strip()
+                and exp_na != exp_nb
+                and exp_cm in _SOURCE_NSETS_METHODS
+                and (
+                    (_is_valid_canonical_direction(exp_dir) if exp_cm == "directional" else exp_dir == "")
+                )
+            )
+            if not orient_valid:
+                fem_sub["envelopeValid"] = False
+                fem_sub["liveDgVerified"] = False
+                prov["femEnvelopeValid"] = False
+                prov["femLiveClosureError"] = "invalid_or_missing_charter_nset_orientation"
+            else:
+                try:
+                    _, live_ceil_um, live_ln = extract_solver_clearance_closure_strict(
+                        Path(brp["path"]),
+                        solver=str(br["solver"]),
+                        nset_a=exp_na,
+                        nset_b=exp_nb,
+                        length_to_um=UNIT_SCALES[br["unitSystem"]]["length_to_um"],
+                        closure_mode=exp_cm,
+                        direction=exp_dir or None,
+                    )
+                    fem_sub["liveDgUm"] = max(int(fem_sub.get("liveDgUm", 0)), int(live_ceil_um))
+                    fem_sub["liveDgVerified"] = True
+                    prov["liveDgUm"] = fem_sub["liveDgUm"]
+                    prov["liveDgVerified"] = True
+                    prov["liveDgLine"] = live_ln
+                    if int(fem_sub["dgThermalUm"]) + int(fem_sub["dgMechUm"]) < int(fem_sub["liveDgUm"]):
                         fem_sub["envelopeValid"] = False
                         prov["femEnvelopeValid"] = False
-                        prov["femLiveClosureError"] = str(exc)
+                        prov["femLiveClosureError"] = (
+                            f"claimed_dg_below_live({fem_sub['dgThermalUm']}+{fem_sub['dgMechUm']}<{fem_sub['liveDgUm']})"
+                        )
+                except ValueError as exc:
+                    fem_sub["envelopeValid"] = False
+                    fem_sub["liveDgVerified"] = False
+                    prov["femEnvelopeValid"] = False
+                    prov["femLiveClosureError"] = str(exc)
         wcs.append(rec)
         wc_prov.append(prov)
 

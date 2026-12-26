@@ -3100,7 +3100,13 @@ def test_rt38_triad11_holes_1_2_3_and_solver_binding(tmp_path):
                 encoding="utf-8",
             )
         elif kind == "static_only":
-            inp.write_text("*HEADING\nStatic only\n*STEP\n*STATIC\n*CLOAD\n1, 1, 100.\n*END STEP\n", encoding="utf-8")
+            inp.write_text(
+                "*HEADING\nStatic only\n"
+                "*NSET, NSET=SHIELD_OUTER\n6\n"
+                "*NSET, NSET=VESSEL_INNER\n15\n"
+                "*STEP\n*STATIC\n*CLOAD\n1, 1, 100.\n*END STEP\n",
+                encoding="utf-8",
+            )
             dat.write_text(
                 "\n                        S T E P       1\n\n"
                 "                                INCREMENT     1\n\n"
@@ -4145,3 +4151,363 @@ def test_rt40_astra_triad11_round2_all(tmp_path: Path):
             expected_check_type="working_clearance_fem",
         )
         assert ok_q1 is False, bad_sn_q1
+
+
+def test_rt41_astra_triad11_round3_all(tmp_path: Path):
+    """Direct red-team regressions for ALL Astra Triad 1.1 Round-3 findings (R3-01, R3-02, R3-06..R3-14)."""
+    import shutil
+    from bridge.python_gate import check_package_outcome
+    from engcert.fem_extractor import detect_analysis_kind_details, extract_solver_run
+    from engcert.pipeline import audit_project, verify_package
+    from engcert.step_extractor import sha256_file
+
+    cryo = ROOT / "examples" / "triad_cryo_shield_demo"
+    fem_dir = cryo / "fem"
+    rev_b_step = cryo / "cad" / "cryo_shield_rev_b.step"
+    rev_a_step = cryo / "cad" / "cryo_shield_rev_a.step"
+    rev_b_sha = sha256_file(rev_b_step)
+    rev_a_sha = sha256_file(rev_a_step)
+    fine_dat = fem_dir / "thermo_fine.dat"
+    med_dat = fem_dir / "thermo_med.dat"
+    coarse_dat = fem_dir / "thermo_coarse.dat"
+    fine_sha = sha256_file(fine_dat)
+
+    base_ch = json.loads((cryo / "charter.json").read_text(encoding="utf-8"))
+    base_cad_b = {
+        "schema": "working_clearance_cad.v1",
+        "clearance_id": "shield_s1_to_vessel_radial",
+        "cad_sha256": rev_b_sha,
+        "measurement_source": "step_occt",
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
+        "g_cad_min_um": 2999,
+        "dg_mfg_um": 350,
+        "dg_asm_um": 250,
+        "provenance": {
+            "g_cad_min_um": "measured_cad",
+            "dg_mfg_um": "extracted_drawing",
+            "dg_asm_um": "confirmed_engineer",
+        },
+        "status": "PASS",
+        "triad_envelope": {
+            "schema": "triad_envelope.v1",
+            "tool": "mechdfx",
+            "tool_version": "0.6.0",
+            "check_type": "working_clearance_cad",
+            "revision": "Rev B",
+            "cad_sha256": rev_b_sha,
+            "input_sha256": rev_b_sha,
+            "modes_checked": ["cryo_4K_70K"],
+            "checked_items": ["g_cad_min_um", "dg_mfg_um", "dg_asm_um", "part_pair_binding"],
+            "skipped_checks": [],
+            "open_limitations": [],
+            "status": "PASS",
+        },
+    }
+    base_fem_b = {
+        "schema": "working_clearance_fem.v1",
+        "clearance_id": "shield_s1_to_vessel_radial",
+        "cad_sha256": rev_b_sha,
+        "solver_sha256": fine_sha,
+        "mode": "cryo_4K_70K",
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
+        "analysis_kind": "thermo_mechanical",
+        "dg_thermal_um": 485,
+        "dg_mech_um": 0,
+        "u_num_um": 3,
+        "uncertainty_kind": "gci_bound",
+        "unit_system": "SI-m",
+        "source_nsets": {
+            "nset_a": "SHIELD_OUTER",
+            "nset_b": "VESSEL_INNER",
+            "method": "directional",
+            "direction": "+x",
+        },
+        "provenance": {
+            "dg_thermal_um": "computed_solver",
+            "dg_mech_um": "computed_solver",
+            "u_num_um": "computed_solver",
+        },
+        "status": "QUALIFIED",
+        "triad_envelope": {
+            "schema": "triad_envelope.v1",
+            "tool": "femis",
+            "tool_version": "1.5.0",
+            "check_type": "working_clearance_fem",
+            "revision": "Rev B",
+            "cad_sha256": rev_b_sha,
+            "input_sha256": fine_sha,
+            "modes_checked": ["cryo_4K_70K"],
+            "checked_items": [
+                "clearance_penalties_nonnegative",
+                "uncertainty_kind_valid",
+                "hash_binding",
+                "part_pair_declared",
+                "provenance_non_agent_assumption",
+                "load_drift_not_contaminated",
+                "gci_positive_bound",
+                "analysis_kind_valid",
+                "vv_qualification_declared",
+            ],
+            "skipped_checks": [],
+            "open_limitations": [],
+            "status": "QUALIFIED",
+        },
+    }
+    base_mf_b = {
+        "revision": "Rev B",
+        "geometry": {"stepPath": str(rev_b_step)},
+        "runs": [
+            {
+                "runId": "thermo_fine",
+                "mode": "cryo_4K_70K",
+                "unitSystem": "SI_m_kg_s",
+                "path": str(fine_dat),
+                "meshManifestPath": str(fem_dir / "thermo_fine_mesh_manifest_rev_b.json"),
+            }
+        ],
+        "gciStudies": [
+            {
+                "studyId": "cryo_disp_gci",
+                "mode": "cryo_4K_70K",
+                "qoiKey": "clearance_closure_x_um:SHIELD_OUTER:VESSEL_INNER",
+                "unitSystem": "SI_m_kg_s",
+                "formalOrder": 2.0,
+                "hValuesMm": [1.0, 2.0, 4.0],
+                "finePath": str(fine_dat),
+                "medPath": str(med_dat),
+                "coarsePath": str(coarse_dat),
+                "meshManifestPath": str(fem_dir / "thermo_fine_mesh_manifest_rev_b.json"),
+                "medMeshManifestPath": str(fem_dir / "thermo_med_mesh_manifest_rev_b.json"),
+                "coarseMeshManifestPath": str(fem_dir / "thermo_coarse_mesh_manifest_rev_b.json"),
+            }
+        ],
+        "rkdPackages": [],
+        "artifacts": [],
+        "externalChecks": [],
+        "workingClearances": [],
+    }
+
+    def _run_case(
+        tag: str,
+        *,
+        ch_d: dict | None = None,
+        mf_d: dict | None = None,
+        cad_d: dict | None = None,
+        fem_d: dict | None = None,
+        want: str,
+    ) -> tuple[dict, dict]:
+        d = tmp_path / tag
+        d.mkdir(parents=True, exist_ok=True)
+        ch_u = copy.deepcopy(base_ch if ch_d is None else ch_d)
+        mf_u = copy.deepcopy(base_mf_b if mf_d is None else mf_d)
+        cad_u = copy.deepcopy(base_cad_b if cad_d is None else cad_d)
+        fem_u = copy.deepcopy(base_fem_b if fem_d is None else fem_d)
+        cp, cadp, femp, mp, ep = d / "c.json", d / "a.json", d / "b.json", d / "m.json", d / "ev.json"
+        cp.write_text(json.dumps(ch_u), encoding="utf-8")
+        cadp.write_text(json.dumps(cad_u), encoding="utf-8")
+        femp.write_text(json.dumps(fem_u), encoding="utf-8")
+        mf_u["workingClearances"] = [
+            {"clearanceId": "shield_s1_to_vessel_radial", "cadReportPath": str(cadp), "femReportPath": str(femp)}
+        ]
+        mp.write_text(json.dumps(mf_u), encoding="utf-8")
+        rep_a = audit_project(cp, mp, out_evidence=ep, cache_dir=tmp_path / "cache")
+        pkg = json.loads(ep.read_text(encoding="utf-8"))["evidence"]
+        rep_v = verify_package(ch_u, pkg, charter_sha256=sha256_file(cp))
+        py_out = check_package_outcome(ch_u, pkg)[0]
+        assert rep_a["outcome"] == rep_v["outcome"] == py_out == want, (
+            tag, rep_a["outcome"], rep_v["outcome"], py_out, rep_a["open_obligations"]
+        )
+        return rep_a, pkg
+
+    _, base_pkg = _run_case("r3_control", want="PROVED")
+
+    # --- R3-01 & R3-02: C1 (datTime, staTime, dropNode, repeatNode, foreignNode, truncatedBlock, badSta) ---
+    for tag in ("datTime", "staTime", "dropNode", "repeatNode", "foreignNode", "truncatedBlock", "badSta"):
+        sub = tmp_path / f"c1_{tag}"
+        sub.mkdir()
+        d_m = sub / "med.dat"
+        t = med_dat.read_text(encoding="utf-8")
+        if tag == "datTime":
+            t = t.replace("0.1000000E+01", "0.1000000E+00")
+        elif tag == "dropNode":
+            t = "".join(ln for ln in t.splitlines(True) if not ln.strip().startswith("248 "))
+        elif tag == "repeatNode":
+            t = t.replace("       248 ", "       245 ")
+        elif tag == "foreignNode":
+            t = t.replace("       248 ", "    999999 ")
+        elif tag == "truncatedBlock":
+            t = t[: t.index("       507 ")]
+        d_m.write_text(t, encoding="utf-8")
+        for suf in (".inp", ".sta", ".log"):
+            shutil.copy(med_dat.with_suffix(suf), d_m.with_suffix(suf))
+        if tag == "staTime":
+            st_p = d_m.with_suffix(".sta")
+            st_p.write_text(st_p.read_text(encoding="utf-8").replace("0.100000E+01", "0.200000E+01"), encoding="utf-8")
+        elif tag == "badSta":
+            d_m.with_suffix(".sta").write_text("SUMMARY OF JOB INFORMATION\n  1 1 BROKEN\n", encoding="utf-8")
+        mm_m = sub / "med_mm.json"
+        mm_m.write_text(
+            json.dumps({"step_sha256": rev_b_sha, "inp_sha256": sha256_file(d_m.with_suffix(".inp")), "dat_sha256": sha256_file(d_m)}),
+            encoding="utf-8",
+        )
+        mf_c1 = copy.deepcopy(base_mf_b)
+        mf_c1["gciStudies"][0]["medPath"] = str(d_m)
+        mf_c1["gciStudies"][0]["medMeshManifestPath"] = str(mm_m)
+        _run_case(f"r3_c1_{tag}", mf_d=mf_c1, want="REFUTED")
+
+    # --- R3-06: C2 (prov_engineer & prov_untyped MUST NOT bypass live closure re-extraction!) ---
+    ch_2200 = copy.deepcopy(base_ch)
+    ch_2200["requirements"][-1]["gReqUm"] = 2200
+    ch_2200["triadRequirements"][0]["criterion"]["limit"] = 2200.0
+
+    fem_eng = copy.deepcopy(base_fem_b)
+    fem_eng["dg_thermal_um"] = 0
+    fem_eng["provenance"]["dg_thermal_um"] = "confirmed_engineer"
+    fem_eng["provenance"]["dg_mech_um"] = "confirmed_engineer"
+    _run_case("r3_06_prov_engineer", ch_d=ch_2200, fem_d=fem_eng, want="REFUTED")
+
+    ch_untyped = copy.deepcopy(ch_2200)
+    for k in ("nsetA", "nsetB", "closureMode", "direction"):
+        ch_untyped["requirements"][-1].pop(k, None)
+    fem_untyped = copy.deepcopy(fem_eng)
+    fem_untyped.pop("source_nsets", None)
+    _run_case("r3_06_prov_untyped", ch_d=ch_untyped, fem_d=fem_untyped, want="REFUTED")
+
+    # --- R3-07: C9 (cadConfirmed, cadSolver, cadManual claiming 7499 um on Rev A where live OCCT=1499 -> REFUTED!) ---
+    mf_reva = copy.deepcopy(base_mf_b)
+    mf_reva["geometry"]["stepPath"] = str(rev_a_step)
+    mf_reva["runs"][0]["meshManifestPath"] = str(fem_dir / "thermo_fine_mesh_manifest_rev_a.json")
+    mf_reva["gciStudies"][0]["meshManifestPath"] = str(fem_dir / "thermo_fine_mesh_manifest_rev_a.json")
+    mf_reva["gciStudies"][0]["medMeshManifestPath"] = str(fem_dir / "thermo_med_mesh_manifest_rev_a.json")
+    mf_reva["gciStudies"][0]["coarseMeshManifestPath"] = str(fem_dir / "thermo_coarse_mesh_manifest_rev_a.json")
+    fem_reva = copy.deepcopy(base_fem_b)
+    fem_reva["cad_sha256"] = rev_a_sha
+    fem_reva["triad_envelope"]["cad_sha256"] = rev_a_sha
+    fem_reva["triad_envelope"]["revision"] = "Rev A"
+    for tag_c9, msrc, gprov in (
+        ("cadConfirmed", "step_occt", "confirmed_engineer"),
+        ("cadSolver", "step_occt", "computed_solver"),
+        ("cadManual", "manual", "confirmed_engineer"),
+    ):
+        cad_c9 = copy.deepcopy(base_cad_b)
+        cad_c9["cad_sha256"] = rev_a_sha
+        cad_c9["triad_envelope"]["cad_sha256"] = rev_a_sha
+        cad_c9["triad_envelope"]["input_sha256"] = rev_a_sha
+        cad_c9["triad_envelope"]["revision"] = "Rev A"
+        cad_c9["measurement_source"] = msrc
+        cad_c9["g_cad_min_um"] = 7499
+        cad_c9["provenance"]["g_cad_min_um"] = gprov
+        _run_case(f"r3_07_{tag_c9}", mf_d=mf_reva, cad_d=cad_c9, fem_d=fem_reva, want="REFUTED")
+
+    # --- R3-08 & R3-09: C3 (gciCeil=2, liveMissing, liveZero) ---
+    ch_1912 = copy.deepcopy(base_ch)
+    ch_1912["requirements"][-1]["gReqUm"] = 1912
+    ch_1912["triadRequirements"][0]["criterion"]["limit"] = 1912.0
+    pkg_gci2 = copy.deepcopy(base_pkg)
+    pkg_gci2["gci"][0]["gciFineAbsUmCeil"] = 2
+    pkg_gci2["workingClearances"][0]["fem"]["uNumUm"] = 2
+    assert verify_package(ch_1912, pkg_gci2)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_1912, pkg_gci2)[0] == "REFUTED"
+
+    pkg_live_missing = copy.deepcopy(base_pkg)
+    pkg_live_missing["workingClearances"][0]["fem"]["dgThermalUm"] = 0
+    pkg_live_missing["workingClearances"][0]["fem"].pop("liveDgUm")
+    assert check_package_outcome(ch_2200, pkg_live_missing)[0] == "REFUTED"
+    with pytest.raises(ValueError, match="liveDgUm"):
+        verify_package(ch_2200, pkg_live_missing)
+
+    pkg_live_zero = copy.deepcopy(base_pkg)
+    pkg_live_zero["workingClearances"][0]["fem"]["dgThermalUm"] = 0
+    pkg_live_zero["workingClearances"][0]["fem"]["liveDgUm"] = 0
+    assert verify_package(ch_2200, pkg_live_zero)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_2200, pkg_live_zero)[0] == "REFUTED"
+
+    # --- R3-10: C4 MAPDL PSTRES ON/OFF + SOLVE chronology state machine ---
+    c4_dir = tmp_path / "c4_mapdl"
+    c4_dir.mkdir()
+    ant = "ANTYPE,STATIC\n"
+    prest = "PSTRES,ON\n"
+    fsum = "LOAD STEP=1 SUBSTEP=1 TIME=1.0\n*GET RFX FROM FSUM ITEM=ITEM FX VALUE= 30.0\n"
+    buck = "ANTYPE,BUCKLE\n"
+    for tag_c4, body, exp_pre in (
+        ("positive", ant + prest + "SOLVE\n" + fsum + buck, True),
+        ("noOn", ant + "SOLVE\n" + fsum + buck, False),
+        ("off", ant + prest + "PSTRES,OFF\nSOLVE\n" + fsum + buck, False),
+        ("tooLate", ant + "SOLVE\n" + fsum + prest + buck, False),
+        ("noPriorStatic", fsum + ant + prest + buck, False),
+        ("afterRF", ant + prest + "SOLVE\n" + buck + fsum, False),
+    ):
+        op = c4_dir / f"{tag_c4}.out"
+        op.write_text(body + "BUCKLING ANALYSIS\n*GET BF1 FROM ACTI ITEM=SET FREQ VALUE= 6.5\nRUN COMPLETED\n", encoding="utf-8")
+        pr = c4_dir / f"{tag_c4}_prov.json"
+        pr.write_text(json.dumps({"solver_sha256": sha256_file(op), "step_sha256": rev_b_sha}), encoding="utf-8")
+        rr, _ = extract_solver_run(
+            {"runId": f"r_{tag_c4}", "mode": "cryo_4K_70K", "unitSystem": "SI_m_kg_s", "path": str(op), "provenanceManifestPath": str(pr)},
+            base_dir=c4_dir,
+        )
+        assert rr["analysisKind"] == "buckling" and rr["hasPrestressedStaticStep"] is exp_pre, (tag_c4, rr)
+
+    # --- R3-11: C10 strict int type checking in Python oracle (no int() coercion, no TypeError!) ---
+    for field_k, bad_vals in (("liveDgUm", ["485", 485.5, False, None]), ("gciFineAbsUmCeil", ["3", 3.5, False, None])):
+        for bad_v in bad_vals:
+            pkg_c10 = copy.deepcopy(base_pkg)
+            target = pkg_c10["workingClearances"][0]["fem"] if field_k == "liveDgUm" else pkg_c10["gci"][0]
+            target[field_k] = bad_v
+            assert check_package_outcome(base_ch, pkg_c10)[0] == "REFUTED", (field_k, bad_v)
+            with pytest.raises((ValueError, TypeError)):
+                verify_package(base_ch, pkg_c10)
+
+    # --- R3-12 & R3-13: direction="x", nonUnit "6,8,0", typoDir/badMethod/blank -> REFUTED; unit-normal flip -> PROVED ---
+    fem_dir_x = copy.deepcopy(base_fem_b)
+    fem_dir_x["source_nsets"]["direction"] = "x"
+    _run_case("r3_12_dir_x", fem_d=fem_dir_x, want="REFUTED")
+
+    ch_iv = copy.deepcopy(base_ch)
+    ch_iv["requirements"] = [r for r in ch_iv["requirements"] if r["type"] != "gciConverged"]
+    ch_iv["requirements"][-1].pop("gciStudyId", None)
+    mf_iv = copy.deepcopy(base_mf_b)
+    mf_iv["gciStudies"] = []
+
+    ch_nonunit = copy.deepcopy(ch_iv)
+    ch_nonunit["requirements"][-1]["direction"] = "6,8,0"
+    fem_nonunit = copy.deepcopy(base_fem_b)
+    fem_nonunit["uncertainty_kind"] = "interval_bound"
+    fem_nonunit["source_nsets"]["direction"] = "6,8,0"
+    _run_case("r3_12_nonunit", ch_d=ch_nonunit, mf_d=mf_iv, fem_d=fem_nonunit, want="REFUTED")
+
+    for bad_tag, ch_mut, fem_mut in (
+        ("typoDir", {"direction": "oops"}, {"sourceDirection": "oops"}),
+        ("badMethod", {"closureMode": "typo", "direction": ""}, {"sourceMethod": "typo", "sourceDirection": ""}),
+        ("blankNset", {}, {"sourceNsetA": " SHIELD_OUTER "}),
+    ):
+        c_b = copy.deepcopy(ch_iv)
+        c_b["requirements"][-1].update(ch_mut)
+        p_b = copy.deepcopy(base_pkg)
+        p_b["gci"] = []
+        p_b["workingClearances"][0]["fem"]["uncertaintyKind"] = "intervalBound"
+        p_b["workingClearances"][0]["fem"].update(fem_mut)
+        assert verify_package(c_b, p_b)["outcome"] == "REFUTED", bad_tag
+        assert check_package_outcome(c_b, p_b)[0] == "REFUTED", bad_tag
+
+    # R3-13: Vector normal 0.6,0.8,0 forward & flipped (-0.6,-0.8,0 with swapped NSETs) -> PROVED; signOnly/swapOnly -> REFUTED
+    ch_vec = copy.deepcopy(ch_iv)
+    ch_vec["requirements"][-1]["direction"] = "0.6,0.8,0"
+    for tag_v, na_v, nb_v, dir_v, exp_v in (
+        ("vec_fwd", "SHIELD_OUTER", "VESSEL_INNER", "0.6,0.8,0", "PROVED"),
+        ("vec_flipped", "VESSEL_INNER", "SHIELD_OUTER", "-0.6,-0.8,0", "PROVED"),
+        ("vec_sign_only", "SHIELD_OUTER", "VESSEL_INNER", "-0.6,-0.8,0", "REFUTED"),
+        ("vec_swap_only", "VESSEL_INNER", "SHIELD_OUTER", "0.6,0.8,0", "REFUTED"),
+    ):
+        fem_v = copy.deepcopy(base_fem_b)
+        fem_v["uncertainty_kind"] = "interval_bound"
+        fem_v["dg_thermal_um"] = 291
+        fem_v["source_nsets"] = {"nset_a": na_v, "nset_b": nb_v, "method": "directional", "direction": dir_v}
+        _run_case(f"r3_13_{tag_v}", ch_d=ch_vec, mf_d=mf_iv, fem_d=fem_v, want=exp_v)
+
+    # --- R3-14: ci.yml ubuntu-24.04 on both jobs and no hardcoded '32' in theorem step name ---
+    ci_txt = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "ubuntu-latest" not in ci_txt
+    assert "all 32 universal theorems" not in ci_txt
+    assert "verify all universal theorems" in ci_txt

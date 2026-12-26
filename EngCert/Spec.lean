@@ -448,13 +448,12 @@ instance (rkds : List RkdEvidence) (bid : String) (ec : ExternalCheckRecord) :
       | cons a rest =>
         cases rest <;> (dsimp only; infer_instance)
 
-/-- Q1: Orientation binding for `workingClearance`:
-    - Any `computed_solver` clearance MUST pin `(expectedNsetA, expectedNsetB, expectedClosureMode)` in Charter.
-    - FEM `source_nsets` MUST match Charter orientation (or simultaneously swap NSETs with inverted direction). -/
+/-- Q1 + R3-06 + R3-12 + R3-13: Orientation binding for `workingClearance`:
+    Charter MUST unconditionally pin valid `(expectedNsetA, expectedNsetB, expectedClosureMode, expectedDirection)`
+    and FEM `source_nsets` MUST strictly match (or simultaneously swap NSETs with inverted axis/unit-normal).
+    Changing FEM JSON provenance labels NEVER bypasses orientation or live solver closure checks! -/
 def WorkingClearanceOrientationBound (wc : WorkingClearanceRecord)
     (expNsetA expNsetB expMethod expDir : String) : Prop :=
-  ((wc.fem.provDgThermal = .computedSolver ∨ wc.fem.provDgMech = .computedSolver) →
-    (expNsetA ≠ "" ∧ expNsetB ≠ "" ∧ expMethod ≠ "")) ∧
   clearanceOrientationMatches
     wc.fem.sourceNsetA wc.fem.sourceNsetB wc.fem.sourceMethod wc.fem.sourceDirection
     expNsetA expNsetB expMethod expDir = true
@@ -463,8 +462,12 @@ instance (wc : WorkingClearanceRecord) (ea eb em ed : String) :
     Decidable (WorkingClearanceOrientationBound wc ea eb em ed) := by
   unfold WorkingClearanceOrientationBound; infer_instance
 
-/-- Q2: Live 3-grid GCI binding for `workingClearance` when `uncertaintyKind = .gciBound`:
-    forbids importing a smaller `gci.py` report from another QoI or tampered `gci_fine_abs`! -/
+/-- Q2 + R3-08 + R3-09: Live 3-grid GCI binding for `workingClearance` when `uncertaintyKind = .gciBound`:
+    - Verifies exact primary `(h1, h2, h3, f1, f2, f3)` lower bound on `gciFineAbsUmCeil` for uniform refinement,
+    - Verifies high-resolution `gciFinePpm` bound `(gciFinePpm - 1) * |f1Scaled| ≤ gciFineAbsUmCeil * 10^9`
+      for all grids (including non-uniform `r21 ≠ r32`),
+    - Verifies `liveDgUm * 1000 ≥ g.f1Scaled - 1` (blocks `liveDgUm = 0` when `f1Scaled > 0`!), and
+    - Enforces `uNumUm ≥ gciFineAbsUmCeil > 0`! -/
 def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : SolverRun)
     (wc : WorkingClearanceRecord) (gciStudyId expNsetA expNsetB expMethod expDir : String) : Prop :=
   if wc.fem.uncertaintyKind ≠ .gciBound then True
@@ -473,6 +476,8 @@ def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : Solver
     match lookupGci p.gci gciStudyId with
     | none   => False
     | some g =>
+        let e21Abs : Nat := Int.natAbs (g.f2Scaled - g.f1Scaled)
+        let e32Abs : Nat := Int.natAbs (g.f3Scaled - g.f2Scaled)
         g.mode = mode ∧
         g.unitSystem = run.unitSystem ∧
         g.fineBundleSha256 = run.bundleSha256 ∧
@@ -482,11 +487,18 @@ def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : Solver
         g.h3Um * 1000 ≥ 1300 * g.h2Um ∧
         g.f1Scaled ≠ 0 ∧
         (g.f2Scaled - g.f1Scaled) * (g.f3Scaled - g.f2Scaled) > 0 ∧
-        (g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um →
-          Int.natAbs (g.f2Scaled - g.f1Scaled) < Int.natAbs (g.f3Scaled - g.f2Scaled)) ∧
+        (g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um → e21Abs < e32Abs) ∧
         g.status = .pass ∧
         g.gciFineAbsUmCeil > 0 ∧
-        (g.gciFinePermille - 1) * Int.natAbs g.f1Scaled ≤ g.gciFineAbsUmCeil * 1000000 ∧
+        g.gciFinePpm > 0 ∧
+        g.gciFinePpm ≤ g.gciFinePermille * 1000 ∧
+        (g.gciFinePermille - 1) * 1000 < g.gciFinePpm ∧
+        (g.gciFinePpm - 1) * Int.natAbs g.f1Scaled ≤ g.gciFineAbsUmCeil * 1000000000 ∧
+        (g.h2Um * g.h2Um = g.h1Um * g.h3Um → e32Abs > e21Abs →
+          let e21Lo := e21Abs - 2
+          let denomHi := (e32Abs - e21Abs) + 4
+          125 * e21Lo * e21Lo ≤ g.gciFineAbsUmCeil * 100000 * denomHi) ∧
+        wc.fem.liveDgUm * 1000 ≥ g.f1Scaled - 1 ∧
         wc.fem.uNumUm ≥ Int.ofNat g.gciFineAbsUmCeil
 
 instance (p : EvidencePackage) (mode : String) (run : SolverRun) (wc : WorkingClearanceRecord)
@@ -1207,7 +1219,7 @@ theorem qualified_working_clearance_gci_and_orientation_sound (c : Charter) (p :
       rw [hwc, hrun] at hsat
       rcases hsat with ⟨hSound, _, _, _, _, hOrient, hGci⟩
       have hLive : wc.fem.dgThermalUm + wc.fem.dgMechUm ≥ wc.fem.liveDgUm :=
-        hSound.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hSound.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
       refine ⟨wc, run, rfl, rfl, hLive, hOrient, ?_⟩
       intro hKind
       unfold WorkingClearanceGciBound at hGci
@@ -1218,7 +1230,7 @@ theorem qualified_working_clearance_gci_and_orientation_sound (c : Charter) (p :
       | none => rw [hg] at hMatch; exact False.elim hMatch
       | some g =>
         rw [hg] at hMatch
-        rcases hMatch with ⟨_, _, hFineSha, hQoi, _, _, _, _, _, _, hPass, hPos, _, hBound⟩
+        rcases hMatch with ⟨_, _, hFineSha, hQoi, _, _, _, _, _, _, hPass, hPos, _, _, _, _, _, _, hBound⟩
         exact ⟨g, rfl, hFineSha, hQoi, hPass, hPos, hBound⟩
 
 /-- Triad 1.1 §2.2 anti-modal-swap theorem for thermal bounds:
