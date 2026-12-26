@@ -26,6 +26,7 @@ open EngCert.Core
 structure MetricValue where
   key   : String
   value : Int
+  hiVal : Int := value  -- exact upper integer enclosure (hiVal ≥ value); equals `value` for exact integers
   deriving Repr, DecidableEq
 
 /-- Category of a required operating/verification mode frozen in the Charter. -/
@@ -223,6 +224,17 @@ def lookupMetric (ms : List MetricValue) (k : String) : Option Int :=
   | some m => some m.value
   | none   => none
 
+/-- Exact integer enclosure `[lo, hi]` for a metric (`lo ≤ hi`, fails closed to `none` if inverted). -/
+def lookupMetricBounds (ms : List MetricValue) (k : String) : Option (Int × Int) :=
+  match ms.find? (fun m => m.key == k) with
+  | some m => if m.value ≤ m.hiVal then some (m.value, m.hiVal) else none
+  | none   => none
+
+private def fmtMetricBounds (ms : List MetricValue) (k : String) : String :=
+  match lookupMetricBounds ms k with
+  | none          => "none"
+  | some (lo, hi) => if lo == hi then s!"some {lo}" else s!"some [{lo}, {hi}]"
+
 def lookupInterval (ims : List IntervalMeasurement) (k : String) : Option IntervalMeasurement :=
   ims.find? (fun m => m.metric == k)
 
@@ -406,25 +418,27 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some r =>
           r.mode = mode ∧
-          match lookupMetric r.metrics metric with
-          | none     => False
-          | some val => absOrRelWithin val target absTol relTol
+          match lookupMetricBounds r.metrics metric with
+          | none          => False
+          | some (lo, hi) =>
+              absOrRelWithin lo target absTol relTol ∧
+              absOrRelWithin hi target absTol relTol
   | .runLowerBound _ mode runId metric minVal =>
       match lookupRun p.runs runId with
       | none   => False
       | some r =>
           r.mode = mode ∧
-          match lookupMetric r.metrics metric with
-          | none     => False
-          | some val => val ≥ minVal
+          match lookupMetricBounds r.metrics metric with
+          | none         => False
+          | some (lo, _) => lo ≥ minVal
   | .runUpperBound _ mode runId metric maxVal =>
       match lookupRun p.runs runId with
       | none   => False
       | some r =>
           r.mode = mode ∧
-          match lookupMetric r.metrics metric with
-          | none     => False
-          | some val => val ≤ maxVal
+          match lookupMetricBounds r.metrics metric with
+          | none         => False
+          | some (_, hi) => hi ≤ maxVal
   | .runUnitSystem _ mode runId expectedUnits =>
       match lookupRun p.runs runId with
       | none   => False
@@ -434,9 +448,11 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       match lookupRun p.runs runId, resolvePartVolumes p.cad parts with
       | some r, some resolved =>
           r.mode = mode ∧
-          match lookupMetric r.metrics "mesh_mass_g" with
-          | none     => False
-          | some val => multiMaterialMassParity val resolved tol
+          match lookupMetricBounds r.metrics "mesh_mass_g" with
+          | none          => False
+          | some (lo, hi) =>
+              multiMaterialMassParity lo resolved tol ∧
+              multiMaterialMassParity hi resolved tol
       | _, _ => False
   | .crossSolver _ mode runA runB metric absTol relTol =>
       runA ≠ runB ∧
@@ -446,9 +462,12 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           rB.mode = mode ∧
           rA.solver ≠ rB.solver ∧
           rA.bundleSha256 ≠ rB.bundleSha256 ∧
-          match lookupMetric rA.metrics metric, lookupMetric rB.metrics metric with
-          | some vA, some vB =>
-              absOrRelWithin vA vB absTol relTol ∧ absOrRelWithin vB vA absTol relTol
+          match lookupMetricBounds rA.metrics metric, lookupMetricBounds rB.metrics metric with
+          | some (loA, hiA), some (loB, hiB) =>
+              absOrRelWithin loA loB absTol relTol ∧ absOrRelWithin loB loA absTol relTol ∧
+              absOrRelWithin loA hiB absTol relTol ∧ absOrRelWithin hiB loA absTol relTol ∧
+              absOrRelWithin hiA loB absTol relTol ∧ absOrRelWithin loB hiA absTol relTol ∧
+              absOrRelWithin hiA hiB absTol relTol ∧ absOrRelWithin hiB hiA absTol relTol
           | _, _ => False
       | _, _ => False
   | .gciConverged _ mode studyId targetRunId qoiKey formalOrderMilli maxGci allowMarginal =>
@@ -489,13 +508,13 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none    => False
       | some wc => WorkingClearanceSound p.cad.cadHash wc mode gReqUm allowedKinds
   | .cadLowerBound _ metric minVal =>
-      match lookupMetric p.cad.measurements metric with
-      | none     => False
-      | some val => val ≥ minVal
+      match lookupMetricBounds p.cad.measurements metric with
+      | none         => False
+      | some (lo, _) => lo ≥ minVal
   | .cadUpperBound _ metric maxVal =>
-      match lookupMetric p.cad.measurements metric with
-      | none     => False
-      | some val => val ≤ maxVal
+      match lookupMetricBounds p.cad.measurements metric with
+      | none         => False
+      | some (_, hi) => hi ≤ maxVal
   | .rkdPackage _ _ pkgId rc =>
       match lookupRkd p.rkdPackages pkgId with
       | none     => False
@@ -505,9 +524,9 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | none   => False
       | some a =>
           a.mode = mode ∧
-          match lookupMetric a.metrics metric with
-          | none     => False
-          | some val => minVal ≤ val ∧ val ≤ maxVal
+          match lookupMetricBounds a.metrics metric with
+          | none          => False
+          | some (lo, hi) => minVal ≤ lo ∧ hi ≤ maxVal
   | .externalCheckPassed _ mode checkId expectedOwner expectedScope allowWarn reqItems allowedSkipped boundRkdId =>
       match lookupExternalCheck p.externalChecks checkId with
       | none    => False
@@ -527,17 +546,17 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       dsimp only [RequirementSatisfied]
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
-      | some r => dsimp only; cases lookupMetric r.metrics metric <;> (dsimp only; infer_instance)
+      | some r => dsimp only; cases lookupMetricBounds r.metrics metric <;> (dsimp only; infer_instance)
   | runLowerBound _ _ runId metric _ =>
       dsimp only [RequirementSatisfied]
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
-      | some r => dsimp only; cases lookupMetric r.metrics metric <;> (dsimp only; infer_instance)
+      | some r => dsimp only; cases lookupMetricBounds r.metrics metric <;> (dsimp only; infer_instance)
   | runUpperBound _ _ runId metric _ =>
       dsimp only [RequirementSatisfied]
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
-      | some r => dsimp only; cases lookupMetric r.metrics metric <;> (dsimp only; infer_instance)
+      | some r => dsimp only; cases lookupMetricBounds r.metrics metric <;> (dsimp only; infer_instance)
   | runUnitSystem _ _ runId _ =>
       dsimp only [RequirementSatisfied]
       cases lookupRun p.runs runId <;> (dsimp only; infer_instance)
@@ -548,7 +567,7 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       | some r =>
           cases resolvePartVolumes p.cad parts with
           | none => dsimp only; infer_instance
-          | some _ => dsimp only; cases lookupMetric r.metrics "mesh_mass_g" <;> (dsimp only; infer_instance)
+          | some _ => dsimp only; cases lookupMetricBounds r.metrics "mesh_mass_g" <;> (dsimp only; infer_instance)
   | crossSolver _ _ runA runB metric _ _ =>
       dsimp only [RequirementSatisfied]
       cases lookupRun p.runs runA with
@@ -558,9 +577,9 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
           | none => dsimp only; infer_instance
           | some rB =>
               dsimp only
-              cases lookupMetric rA.metrics metric with
+              cases lookupMetricBounds rA.metrics metric with
               | none => dsimp only; infer_instance
-              | some _ => cases lookupMetric rB.metrics metric <;> (dsimp only; infer_instance)
+              | some _ => cases lookupMetricBounds rB.metrics metric <;> (dsimp only; infer_instance)
   | gciConverged _ _ studyId targetRunId _ _ _ _ =>
       dsimp only [RequirementSatisfied]
       cases lookupGci p.gci studyId with
@@ -581,10 +600,10 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       cases lookupWorkingClearance p.workingClearances cid <;> (dsimp only; infer_instance)
   | cadLowerBound _ metric _ =>
       dsimp only [RequirementSatisfied]
-      cases lookupMetric p.cad.measurements metric <;> (dsimp only; infer_instance)
+      cases lookupMetricBounds p.cad.measurements metric <;> (dsimp only; infer_instance)
   | cadUpperBound _ metric _ =>
       dsimp only [RequirementSatisfied]
-      cases lookupMetric p.cad.measurements metric <;> (dsimp only; infer_instance)
+      cases lookupMetricBounds p.cad.measurements metric <;> (dsimp only; infer_instance)
   | rkdPackage _ _ pkgId _ =>
       dsimp only [RequirementSatisfied]
       cases lookupRkd p.rkdPackages pkgId <;> (dsimp only; infer_instance)
@@ -592,7 +611,7 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       dsimp only [RequirementSatisfied]
       cases lookupArtifact p.artifacts artId with
       | none => dsimp only; infer_instance
-      | some a => dsimp only; cases lookupMetric a.metrics metric <;> (dsimp only; infer_instance)
+      | some a => dsimp only; cases lookupMetricBounds a.metrics metric <;> (dsimp only; infer_instance)
   | externalCheckPassed _ _ checkId _ _ _ _ _ _ =>
       dsimp only [RequirementSatisfied]
       cases lookupExternalCheck p.externalChecks checkId <;> (dsimp only; infer_instance)
@@ -718,17 +737,17 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
   | .runParity id mode runId metric target absTol relTol =>
       let found := match lookupRun p.runs runId with
         | none => "run_missing"
-        | some r => s!"mode={r.mode}, val={lookupMetric r.metrics metric}"
+        | some r => s!"mode={r.mode}, val={fmtMetricBounds r.metrics metric}"
       s!"[REQ/{id}] runParity({runId}.{metric} vs {target} ±{absTol}/{relTol}‰, mode={mode}): {found}"
   | .runLowerBound id mode runId metric minVal =>
       let found := match lookupRun p.runs runId with
         | none => "run_missing"
-        | some r => s!"mode={r.mode}, val={lookupMetric r.metrics metric}"
+        | some r => s!"mode={r.mode}, val={fmtMetricBounds r.metrics metric}"
       s!"[REQ/{id}] runLowerBound({runId}.{metric} >= {minVal}, mode={mode}): {found}"
   | .runUpperBound id mode runId metric maxVal =>
       let found := match lookupRun p.runs runId with
         | none => "run_missing"
-        | some r => s!"mode={r.mode}, val={lookupMetric r.metrics metric}"
+        | some r => s!"mode={r.mode}, val={fmtMetricBounds r.metrics metric}"
       s!"[REQ/{id}] runUpperBound({runId}.{metric} <= {maxVal}, mode={mode}): {found}"
   | .runUnitSystem id mode runId expectedUnits =>
       let found := match lookupRun p.runs runId with
@@ -798,7 +817,7 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
   | .artifactBound id mode artId metric lo hi =>
       let found := match lookupArtifact p.artifacts artId with
         | none => "artifact_missing"
-        | some a => s!"mode={a.mode}, val={lookupMetric a.metrics metric}"
+        | some a => s!"mode={a.mode}, val={fmtMetricBounds a.metrics metric}"
       s!"[REQ/{id}] artifactBound({artId}.{metric} in [{lo},{hi}], mode={mode}): {found}"
   | .externalCheckPassed id mode checkId expOwner expScope allowWarn reqItems allowedSkipped boundRkdId =>
       let found := match lookupExternalCheck p.externalChecks checkId with

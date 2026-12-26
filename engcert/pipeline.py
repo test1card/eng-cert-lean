@@ -208,7 +208,16 @@ def _lean_mode_spec(m: Any) -> str:
 
 
 def _lean_metrics(ms: list[dict[str, Any]]) -> str:
-    items = [f"{{ key := {_lean_str(str(m['key']))}, value := {_lean_int(m['value'])} }}" for m in ms]
+    items: list[str] = []
+    for m in ms:
+        lo_v = m["value"]
+        hi_v = m.get("hiVal", lo_v)
+        if hi_v != lo_v:
+            items.append(
+                f"{{ key := {_lean_str(str(m['key']))}, value := {_lean_int(lo_v)}, hiVal := {_lean_int(hi_v)} }}"
+            )
+        else:
+            items.append(f"{{ key := {_lean_str(str(m['key']))}, value := {_lean_int(lo_v)} }}")
     return "[" + ", ".join(items) + "]"
 
 
@@ -690,9 +699,11 @@ def verify_package(
     # P1 fix: remove any stale green certificate BEFORE any validation/extraction error can abort!
     if out_cert is not None:
         out_cert.unlink(missing_ok=True)
+    vtreqs: list[dict[str, Any]] = []
     if charter.get("triadRequirements"):
         vtreqs = [validate_triad_requirement(r, idx=i) for i, r in enumerate(charter["triadRequirements"])]
         validate_triad_charter_alignment(vtreqs, list(charter.get("requirements", [])))
+    _validate_charter_artifact_policies(charter, vtreqs)
     assert_no_unconfirmed_requirement_provenance(charter)
 
     env = _env_with_elan()
@@ -930,6 +941,72 @@ def _contains_agent_assumption(obj: Any) -> bool:
     return False
 
 
+_PHYSICAL_METRIC_SUFFIXES = (
+    "_mW", "_W", "_mN", "_N", "_um", "_mm", "_m", "_mK", "_K", "_degC",
+    "_kPa", "_MPa", "_Pa", "_mHz", "_Hz", "_g", "_kg", "_mg", "_mm3",
+    "_milli", "_pct", "_permille",
+)
+
+
+def _is_allowed_bool_flag_metric(metric_key: str) -> bool:
+    """V3: Only dimensionless logical flags (e.g. `all_pass`) may use JSON booleans or `type='bool'`."""
+    if any(metric_key.endswith(sfx) for sfx in _PHYSICAL_METRIC_SUFFIXES):
+        return False
+    return (
+        metric_key in ("all_pass", "passed", "ok")
+        or metric_key.startswith(("is_", "has_"))
+        or metric_key.endswith(("_pass", "_ok", "_flag", "_bool"))
+    )
+
+
+def _validate_charter_artifact_policies(
+    charter: dict[str, Any],
+    validated_triad_reqs: list[dict[str, Any]],
+) -> None:
+    """V3: Reject `type='bool'` on physical/dimensional artifact metrics or non-boolean requirements BEFORE extraction."""
+    art_policies = charter.get("artifactPolicies") or {}
+    if not isinstance(art_policies, dict):
+        return
+    reqs = list(charter.get("requirements", []))
+    treq_by_id = {str(t["id"]): t for t in validated_triad_reqs}
+    for aid, pol in art_policies.items():
+        if not isinstance(pol, dict):
+            continue
+        em = pol.get("extractMetrics")
+        if not isinstance(em, dict):
+            continue
+        for mkey, spec_val in em.items():
+            explicit_type = ""
+            has_numeric_opts = False
+            if isinstance(spec_val, dict):
+                explicit_type = str(spec_val.get("type") or "").strip().lower()
+                has_numeric_opts = ("scale" in spec_val) or ("round" in spec_val)
+            if explicit_type not in ("", "bool", "number"):
+                raise ValueError(f"Unsupported artifact metric type {explicit_type!r} on '{aid}.{mkey}'")
+            if explicit_type == "bool":
+                if has_numeric_opts:
+                    raise ValueError(f"Boolean artifact metric '{aid}.{mkey}' cannot specify numeric scale/round options.")
+                if not _is_allowed_bool_flag_metric(mkey):
+                    raise ValueError(
+                        f"Physical/non-boolean artifact metric '{aid}.{mkey}' cannot declare type='bool'."
+                    )
+                for req in reqs:
+                    if req.get("type") == "artifactBound" and req.get("artifactId") == aid and req.get("metric") == mkey:
+                        min_v = int(req["minVal"])
+                        max_v = int(req["maxVal"])
+                        if min_v < 0 or max_v > 1:
+                            raise ValueError(
+                                f"Boolean artifact metric '{aid}.{mkey}' incompatible with artifactBound [{min_v}, {max_v}] "
+                                f"on requirement '{req.get('reqId')}' (must be within [0, 1])."
+                            )
+                        treq = treq_by_id.get(str(req.get("reqId")))
+                        if treq is not None and str((treq.get("criterion") or {}).get("unit") or "") != "dimensionless":
+                            raise ValueError(
+                                f"Dimensional triad requirement '{treq['id']}' (unit={treq['criterion']['unit']!r}) "
+                                f"cannot bind to boolean artifact metric '{aid}.{mkey}'."
+                            )
+
+
 def _extract_artifact_record(
     spec: dict[str, Any],
     *,
@@ -1020,23 +1097,21 @@ def _extract_artifact_record(
             has_numeric_opts = False
         if explicit_type not in ("", "bool", "number"):
             raise ValueError(f"Unsupported artifact metric type {explicit_type!r} on '{metric_key}'")
-        if explicit_type == "bool" and has_numeric_opts:
-            raise ValueError(f"Boolean artifact metric '{metric_key}' cannot specify numeric scale/round options.")
-        is_bool_metric = (
-            explicit_type == "bool"
-            or (
-                explicit_type == ""
-                and not has_numeric_opts
-                and (
-                    metric_key in ("all_pass", "passed", "ok")
-                    or metric_key.startswith(("is_", "has_"))
-                    or metric_key.endswith(("_pass", "_ok", "_flag", "_bool"))
+        if explicit_type == "bool":
+            if has_numeric_opts:
+                raise ValueError(f"Boolean artifact metric '{metric_key}' cannot specify numeric scale/round options.")
+            if not _is_allowed_bool_flag_metric(metric_key):
+                raise ValueError(
+                    f"Physical/non-boolean artifact metric '{metric_key}' cannot declare type='bool'."
                 )
-            )
+        is_bool_metric = (
+            _is_allowed_bool_flag_metric(metric_key)
+            and not has_numeric_opts
+            and explicit_type in ("", "bool")
         )
         raw_v = _nested_get(payload, json_keys)
         if isinstance(raw_v, bool):
-            # U3: NEVER coerce JSON true/false into 1/0 for physical/numeric/scaled metrics!
+            # U3 + V3: NEVER coerce JSON true/false into 1/0 for physical/numeric/scaled metrics!
             if not is_bool_metric:
                 raise ValueError(
                     f"Artifact metric '{metric_key}' expects a numeric value, got boolean {raw_v!r}."
@@ -1062,13 +1137,24 @@ def _extract_artifact_record(
             else:
                 metrics[metric_key] = int(round(scaled_frac))
 
+    art_metrics_list: list[dict[str, Any]] = []
+    for k, v in sorted(metrics.items()):
+        if k in exact_bounds:
+            lo_i, hi_i = exact_bounds[k]
+            if lo_i != hi_i:
+                art_metrics_list.append({"key": k, "value": lo_i, "hiVal": hi_i})
+            else:
+                art_metrics_list.append({"key": k, "value": lo_i})
+        else:
+            art_metrics_list.append({"key": k, "value": v})
+
     rec = {
         "artifactId": str(spec["artifactId"]),
         "mode": str(spec["mode"]),
         "kind": str(spec.get("kind", "report")),
         "artifactSha256": art_sha,
         "cadHash": cad_hash,
-        "metrics": [{"key": k, "value": v} for k, v in sorted(metrics.items())],
+        "metrics": art_metrics_list,
     }
     prov = {
         "artifactId": rec["artifactId"],
@@ -1528,6 +1614,7 @@ def audit_project(
         for i, r in enumerate(raw_charter.get("triadRequirements", []))
     ]
     validate_triad_charter_alignment(validated_triad_reqs, list(raw_charter.get("requirements", [])))
+    _validate_charter_artifact_policies(raw_charter, validated_triad_reqs)
     assert_no_unconfirmed_requirement_provenance(raw_charter)
 
     geom_policy = raw_charter.get("geometryPolicy") or {"volTolMm3": 0.001, "contactTolMm": 0.20}
@@ -1610,64 +1697,6 @@ def audit_project(
         runs.append(rec)
         run_prov.append(prov)
 
-    # N5 + S1 + U4: Evaluate exact fractional bounds `[lo_i, hi_i]` INDEPENDENTLY for every requirement!
-    # Order-invariant: intersect failing endpoint sets across all violated requirements on the same metric;
-    # if no single integer endpoint refutes all violated requirements simultaneously (e.g., 1.4 against [-1,1] and [2,4]),
-    # drop the ambiguous integer metric so Lean refutes EVERY affected requirement symmetrically in audit, verify, and VCRM export!
-    def _within_parity(v: int, target: int, abs_tol: int, rel_tol: int) -> bool:
-        diff = abs(v - target)
-        return diff <= abs_tol or (diff * 1000 <= abs(target) * rel_tol)
-
-    prov_by_run = {str(p["runId"]): p for p in run_prov}
-    for r_rec in runs:
-        rid = str(r_rec["runId"])
-        eb = (prov_by_run.get(rid, {}).get("femisQuantities") or {}).get("exact_bounds") or {}
-        if not eb:
-            continue
-        metrics_by_key = {m["key"]: m for m in r_rec["metrics"]}
-        to_drop: set[str] = set()
-        for mkey, (lo_i, hi_i) in eb.items():
-            if lo_i == hi_i or mkey not in metrics_by_key:
-                continue
-            failing_sets: list[set[int]] = []
-            for req in charter["requirements"]:
-                if req.get("runId") != rid or req.get("metric") != mkey:
-                    continue
-                rt = req.get("type")
-                fset: set[int] = set()
-                if rt == "runLowerBound":
-                    min_v = int(req["minVal"])
-                    if lo_i < min_v:
-                        fset.add(lo_i)
-                    if hi_i < min_v:
-                        fset.add(hi_i)
-                elif rt == "runUpperBound":
-                    max_v = int(req["maxVal"])
-                    if lo_i > max_v:
-                        fset.add(lo_i)
-                    if hi_i > max_v:
-                        fset.add(hi_i)
-                elif rt == "runParity":
-                    tgt = int(req["target"])
-                    abs_t = int(req.get("absTol", 0))
-                    rel_t = int(req.get("relTolPermille", 0))
-                    if not _within_parity(lo_i, tgt, abs_t, rel_t):
-                        fset.add(lo_i)
-                    if not _within_parity(hi_i, tgt, abs_t, rel_t):
-                        fset.add(hi_i)
-                    if not fset and abs_t == 0 and rel_t == 0:
-                        fset.add(hi_i if tgt == lo_i else lo_i)
-                if fset:
-                    failing_sets.append(fset)
-            if failing_sets:
-                common = set.intersection(*failing_sets)
-                if common:
-                    metrics_by_key[mkey]["value"] = min(common)
-                else:
-                    to_drop.add(mkey)
-        if to_drop:
-            r_rec["metrics"] = [m for m in r_rec["metrics"] if m["key"] not in to_drop]
-
     gcis, gci_prov = [], []
     for gci_spec in raw_manifest.get("gciStudies", []):
         rec, prov = extract_gci_study(gci_spec, base_dir=base_dir)
@@ -1688,39 +1717,6 @@ def audit_project(
         rec, prov = _extract_artifact_record(art_spec, base_dir=base_dir, charter_extract_metrics=pol_metrics)
         artifacts.append(rec)
         art_prov.append(prov)
-
-    # T3 + U4: Order-invariant conservative two-sided bound check for artifactBound on fractional artifact metrics!
-    art_prov_by_id = {str(p["artifactId"]): p for p in art_prov}
-    for a_rec in artifacts:
-        aid = str(a_rec["artifactId"])
-        eb = art_prov_by_id.get(aid, {}).get("exactBounds") or {}
-        if not eb:
-            continue
-        am_by_key = {m["key"]: m for m in a_rec["metrics"]}
-        to_drop_a: set[str] = set()
-        for mkey, (lo_i, hi_i) in eb.items():
-            if lo_i == hi_i or mkey not in am_by_key:
-                continue
-            failing_sets_a: list[set[int]] = []
-            for req in charter["requirements"]:
-                if req.get("type") == "artifactBound" and req.get("artifactId") == aid and req.get("metric") == mkey:
-                    min_v = int(req["minVal"])
-                    max_v = int(req["maxVal"])
-                    fset_a: set[int] = set()
-                    if lo_i < min_v:
-                        fset_a.add(lo_i)
-                    if hi_i > max_v:
-                        fset_a.add(hi_i)
-                    if fset_a:
-                        failing_sets_a.append(fset_a)
-            if failing_sets_a:
-                common_a = set.intersection(*failing_sets_a)
-                if common_a:
-                    am_by_key[mkey]["value"] = min(common_a)
-                else:
-                    to_drop_a.add(mkey)
-        if to_drop_a:
-            a_rec["metrics"] = [m for m in a_rec["metrics"] if m["key"] not in to_drop_a]
 
     ext_checks, ext_prov = [], []
     for ec_spec in raw_manifest.get("externalChecks", []):

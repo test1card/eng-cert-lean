@@ -85,6 +85,15 @@ def _lookup_metric(ms: list[dict[str, Any]], key: str) -> int | None:
     return None
 
 
+def _lookup_metric_bounds(ms: list[dict[str, Any]], key: str) -> tuple[int, int] | None:
+    for m in ms:
+        if m["key"] == key:
+            lo = int(m["value"])
+            hi = int(m.get("hiVal", lo))
+            return (lo, hi) if lo <= hi else None
+    return None
+
+
 def _lookup_interval(ims: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
     for m in ims:
         if m["metric"] == key:
@@ -281,20 +290,23 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
     if t == "runParity":
         r = _lookup_by_id(runs, "runId", req["runId"])
         if r and r["mode"] == req["mode"]:
-            v = _lookup_metric(r["metrics"], req["metric"])
-            if v is not None and abs_or_rel_within(v, req["target"], req.get("absTol", 0), req.get("relTolPermille", 0)):
-                return "proved"
+            b = _lookup_metric_bounds(r["metrics"], req["metric"])
+            if b is not None:
+                lo, hi = b
+                at, rt = req.get("absTol", 0), req.get("relTolPermille", 0)
+                if abs_or_rel_within(lo, req["target"], at, rt) and abs_or_rel_within(hi, req["target"], at, rt):
+                    return "proved"
     elif t == "runLowerBound":
         r = _lookup_by_id(runs, "runId", req["runId"])
         if r and r["mode"] == req["mode"]:
-            v = _lookup_metric(r["metrics"], req["metric"])
-            if v is not None and v >= req["minVal"]:
+            b = _lookup_metric_bounds(r["metrics"], req["metric"])
+            if b is not None and b[0] >= req["minVal"]:
                 return "proved"
     elif t == "runUpperBound":
         r = _lookup_by_id(runs, "runId", req["runId"])
         if r and r["mode"] == req["mode"]:
-            v = _lookup_metric(r["metrics"], req["metric"])
-            if v is not None and v <= req["maxVal"]:
+            b = _lookup_metric_bounds(r["metrics"], req["metric"])
+            if b is not None and b[1] <= req["maxVal"]:
                 return "proved"
     elif t == "runUnitSystem":
         r = _lookup_by_id(runs, "runId", req["runId"])
@@ -311,7 +323,7 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
         )
         r = _lookup_by_id(runs, "runId", req["runId"])
         if dom_ok and r and r["mode"] == req["mode"]:
-            v = _lookup_metric(r["metrics"], "mesh_mass_g")
+            b = _lookup_metric_bounds(r["metrics"], "mesh_mass_g")
             exp_ug = 0
             vols_ok = True
             for pm in parts:
@@ -325,17 +337,24 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                         break
                     pvol = pv
                 exp_ug += pvol * int(pm["densityKgM3"])
-            if vols_ok and v is not None and exp_ug > 0 and rel_within_permille(v * 1_000_000, exp_ug, req["tolPermille"]):
+            if (
+                vols_ok
+                and b is not None
+                and exp_ug > 0
+                and rel_within_permille(b[0] * 1_000_000, exp_ug, req["tolPermille"])
+                and rel_within_permille(b[1] * 1_000_000, exp_ug, req["tolPermille"])
+            ):
                 return "proved"
     elif t == "crossSolver":
         rA = _lookup_by_id(runs, "runId", req["runA"])
         rB = _lookup_by_id(runs, "runId", req["runB"])
         if req["runA"] != req["runB"] and rA and rB and rA["mode"] == req["mode"] and rB["mode"] == req["mode"] and rA["solver"] != rB["solver"] and rA["bundleSha256"] != rB["bundleSha256"]:
-            vA = _lookup_metric(rA["metrics"], req["metric"])
-            vB = _lookup_metric(rB["metrics"], req["metric"])
+            bA = _lookup_metric_bounds(rA["metrics"], req["metric"])
+            bB = _lookup_metric_bounds(rB["metrics"], req["metric"])
             at, rt = req.get("absTol", 0), req.get("relTolPermille", 0)
-            if vA is not None and vB is not None and abs_or_rel_within(vA, vB, at, rt) and abs_or_rel_within(vB, vA, at, rt):
-                return "proved"
+            if bA is not None and bB is not None:
+                if all(abs_or_rel_within(x, y, at, rt) and abs_or_rel_within(y, x, at, rt) for x in bA for y in bB):
+                    return "proved"
     elif t == "gciConverged":
         g = _lookup_by_id(gcis, "studyId", req["studyId"])
         tr = _lookup_by_id(runs, "runId", req["targetRunId"])
@@ -377,12 +396,12 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
         ):
             return _eval_wc(wc, req["gReqUm"])
     elif t == "cadLowerBound":
-        v = _lookup_metric(cad.get("measurements", []), req["metric"])
-        if v is not None and v >= req["minVal"]:
+        b = _lookup_metric_bounds(cad.get("measurements", []), req["metric"])
+        if b is not None and b[0] >= req["minVal"]:
             return "proved"
     elif t == "cadUpperBound":
-        v = _lookup_metric(cad.get("measurements", []), req["metric"])
-        if v is not None and v <= req["maxVal"]:
+        b = _lookup_metric_bounds(cad.get("measurements", []), req["metric"])
+        if b is not None and b[1] <= req["maxVal"]:
             return "proved"
     elif t == "rkdPackage":
         rkd = _lookup_by_id(rkds, "packageId", req["packageId"])
@@ -391,8 +410,8 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
     elif t == "artifactBound":
         a = _lookup_by_id(arts, "artifactId", req["artifactId"])
         if a and a["mode"] == req["mode"]:
-            v = _lookup_metric(a["metrics"], req["metric"])
-            if v is not None and req["minVal"] <= v <= req["maxVal"]:
+            b = _lookup_metric_bounds(a["metrics"], req["metric"])
+            if b is not None and req["minVal"] <= b[0] and b[1] <= req["maxVal"]:
                 return "proved"
     elif t == "externalCheckPassed":
         ec = _lookup_by_id(exts, "checkId", req["checkId"])

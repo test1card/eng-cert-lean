@@ -2589,3 +2589,326 @@ def test_rt35_astra_round5_u1_to_u4(tmp_path: Path) -> None:
                 assert mechdfx_tc.validate_triad_requirement_doc({"schema": "triad_vcrm.v1", "requirements": rows})["status"] == "FAIL"
                 for row in rows:
                     assert mechdfx_tc.validate_triad_requirement_doc(row)["status"] == "FAIL"
+
+
+def test_rt36_astra_round6_v1_to_v5(tmp_path: Path) -> None:
+    """Astra Round 6 regressions:
+    - V1: Multi-support reaction sums and vector magnitudes MUST use exact Fraction sums + exact `math.isqrt` norm bounds
+          (raw DAT 5.000000000000001+5 -> REFUTED, JSON 5.0000005+5 rounded to 10 -> REFUTED,
+          JSON mag 9995.005+5 rounded to 10000 -> REFUTED; exact controls PROVE).
+    - V2: Heat balance MUST use exact recomputed `port_sum_mw` bounds (JSON -17+17.0010005 rounded to 0.001 -> REFUTED;
+          raw DAT -0.0008+0.0018000000000000001 -> REFUTED; -0.0008+0.0018 -> PROVED).
+    - V3: Explicit `type="bool"` on physical/dimensional artifact metrics (`heat_net_mW`) MUST fail closed for any input
+          (while explicit boolean flags like `all_pass` stay valid).
+    - V4: Single support names ending in `TOTAL_NET` (`FIXED_TOTAL_NET`, `TOTAL_NET`) with `location="set:..."` MUST PROVE.
+    - V5: Lean kernel `MetricValue` exact `[value, hiVal]` enclosure evaluates A=[-1,1], B=[2,4], C=[-3,3] on 1.4 mW
+          independently: A->REFUTED, B->REFUTED, C->PROVED in ALL orders (C, AC, BC, ABC, CBA) on audit AND verify
+          for both `artifactBound` and `runParity`!
+    """
+    import importlib.util
+    from engcert.pipeline import audit_project, sha256_file, verify_package
+    from engcert.requirements import export_charter_to_triad_requirements, map_triad_requirement_to_charter_req
+
+    demo_dir = ROOT / "cases" / "working_clearance_demo"
+    step_p = demo_dir / "shield_s1_vessel.step"
+    cad_sha = sha256_file(step_p)
+
+    femis_es_p = Path("/home/vladimir/projects/femis-skill/repo/scripts/extract_solver.py")
+    assert femis_es_p.is_file()
+    spec_es = importlib.util.spec_from_file_location("femis_extract_solver_v", str(femis_es_p))
+    assert spec_es and spec_es.loader
+    femis_es = importlib.util.module_from_spec(spec_es)
+    spec_es.loader.exec_module(femis_es)
+
+    mechdfx_tc_p = Path("/home/vladimir/projects/mechdfx-skill/scripts/triad_contract.py")
+    mechdfx_tc = None
+    if mechdfx_tc_p.is_file():
+        spec_tc = importlib.util.spec_from_file_location("mechdfx_tc_v", str(mechdfx_tc_p))
+        if spec_tc and spec_tc.loader:
+            mechdfx_tc = importlib.util.module_from_spec(spec_tc)
+            spec_tc.loader.exec_module(mechdfx_tc)
+
+    def _extract_q(raw_body: str, tag: str) -> list[dict]:
+        sub = tmp_path / f"vf_{tag}"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "l.log").write_text(" Job finished\n", encoding="utf-8")
+        dat = sub / "l.dat"
+        dat.write_text(" S T E P       1\n INCREMENT     1\n" + raw_body, encoding="utf-8")
+        ev = femis_es.extract_solver_evidence(dat, unit_system="SI-m", mode="m", cad_sha256=cad_sha)
+        qa = [
+            femis_es.qualify_quantity(
+                q,
+                solver_health_passed=True,
+                balance_passed=True,
+                load_drift_passed=True,
+                fixed_location_verified=True,
+                physical_basis_verified=True,
+                gci_passed=True,
+                uncertainty_kind="gci_bound",
+                uncertainty_half_width=0.00001,
+            )
+            for q in ev["quantities"]
+        ]
+        assert all(q["status"] == "QUALIFIED" for q in qa)
+        return qa
+
+    def _audit_verify_json(tag: str, qs: list[dict], reqs: list[dict], *, checked: list[str], triad_reqs: list[dict] | None = None) -> tuple[dict, dict, dict]:
+        src_sha = qs[0]["source_sha256"]
+        qp = tmp_path / f"vq_{tag}.json"
+        qp.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "audit": {"overall": "PASS"},
+                    "evidence": {
+                        "solver": "CalculiX",
+                        "diagnostics": {"run_completed": True, "errors": 0},
+                        "quantities": qs,
+                        "primary_artifact": {"sha256": src_sha},
+                    },
+                    "triad_envelope": {
+                        "schema": "triad_envelope.v1",
+                        "tool": "femis",
+                        "tool_version": "1.3.0",
+                        "check_type": "solver_evidence",
+                        "revision": "Rev 1",
+                        "cad_sha256": cad_sha,
+                        "input_sha256": src_sha,
+                        "modes_checked": ["m"],
+                        "checked_items": checked,
+                        "skipped_checks": [],
+                        "open_limitations": [],
+                        "status": "PASS",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        ch_d: dict = {
+            "projectName": f"V_{tag}",
+            "requiredModes": [{"name": "m", "kind": "physics"}],
+            "allowedDetachedParts": [],
+            "allowedCollisions": [],
+            "requirements": reqs,
+        }
+        if triad_reqs is not None:
+            ch_d["triadRequirements"] = triad_reqs
+        cp = tmp_path / f"vch_{tag}.json"
+        cp.write_text(json.dumps(ch_d), encoding="utf-8")
+        mp = tmp_path / f"vmf_{tag}.json"
+        mp.write_text(
+            json.dumps({"revision": "Rev 1", "geometry": {"stepPath": str(step_p)}, "runs": [{"runId": "r", "mode": "m", "unitSystem": "SI-m", "path": str(qp)}]}),
+            encoding="utf-8",
+        )
+        ep = tmp_path / f"vev_{tag}.json"
+        rep_a = audit_project(cp, mp, out_evidence=ep)
+        ev_b = json.loads(ep.read_text(encoding="utf-8"))
+        rep_v = verify_package(ch_d, ev_b["evidence"], charter_sha256=sha256_file(cp))
+        assert rep_a["outcome"] == rep_v["outcome"]
+        return rep_a, rep_v, ch_d
+
+    def _audit_verify_raw_dat(tag: str, raw_body: str, reqs: list[dict]) -> tuple[dict, dict]:
+        sub = tmp_path / f"vdat_{tag}"
+        sub.mkdir(parents=True, exist_ok=True)
+        inp = sub / "t.inp"
+        inp.write_text("*HEADING\nAudit\n", encoding="utf-8")
+        (sub / "t.sta").write_text("SUMMARY OF JOB INFORMATION\n  STEP INC ATT ITRS TOT STEP INC\n", encoding="utf-8")
+        (sub / "t.log").write_text(" Job finished\n", encoding="utf-8")
+        dat = sub / "t.dat"
+        dat.write_text(" S T E P       1\n INCREMENT     1\n" + raw_body, encoding="utf-8")
+        mesh = sub / "mesh.json"
+        mesh.write_text(json.dumps({"inp_sha256": sha256_file(inp), "dat_sha256": sha256_file(dat), "step_sha256": cad_sha}), encoding="utf-8")
+        ch_d = {
+            "projectName": f"VDAT_{tag}",
+            "requiredModes": [{"name": "m", "kind": "physics"}],
+            "allowedDetachedParts": [],
+            "allowedCollisions": [],
+            "requirements": reqs,
+        }
+        cp = sub / "ch.json"
+        cp.write_text(json.dumps(ch_d), encoding="utf-8")
+        mp = sub / "mf.json"
+        mp.write_text(
+            json.dumps(
+                {
+                    "revision": "Rev 1",
+                    "geometry": {"stepPath": str(step_p)},
+                    "runs": [{"runId": "r", "mode": "m", "unitSystem": "SI-m", "path": str(dat), "meshManifestPath": str(mesh)}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        ep = sub / "ev.json"
+        rep_a = audit_project(cp, mp, out_evidence=ep)
+        ev_b = json.loads(ep.read_text(encoding="utf-8"))
+        rep_v = verify_package(ch_d, ev_b["evidence"], charter_sha256=sha256_file(cp))
+        assert rep_a["outcome"] == rep_v["outcome"]
+        return rep_a, rep_v
+
+    # --- V1: Reaction sum and vector norm precision / tampering ---
+    req_fx10 = [{"reqId": "R", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "reaction_fx_mN", "maxVal": 10000}]
+    req_mag10k = [{"reqId": "R", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "reaction_mag_mN", "maxVal": 10000000}]
+
+    # Raw DAT: 5+5 PROVES; 5.000000000000001+5 and 5.0000005+5 REFUTE!
+    assert _audit_verify_raw_dat("v1_5_5", " total force (fx,fy,fz) for set FIXED and time 1\n  5.0 0.0 0.0\n total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n", req_fx10)[0]["outcome"] == "PROVED"
+    assert _audit_verify_raw_dat("v1_eps", " total force (fx,fy,fz) for set FIXED and time 1\n  5.000000000000001 0.0 0.0\n total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n", req_fx10)[0]["outcome"] == "REFUTED"
+    assert _audit_verify_raw_dat("v1_half_uN", " total force (fx,fy,fz) for set FIXED and time 1\n  5.0000005 0.0 0.0\n total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n", req_fx10)[0]["outcome"] == "REFUTED"
+
+    # JSON FX: rounded aggregate 10 N on 5.0000005+5 MUST REFUTE!
+    qs_v1_fx = _extract_q(" total force (fx,fy,fz) for set FIXED and time 1\n  5.0000005 0.0 0.0\n total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n", "v1_fx")
+    qs_v1_fx_rnd = [dict(q, value=10.0) if q["quantity_id"] == "reaction_fx_total_net" else q for q in qs_v1_fx]
+    assert _audit_verify_json("v1_fx_orig", qs_v1_fx, req_fx10, checked=["reaction_fx"])[0]["outcome"] == "REFUTED"
+    assert _audit_verify_json("v1_fx_rnd", qs_v1_fx_rnd, req_fx10, checked=["reaction_fx"])[0]["outcome"] == "REFUTED"
+
+    # JSON MAG: 9995.005+5 with rounded reaction_mag_total_net=10000 MUST REFUTE (while 9995+5 PROVES)!
+    qs_v1_mag = _extract_q(" total force (fx,fy,fz) for set FIXED and time 1\n  9995.005 0.0 0.0\n total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n", "v1_mag")
+    qs_v1_mag_rnd = [dict(q, value=10000.0) if q["quantity_id"] == "reaction_mag_total_net" else q for q in qs_v1_mag]
+    qs_v1_mag_ok = _extract_q(" total force (fx,fy,fz) for set FIXED and time 1\n  9995.0 0.0 0.0\n total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n", "v1_mag_ok")
+    assert _audit_verify_json("v1_mag_orig", qs_v1_mag, req_mag10k, checked=["reaction_mag"])[0]["outcome"] == "REFUTED"
+    assert _audit_verify_json("v1_mag_rnd", qs_v1_mag_rnd, req_mag10k, checked=["reaction_mag"])[0]["outcome"] == "REFUTED"
+    assert _audit_verify_json("v1_mag_ok", qs_v1_mag_ok, req_mag10k, checked=["reaction_mag"])[0]["outcome"] == "PROVED"
+
+    # --- V2: Heat balance exact port_sum_mw (JSON tampered AND raw DAT float64 rounding) ---
+    req_hp1 = [{"reqId": "H", "type": "runParity", "mode": "m", "runId": "r", "metric": "heat_net_mW", "target": 0, "absTol": 1, "relTolPermille": 0}]
+    qs_v2 = _extract_q(" total heat generation for set SINK and time 1\n  -17.0\n total heat generation for set SRC and time 1\n  17.0010005\n", "v2_json")
+    qs_v2_rnd = [dict(q, value=0.001) if q["quantity_id"] == "heat_flow_net" else q for q in qs_v2]
+    assert _audit_verify_json("v2_orig", qs_v2, req_hp1, checked=["heat_flow"])[0]["outcome"] == "REFUTED"
+    assert _audit_verify_json("v2_rnd", qs_v2_rnd, req_hp1, checked=["heat_flow"])[0]["outcome"] == "REFUTED"
+
+    assert _audit_verify_raw_dat("v2_dat_ok", " total heat generation for set SINK and time 1\n  -0.0008\n total heat generation for set SRC and time 1\n  0.0018\n", req_hp1)[0]["outcome"] == "PROVED"
+    assert _audit_verify_raw_dat("v2_dat_eps", " total heat generation for set SINK and time 1\n  -0.0008\n total heat generation for set SRC and time 1\n  0.0018000000000000001\n", req_hp1)[0]["outcome"] == "REFUTED"
+    assert _audit_verify_raw_dat("v2_dat_hi", " total heat generation for set SINK and time 1\n  -0.0008\n total heat generation for set SRC and time 1\n  0.0018001\n", req_hp1)[0]["outcome"] == "REFUTED"
+
+    # --- V3: Explicit `type="bool"` on physical/dimensional `heat_net_mW` MUST fail closed ---
+    tr_a = {
+        "schema": "triad_requirement.v1",
+        "id": "A",
+        "statement": "Heat flow within 1 mW of 0 mW",
+        "source_ref": "TZ-V3",
+        "mode": "m",
+        "load_spec": "steady",
+        "target_object": "a",
+        "verification_method": "analysis",
+        "owner_tool": "engcert",
+        "criterion": {"metric": "heat_net_mW", "op": "within", "limit": 0, "unit": "mW", "abs_tol": 1},
+        "depends_on": [],
+        "analysis_status": "PENDING",
+        "experimental_status": "NOT_REQUIRED",
+    }
+    ap_v3 = tmp_path / "art_v3.json"
+    mp_v3 = tmp_path / "mf_v3.json"
+    mp_v3.write_text(
+        json.dumps({"revision": "R", "geometry": {"stepPath": str(step_p)}, "artifacts": [{"artifactId": "a", "mode": "m", "jsonPath": str(ap_v3), "cadStepShaKeys": ["cad_sha256"]}]}),
+        encoding="utf-8",
+    )
+    ch_v3_bool = {
+        "projectName": "V3",
+        "requiredModes": [{"name": "m", "kind": "artifact"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "artifactPolicies": {"a": {"extractMetrics": {"heat_net_mW": {"keys": ["q"], "type": "bool"}}}},
+        "requirements": [map_triad_requirement_to_charter_req(tr_a, binding={"artifactId": "a"})],
+        "triadRequirements": [tr_a],
+    }
+    cp_v3 = tmp_path / "ch_v3.json"
+    cp_v3.write_text(json.dumps(ch_v3_bool), encoding="utf-8")
+    for tok in ("true", "false", "0"):
+        ap_v3.write_text('{"status":"PASS","cad_sha256":"' + cad_sha + '","q":' + tok + '}', encoding="utf-8")
+        with pytest.raises(ValueError, match="type='bool'"):
+            audit_project(cp_v3, mp_v3)
+
+    # Explicit `type="bool"` on genuine boolean flag `all_pass` MUST still work!
+    ch_v3_flag = {
+        "projectName": "V3_flag",
+        "requiredModes": [{"name": "m", "kind": "artifact"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "artifactPolicies": {"a": {"extractMetrics": {"all_pass": {"keys": ["q"], "type": "bool"}}}},
+        "requirements": [{"reqId": "F", "type": "artifactBound", "mode": "m", "artifactId": "a", "metric": "all_pass", "minVal": 1, "maxVal": 1}],
+    }
+    cp_v3_flag = tmp_path / "ch_v3_flag.json"
+    cp_v3_flag.write_text(json.dumps(ch_v3_flag), encoding="utf-8")
+    ap_v3.write_text('{"status":"PASS","cad_sha256":"' + cad_sha + '","q":true}', encoding="utf-8")
+    assert audit_project(cp_v3_flag, mp_v3)["outcome"] == "PROVED"
+    ap_v3.write_text('{"status":"PASS","cad_sha256":"' + cad_sha + '","q":false}', encoding="utf-8")
+    assert audit_project(cp_v3_flag, mp_v3)["outcome"] == "REFUTED"
+
+    # --- V4: Single support names `FIXED`, `FIXED_TOTAL_NET`, `TOTAL_NET` MUST all PROVE ---
+    for sup_name in ("FIXED", "FIXED_TOTAL_NET", "TOTAL_NET"):
+        rep_a, rep_v = _audit_verify_raw_dat(
+            f"v4_{sup_name}",
+            f" total force (fx,fy,fz) for set {sup_name} and time 1\n  5.0 0.0 0.0\n",
+            req_fx10,
+        )
+        assert rep_a["outcome"] == "PROVED"
+        assert rep_v["outcome"] == "PROVED"
+
+    # --- V5: Lean [value, hiVal] evaluates A=[-1,1], B=[2,4], C=[-3,3] independently on 1.4 mW ---
+    tr_b = dict(tr_a, id="B", statement="Heat flow within 1 mW of 3 mW", criterion=dict(tr_a["criterion"], limit=3))
+    tr_c = dict(tr_a, id="C", statement="Heat flow within 3 mW of 0 mW", criterion=dict(tr_a["criterion"], limit=0, abs_tol=3))
+
+    # V5a: artifactBound on 1.4 mW
+    ap_v5 = tmp_path / "art_v5.json"
+    ap_v5.write_text(json.dumps({"status": "PASS", "cad_sha256": cad_sha, "q": 1.4}), encoding="utf-8")
+    mp_v5 = tmp_path / "mf_v5.json"
+    mp_v5.write_text(
+        json.dumps({"revision": "R", "geometry": {"stepPath": str(step_p)}, "artifacts": [{"artifactId": "a", "mode": "m", "jsonPath": str(ap_v5), "cadStepShaKeys": ["cad_sha256"]}]}),
+        encoding="utf-8",
+    )
+    expected_status = {"A": "REFUTED", "B": "REFUTED", "C": "PROVED"}
+    expected_mech = {"A": "FAIL", "B": "FAIL", "C": "PASS"}
+    for trs in ([tr_c], [tr_a, tr_c], [tr_b, tr_c], [tr_a, tr_b, tr_c], [tr_c, tr_b, tr_a]):
+        ch_v5 = {
+            "projectName": "V5_art",
+            "requiredModes": [{"name": "m", "kind": "artifact"}],
+            "allowedDetachedParts": [],
+            "allowedCollisions": [],
+            "artifactPolicies": {"a": {"extractMetrics": {"heat_net_mW": {"keys": ["q"], "scale": 1, "round": "ceil"}}}},
+            "requirements": [map_triad_requirement_to_charter_req(t, binding={"artifactId": "a"}) for t in trs],
+            "triadRequirements": trs,
+        }
+        tag = "".join(t["id"] for t in trs)
+        cp_v5 = tmp_path / f"ch_v5_art_{tag}.json"
+        cp_v5.write_text(json.dumps(ch_v5), encoding="utf-8")
+        ep_v5 = tmp_path / f"ev_v5_art_{tag}.json"
+        rep_a = audit_project(cp_v5, mp_v5, out_evidence=ep_v5)
+        ev_b = json.loads(ep_v5.read_text(encoding="utf-8"))
+        rep_v = verify_package(ch_v5, ev_b["evidence"], charter_sha256=sha256_file(cp_v5))
+        want_pkg = "PROVED" if all(t["id"] == "C" for t in trs) else "REFUTED"
+        for rep in (rep_a, rep_v):
+            assert rep["outcome"] == want_pkg
+            rows = export_charter_to_triad_requirements(ch_v5, rep)
+            assert [(r["id"], r["analysis_status"]) for r in rows] == [(t["id"], expected_status[t["id"]]) for t in trs]
+            if mechdfx_tc is not None:
+                for row in rows:
+                    assert mechdfx_tc.validate_triad_requirement_doc(row)["status"] == expected_mech[row["id"]]
+
+    # V5b: runParity on FEMis -17 / +17.0014 W (= +1.4 mW)
+    qs_v5 = _extract_q(" total heat generation for set SINK and time 1\n  -17.0\n total heat generation for set SRC and time 1\n  17.0014\n", "v5_run")
+    tr_a_r = dict(tr_a, target_object="r", owner_tool="femis")
+    tr_b_r = dict(tr_b, target_object="r", owner_tool="femis")
+    tr_c_r = dict(tr_c, target_object="r", owner_tool="femis")
+    for trs in ([tr_c_r], [tr_a_r, tr_c_r], [tr_b_r, tr_c_r], [tr_a_r, tr_b_r, tr_c_r], [tr_c_r, tr_b_r, tr_a_r]):
+        reqs_r = [
+            {
+                "reqId": t["id"],
+                "type": "runParity",
+                "mode": "m",
+                "runId": "r",
+                "metric": "heat_net_mW",
+                "target": int(t["criterion"]["limit"]),
+                "absTol": int(t["criterion"]["abs_tol"]),
+                "relTolPermille": 0,
+            }
+            for t in trs
+        ]
+        tag = "v5_run_" + "".join(t["id"] for t in trs)
+        rep_a, rep_v, ch_r = _audit_verify_json(tag, qs_v5, reqs_r, checked=["heat_flow"], triad_reqs=trs)
+        want_pkg = "PROVED" if all(t["id"] == "C" for t in trs) else "REFUTED"
+        for rep in (rep_a, rep_v):
+            assert rep["outcome"] == want_pkg
+            rows = export_charter_to_triad_requirements(ch_r, rep)
+            assert [(r["id"], r["analysis_status"]) for r in rows] == [(t["id"], expected_status[t["id"]]) for t in trs]
+            if mechdfx_tc is not None:
+                for row in rows:
+                    assert mechdfx_tc.validate_triad_requirement_doc(row)["status"] == expected_mech[row["id"]]

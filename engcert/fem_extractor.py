@@ -879,6 +879,33 @@ def _conservative_interval_ints_frac(scaled_nom: Fraction, scaled_hw: Fraction) 
     return nom_int, hw_int
 
 
+def _conservative_interval_enclosing_frac(
+    lo_nom: Fraction,
+    hi_nom: Fraction,
+    scaled_hw: Fraction,
+) -> tuple[int, int]:
+    """V1/V2: Outward-rounded integer enclosure covering `[lo_nom - hw, hi_nom + hw]`."""
+    if scaled_hw < 0:
+        return int(round(float(lo_nom))), math.floor(scaled_hw)
+    lo_int = math.floor(lo_nom - scaled_hw)
+    hi_int = math.ceil(hi_nom + scaled_hw)
+    nom_int = (lo_int + hi_int) // 2
+    hw_int = max(hi_int - nom_int, nom_int - lo_int)
+    return nom_int, hw_int
+
+
+def _exact_sqrt_int_bounds(s: Fraction) -> tuple[int, int]:
+    """V1: Exact integer enclosure `(floor(sqrt(s)), ceil(sqrt(s)))` for rational `s >= 0` via `math.isqrt` (ZERO float!)."""
+    if s < 0:
+        raise ValueError(f"Negative squared vector norm: {s}")
+    if s == 0:
+        return (0, 0)
+    lo = math.isqrt(math.floor(s))
+    if Fraction(lo * lo) == s:
+        return (lo, lo)
+    return (lo, lo + 1)
+
+
 def _quantity_chrono_key_exact(q: dict[str, Any], *, strict_time: bool) -> tuple[int, int, Fraction]:
     """E4: Exact chronological `(step, increment, Fraction(time))` key (NEVER `float(time)` or silent `0`)."""
     st = q.get("step")
@@ -995,7 +1022,13 @@ def _consume_femis_quantities(
         metric_chrono[metric_key] = (ck, sig)
         return True
 
-    def _update_interval(metric_key: str, scaled_nom_frac: Fraction, q: dict[str, Any], category: str) -> None:
+    def _update_interval_enclosing(
+        metric_key: str,
+        lo_nom_frac: Fraction,
+        hi_nom_frac: Fraction,
+        q: dict[str, Any],
+        category: str,
+    ) -> None:
         intervals_by_key.pop(metric_key, None)
         unc = q.get("uncertainty")
         if not isinstance(unc, dict):
@@ -1015,7 +1048,7 @@ def _consume_femis_quantities(
             scaled_hw_frac = hw_frac * 1000
         else:
             scaled_hw_frac = _scale_explicit_unit_frac(hw_frac, hw_unit, category, scales)
-        nom_int, hw_int = _conservative_interval_ints_frac(scaled_nom_frac, scaled_hw_frac)
+        nom_int, hw_int = _conservative_interval_enclosing_frac(lo_nom_frac, hi_nom_frac, scaled_hw_frac)
         intervals_by_key[metric_key] = {
             "metric": metric_key,
             "nominal": nom_int,
@@ -1023,6 +1056,9 @@ def _consume_femis_quantities(
             "uncertaintyKind": u_kind,
             "provenance": prov,
         }
+
+    def _update_interval(metric_key: str, scaled_nom_frac: Fraction, q: dict[str, Any], category: str) -> None:
+        _update_interval_enclosing(metric_key, scaled_nom_frac, scaled_nom_frac, q, category)
 
     for q in raw_qs:
         if not isinstance(q, dict):
@@ -1167,9 +1203,15 @@ def _consume_femis_quantities(
                 intervals_by_key.pop(mk, None)
 
         def _is_total_net_rx(q_item: dict[str, Any]) -> bool:
-            ql = str(q_item.get("quantity_id") or "").strip().lower()
+            # V4: Check explicit location prefix (`set:` vs `sets:`) BEFORE quantity_id suffix,
+            # so a single support named `FIXED_TOTAL_NET` or `TOTAL_NET` (`location="set:..."`) is NEVER misclassified!
             loc_s = str(q_item.get("location") or "").strip()
-            return ql.endswith("_total_net") or loc_s.startswith("sets:")
+            if loc_s.startswith("set:"):
+                return False
+            if loc_s.startswith("sets:"):
+                return True
+            ql = str(q_item.get("quantity_id") or "").strip().lower()
+            return ql.endswith("_total_net")
 
         def _canonical_rx_support(comp: str, q_item: dict[str, Any]) -> str:
             loc_s = str(q_item.get("location") or "").strip()
@@ -1190,11 +1232,13 @@ def _consume_femis_quantities(
                 return id_sup
             raise ValueError(f"Missing reaction support location/id on quantity {qid_s!r}")
 
-        def _check_mag_vec(mag: Fraction, fx: Fraction, fy: Fraction, fz: Fraction, ctx: str) -> None:
+        def _check_mag_vec(mag: Fraction, fx: Fraction, fy: Fraction, fz: Fraction, ctx: str) -> Fraction:
             if mag < 0:
                 raise ValueError(f"Negative reaction magnitude ({float(mag)} mN) in {ctx}")
             norm2 = fx * fx + fy * fy + fz * fz
-            tol = max(Fraction(1, 1000), abs(mag) * Fraction(1, 1000000))
+            # V1: Tight float64-level consistency tolerance (1e-6 mN or 1e-11 relative) blocks manual tampering
+            # (e.g. 10000.005 N -> 10000 N = 5 mN error) while tolerating genuine IEEE-754 sqrt rounding (~1e-15).
+            tol = max(Fraction(1, 10**6), abs(mag) * Fraction(1, 10**11))
             lo = max(Fraction(0), mag - tol)
             hi = mag + tol
             if not (lo * lo <= norm2 <= hi * hi):
@@ -1202,6 +1246,7 @@ def _consume_femis_quantities(
                     f"Reaction magnitude ({float(mag)} mN) disagrees with vector norm "
                     f"sqrt({float(fx)}^2+{float(fy)}^2+{float(fz)}^2) in {ctx}"
                 )
+            return norm2
 
         try:
             rx_by_tuple: dict[tuple[int, int, Fraction], list[tuple[str, Fraction, dict[str, Any]]]] = {}
@@ -1290,14 +1335,17 @@ def _consume_femis_quantities(
                                 raise ValueError(
                                     f"Incomplete support set for reaction_{comp}: missing {missing_sups}"
                                 )
-                            sum_c = sum((per_sup[(comp, s)][0] for s in present_supports), Fraction(0))
+                            terms = [per_sup[(comp, s)][0] for s in present_supports]
+                            sum_c = sum(terms, Fraction(0))
                             agg_val = agg_by_comp[comp][0]
-                            if abs(agg_val - sum_c) > Fraction(1, 1000):
+                            rx_tol = max(Fraction(1, 10**6), max(abs(sum_c), *(abs(t) for t in terms)) * Fraction(1, 10**11))
+                            if abs(agg_val - sum_c) > rx_tol:
                                 raise ValueError(
                                     f"reaction_{comp}_total_net ({float(agg_val)} mN) disagrees with exact sum "
                                     f"of supports ({float(sum_c)} mN)"
                                 )
                             vec_sums[comp] = sum_c
+                    agg_norm2: Fraction | None = None
                     if "mag" in agg_by_comp or "mag" in present_comps:
                         if "mag" not in agg_by_comp:
                             raise ValueError(
@@ -1307,18 +1355,34 @@ def _consume_femis_quantities(
                             raise ValueError(
                                 "Cannot verify reaction_mag_total_net without complete fx, fy, fz support sums"
                             )
-                        _check_mag_vec(
+                        agg_norm2 = _check_mag_vec(
                             agg_by_comp["mag"][0],
                             vec_sums["fx"],
                             vec_sums["fy"],
                             vec_sums["fz"],
                             "total_net",
                         )
+                    # V1: Always emit EXACT enclosing bounds of BOTH recomputed sums/isqrt(norm2) and declared aggregates!
                     for comp, (agg_val, q_agg) in agg_by_comp.items():
                         mk = f"reaction_{comp}_mN"
-                        metrics[mk] = int(round(float(agg_val)))
-                        exact_bounds[mk] = (math.floor(agg_val), math.ceil(agg_val))
-                        _update_interval(mk, agg_val, q_agg, "force_mN")
+                        if comp in vec_sums:
+                            sum_c = vec_sums[comp]
+                            eff_lo = min(math.floor(sum_c), math.floor(agg_val))
+                            eff_hi = max(math.ceil(sum_c), math.ceil(agg_val))
+                            metrics[mk] = int(round(float(sum_c)))
+                            exact_bounds[mk] = (eff_lo, eff_hi)
+                            _update_interval_enclosing(mk, min(sum_c, agg_val), max(sum_c, agg_val), q_agg, "force_mN")
+                        elif comp == "mag" and agg_norm2 is not None:
+                            vec_lo, vec_hi = _exact_sqrt_int_bounds(agg_norm2)
+                            eff_lo = min(vec_lo, math.floor(agg_val))
+                            eff_hi = max(vec_hi, math.ceil(agg_val))
+                            metrics[mk] = vec_lo if vec_lo == vec_hi else int(round(float(agg_val)))
+                            exact_bounds[mk] = (eff_lo, eff_hi)
+                            _update_interval_enclosing(mk, min(Fraction(vec_lo), agg_val), max(Fraction(vec_hi), agg_val), q_agg, "force_mN")
+                        else:
+                            metrics[mk] = int(round(float(agg_val)))
+                            exact_bounds[mk] = (math.floor(agg_val), math.ceil(agg_val))
+                            _update_interval(mk, agg_val, q_agg, "force_mN")
                 elif len(present_supports) == 1:
                     only_sup = next(iter(present_supports))
                     if agg_by_comp:
@@ -1327,16 +1391,30 @@ def _consume_femis_quantities(
                                 raise ValueError(
                                     f"Reaction aggregate {comp} has no matching support record for {only_sup!r}"
                                 )
-                            if abs(agg_val - per_sup[(comp, only_sup)][0]) > Fraction(1, 1000):
+                            sup_v = per_sup[(comp, only_sup)][0]
+                            rx_tol = max(Fraction(1, 10**6), abs(sup_v) * Fraction(1, 10**11))
+                            if abs(agg_val - sup_v) > rx_tol:
                                 raise ValueError(
                                     f"Reaction aggregate {comp} ({float(agg_val)} mN) disagrees with single support "
-                                    f"{only_sup!r} ({float(per_sup[(comp, only_sup)][0])} mN)"
+                                    f"{only_sup!r} ({float(sup_v)} mN)"
                                 )
+                    single_norm2: Fraction | None = None
+                    if all((c, only_sup) in per_sup for c in ("fx", "fy", "fz")):
+                        fx_s, fy_s, fz_s = per_sup[("fx", only_sup)][0], per_sup[("fy", only_sup)][0], per_sup[("fz", only_sup)][0]
+                        single_norm2 = fx_s * fx_s + fy_s * fy_s + fz_s * fz_s
                     for (comp, _sup), (sc_val, q_item) in per_sup.items():
                         mk = f"reaction_{comp}_mN"
-                        metrics[mk] = int(round(float(sc_val)))
-                        exact_bounds[mk] = (math.floor(sc_val), math.ceil(sc_val))
-                        _update_interval(mk, sc_val, q_item, "force_mN")
+                        if comp == "mag" and single_norm2 is not None:
+                            vec_lo, vec_hi = _exact_sqrt_int_bounds(single_norm2)
+                            eff_lo = min(vec_lo, math.floor(sc_val))
+                            eff_hi = max(vec_hi, math.ceil(sc_val))
+                            metrics[mk] = vec_lo if vec_lo == vec_hi else int(round(float(sc_val)))
+                            exact_bounds[mk] = (eff_lo, eff_hi)
+                            _update_interval_enclosing(mk, min(Fraction(vec_lo), sc_val), max(Fraction(vec_hi), sc_val), q_item, "force_mN")
+                        else:
+                            metrics[mk] = int(round(float(sc_val)))
+                            exact_bounds[mk] = (math.floor(sc_val), math.ceil(sc_val))
+                            _update_interval(mk, sc_val, q_item, "force_mN")
                 else:
                     raise ValueError("Reaction total_net aggregate provided without any per-support records")
         except ValueError as exc:
@@ -1434,16 +1512,25 @@ def _consume_femis_quantities(
                                 f"heat_flow_net declared ports {sorted(declared_set)} != actual port quantities {sorted(present_names)}"
                             )
                     if per_set_items:
-                        port_sum_mw = sum((v for v, _ in by_port.values()), Fraction(0))
-                        if abs(net_mw - port_sum_mw) > Fraction(1, 1000):
+                        port_vals = [v for v, _ in by_port.values()]
+                        port_sum_mw = sum(port_vals, Fraction(0))
+                        # V2: Tight consistency check (covers float64 rounding in FEMis sum, rejects manual tampering like 1.0005 -> 1.0 mW!)
+                        heat_tol = max(Fraction(1, 10**6), max(abs(port_sum_mw), *(abs(v) for v in port_vals)) * Fraction(1, 10**11))
+                        if abs(net_mw - port_sum_mw) > heat_tol:
                             raise ValueError(
                                 f"heat_flow_net aggregate ({float(net_mw)} mW) disagrees with exact sum of ports "
                                 f"({float(port_sum_mw)} mW); refusing tampered or inconsistent aggregate."
                             )
-                    metrics["heat_net_mW"] = int(round(float(net_mw)))
-                    exact_bounds["heat_net_mW"] = (math.floor(net_mw), math.ceil(net_mw))
-                    _update_interval("heat_net_mW", net_mw, q_net, "heat_mW")
-                    if not per_set_items:
+                        # V2: Always use enclosing exact bounds of BOTH `port_sum_mw` and `net_mw`!
+                        eff_lo = min(math.floor(port_sum_mw), math.floor(net_mw))
+                        eff_hi = max(math.ceil(port_sum_mw), math.ceil(net_mw))
+                        metrics["heat_net_mW"] = int(round(float(port_sum_mw)))
+                        exact_bounds["heat_net_mW"] = (eff_lo, eff_hi)
+                        _update_interval_enclosing("heat_net_mW", min(port_sum_mw, net_mw), max(port_sum_mw, net_mw), q_net, "heat_mW")
+                    else:
+                        metrics["heat_net_mW"] = int(round(float(net_mw)))
+                        exact_bounds["heat_net_mW"] = (math.floor(net_mw), math.ceil(net_mw))
+                        _update_interval("heat_net_mW", net_mw, q_net, "heat_mW")
                         metrics["heat_abs_mW"] = int(round(float(abs(net_mw))))
                         exact_bounds["heat_abs_mW"] = (math.floor(abs(net_mw)), math.ceil(abs(net_mw)))
                 if per_set_items:
@@ -1980,6 +2067,25 @@ def extract_solver_run(
 
     bundle_sha = _bundle_sha256(bundle_files)
 
+    eb_map: dict[str, tuple[int, int]] = dict(q_meta.get("exact_bounds") or {})
+    if all_buckling_vals:
+        min_signed_b = min(all_buckling_vals) * 1000
+        eb_map["min_signed_buckling_sf_milli"] = (math.floor(min_signed_b), math.ceil(min_signed_b))
+        if pos_vals:
+            min_pos_b = min(pos_vals) * 1000
+            eb_map["buckling_sf_milli"] = (math.floor(min_pos_b), math.ceil(min_pos_b))
+
+    run_metrics_list: list[dict[str, Any]] = []
+    for k, v in sorted(metrics.items()):
+        if k in eb_map:
+            lo_i, hi_i = eb_map[k]
+            if lo_i != hi_i:
+                run_metrics_list.append({"key": k, "value": lo_i, "hiVal": hi_i})
+            else:
+                run_metrics_list.append({"key": k, "value": lo_i})
+        else:
+            run_metrics_list.append({"key": k, "value": v})
+
     run_record = {
         "runId": str(spec["runId"]),
         "mode": str(spec["mode"]),
@@ -1989,7 +2095,7 @@ def extract_solver_run(
         "cadHash": cad_hash,
         "runCompleted": run_completed,
         "solverErrors": solver_errors,
-        "metrics": [{"key": k, "value": v} for k, v in sorted(metrics.items())],
+        "metrics": run_metrics_list,
         "intervals": intervals,
     }
     provenance = {
