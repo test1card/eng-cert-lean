@@ -1859,3 +1859,183 @@ def test_rt31_astra_final_signoff_e1_to_e7_x1_to_x5_r1_to_r3(tmp_path):
         cwd=ROOT, capture_output=True, text=True, check=False,
     )
     assert res_allow.returncode == 0 and json.loads(res_allow.stdout)["outcome"] == "PROVED"
+
+
+def test_rt32_astra_reaudit_n1_to_n8_n12(tmp_path):
+    """Direct regression suite for ALL 9 Astra Re-Audit P0s (N1-N8, N12)."""
+    from decimal import Decimal
+    from engcert.pipeline import _validate_working_clearance_envelope, load_strict_json
+    from engcert.requirements import (
+        export_charter_to_triad_requirements,
+        map_triad_requirement_to_charter_req,
+        validate_triad_charter_alignment,
+        validate_triad_requirement,
+    )
+
+    demo_dir = ROOT / "cases/working_clearance_demo"
+    step_p = demo_dir / "shield_s1_vessel.step"
+    cad_sha = _sha256(step_p)
+    src_sha = "1" * 64
+    ch_wc = json.loads((demo_dir / "charter.json").read_text(encoding="utf-8"))
+    tr0 = ch_wc["triadRequirements"][0]
+    req0 = ch_wc["requirements"][0]
+
+    # --- N1: requirements[].provenance="agent_assumption" MUST NOT be lost on export when triadRequirements shares same ID ---
+    cc0 = dict(
+        ch_wc,
+        triadRequirements=[dict(tr0, experimental_status="NOT_REQUIRED")],
+        requirements=[dict(req0, provenance="agent_assumption")],
+    )
+    exp_n1 = export_charter_to_triad_requirements(cc0)
+    assert exp_n1[0]["provenance"] == "agent_assumption"
+    mapped_n1 = map_triad_requirement_to_charter_req(exp_n1[0], binding={"clearanceId": req0["clearanceId"]})
+    assert mapped_n1 is not None and mapped_n1["provenance"] == "agent_assumption"
+    # Rebuilt charter MUST STILL BE BLOCKED by audit_project!
+    cc1_p = tmp_path / "n1_rebuilt.json"
+    cc1_p.write_text(json.dumps(dict(ch_wc, triadRequirements=exp_n1, requirements=[mapped_n1])), encoding="utf-8")
+    with pytest.raises(ValueError, match="agent_assumption"):
+        audit_project(cc1_p, demo_dir / "manifest_proved.json")
+    # Conflict between triadRequirements provenance and requirements provenance -> ValueError!
+    with pytest.raises(ValueError, match="Conflicting provenance"):
+        export_charter_to_triad_requirements(
+            dict(ch_wc, triadRequirements=[dict(tr0, provenance="confirmed_engineer")], requirements=[dict(req0, provenance="agent_assumption")])
+        )
+    # externalCheckPassed & rkdPackage bindings MUST also preserve provenance!
+    t_aa = validate_triad_requirement(dict(tr0, provenance="agent_assumption"))
+    m_ext = map_triad_requirement_to_charter_req(t_aa, binding={"checkId": "C", "expectedScope": "ssot_bom"})
+    m_rkd = map_triad_requirement_to_charter_req(t_aa, binding={"packageId": "P", "rkdCharter": {"foo": "bar"}})
+    assert m_ext is not None and m_ext.get("provenance") == "agent_assumption"
+    assert m_rkd is not None and m_rkd.get("provenance") == "agent_assumption"
+
+    # --- N2: within tolerance drift (±1 mW vs Charter ±10 mW) MUST fail closed in alignment, mapping, and export ---
+    tr_w1 = validate_triad_requirement(
+        dict(tr0, id="H", mode="cryo", criterion={"metric": "heat_net_mW", "op": "within", "limit": 0, "unit": "mW", "abs_tol": 1})
+    )
+    hp_10 = {"reqId": "H", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "heat_net_mW", "target": 0, "absTol": 10, "relTolPermille": 0}
+    with pytest.raises(ValueError, match="Semantic mismatch"):
+        validate_triad_charter_alignment([tr_w1], [hp_10])
+    with pytest.raises(ValueError, match="conflicts with criterion.abs_tol"):
+        map_triad_requirement_to_charter_req(tr_w1, binding={"runId": "r", "absTol": 10})
+    with pytest.raises(ValueError, match="Semantic mismatch"):
+        export_charter_to_triad_requirements({"projectName": "N2", "triadRequirements": [tr_w1], "requirements": [hp_10]})
+
+    # --- N12: degC within tolerance (0 ± 1 °C) MUST map absTol = 1000 mK (NOT 274150 mK!) ---
+    tr_degc = validate_triad_requirement(
+        dict(tr0, id="T", mode="cryo", criterion={"metric": "max_temp_mK", "op": "within", "limit": 0, "unit": "degC", "abs_tol": 1})
+    )
+    mapped_degc = map_triad_requirement_to_charter_req(tr_degc, binding={"runId": "r"})
+    assert mapped_degc is not None
+    assert mapped_degc["target"] == 273150
+    assert mapped_degc["absTol"] == 1000
+    validate_triad_charter_alignment([tr_degc], [mapped_degc])
+
+    # Helper for N3, N4, N5, N6 live audit probes
+    q_base = {
+        "schema": "femis.quantity.v1", "quantity_id": "temp_max", "value": 65, "unit": "K",
+        "step": 1, "increment": 1, "time": 1, "mode": "cryo", "location": "set:F",
+        "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": cad_sha,
+        "provenance": "computed_solver", "status": "QUALIFIED",
+        "uncertainty": {"kind": "gci_bound", "unit": "K", "half_width": 2},
+    }
+
+    def _audit_qs(qs_raw: str, req_obj: dict) -> dict:
+        qp = tmp_path / "q_n.json"
+        qp.write_text(
+            '{"status":"PASS","audit":{"overall":"PASS"},"triad_envelope":{"schema":"triad_envelope.v1","tool":"femis",'
+            '"tool_version":"1.3.0","check_type":"solver_evidence","revision":"Rev 1","cad_sha256":"' + cad_sha + '",'
+            '"input_sha256":"' + src_sha + '","modes_checked":["cryo"],"checked_items":["temp_max","heat_flow"],'
+            '"skipped_checks":[],"open_limitations":[],"status":"PASS"},"evidence":{"solver":"CalculiX",'
+            '"primary_artifact":{"sha256":"' + src_sha + '"},"diagnostics":{"run_completed":true,"errors":0},'
+            '"quantities":' + qs_raw + '}}',
+            encoding="utf-8",
+        )
+        cp = tmp_path / "ch_n.json"
+        cp.write_text(
+            json.dumps(
+                {
+                    "projectName": "N_Probe",
+                    "requiredModes": [{"name": "cryo", "kind": "physics"}],
+                    "allowedDetachedParts": [], "allowedCollisions": [],
+                    "requirements": [req_obj],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mp = tmp_path / "mf_n.json"
+        mp.write_text(
+            json.dumps({"revision": "Rev 1", "geometry": {"stepPath": str(step_p)}, "runs": [{"runId": "r", "mode": "cryo", "unitSystem": "SI-m", "path": str(qp)}]}),
+            encoding="utf-8",
+        )
+        return audit_project(cp, mp)
+
+    # --- N3: Duplicate temp_max=65 with conflicting uncertainties (±2 vs ±10) MUST REFUTE in BOTH orderings! ---
+    q_wider = dict(q_base, uncertainty={"kind": "gci_bound", "unit": "K", "half_width": 10})
+    req_t70 = {"reqId": "T", "type": "intervalUpperBound", "mode": "cryo", "runId": "r", "metric": "max_temp_mK", "limit": 70000, "allowedUncertaintyKinds": ["gci_bound"]}
+    assert _audit_qs(json.dumps([q_base, q_wider]), req_t70)["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([q_wider, q_base]), req_t70)["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([q_base, q_base]), req_t70)["outcome"] == "PROVED"  # identical duplicate OK
+
+    # --- N4: Tampered heat_flow_net=0 with ports -17 W + +15 W (-2 W sum) MUST REFUTE! ---
+    q_sink = dict(q_base, quantity_id="heat_flow_SINK", location="set:SINK", unit="W", value=-17, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.01})
+    q_src = dict(q_base, quantity_id="heat_flow_SRC", location="set:SRC", unit="W", value=15, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.01})
+    q_net_bad = dict(q_base, quantity_id="heat_flow_net", location="sets:SINK+SRC", unit="W", value=0, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.01})
+    req_h0 = {"reqId": "H", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "heat_net_mW", "target": 0, "absTol": 0, "relTolPermille": 0}
+    assert _audit_qs(json.dumps([q_sink, q_src, q_net_bad]), req_h0)["outcome"] == "REFUTED"
+
+    # --- N5: 69.9999 K MUST REFUTE max_temp_mK >= 70000 (while 70 K PROVES)! ---
+    req_t_lb = {"reqId": "T", "type": "runLowerBound", "mode": "cryo", "runId": "r", "metric": "max_temp_mK", "minVal": 70000}
+    assert _audit_qs(json.dumps([dict(q_base, value="VAL")]).replace('"VAL"', "69.9999"), req_t_lb)["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([dict(q_base, value=70)]), req_t_lb)["outcome"] == "PROVED"
+
+    # --- N6: Buckling 1.9999999999999999999 MUST floor to 1999 and REFUTE >= 2000 (while 2 PROVES)! ---
+    q_buck = dict(q_base, quantity_id="buckling_factor_1", location="global:buckling_mode_1", unit="dimensionless", uncertainty={"kind": "gci_bound", "unit": "dimensionless", "half_width": 0.01})
+    req_b2 = {"reqId": "B", "type": "runLowerBound", "mode": "cryo", "runId": "r", "metric": "buckling_sf_milli", "minVal": 2000}
+    assert _audit_qs(json.dumps([dict(q_buck, value="VAL")]).replace('"VAL"', "1.9999999999999999999"), req_b2)["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([dict(q_buck, value=2)]), req_b2)["outcome"] == "PROVED"
+
+    # --- N7: 1050.0000000000000001 um parsed via load_strict_json preserves exact Decimal -> ceil=1051 & blocks 1050 Charter & lossy export! ---
+    raw_n7_tr = json.dumps(dict(tr0, criterion=dict(tr0["criterion"], limit="VAL"), analysis_status="PASS", experimental_status="NOT_REQUIRED")).replace('"VAL"', "1050.0000000000000001")
+    n7_ch_p = tmp_path / "ch_n7.json"
+    n7_ch_p.write_text(
+        json.dumps(dict(ch_wc, requirements=[dict(req0, gReqUm=1050)], triadRequirements=["TEMP"])).replace('"TEMP"', raw_n7_tr),
+        encoding="utf-8",
+    )
+    loaded_n7 = load_strict_json(n7_ch_p)
+    assert loaded_n7["triadRequirements"][0]["criterion"]["limit"] == Decimal("1050.0000000000000001")
+    v_n7 = validate_triad_requirement(loaded_n7["triadRequirements"][0])
+    assert map_triad_requirement_to_charter_req(v_n7, binding={"clearanceId": req0["clearanceId"]})["gReqUm"] == 1051
+    with pytest.raises(ValueError, match="Semantic mismatch"):
+        audit_project(n7_ch_p, demo_dir / "manifest_proved.json")
+    with pytest.raises(ValueError, match="Precision loss"):
+        export_charter_to_triad_requirements(dict(loaded_n7, requirements=[dict(req0, gReqUm=1050)], triadRequirements=[dict(v_n7, id="OTHER")]))
+
+    # --- N8: working_clearance_fem strict 7 unique untrimmed checks, non-null cad_sha256 & revision, zero top-level blockers ---
+    fem_ok = json.loads((demo_dir / "fem_clearance_proved.json").read_text(encoding="utf-8"))
+    items = fem_ok["triad_envelope"]["checked_items"]
+    for bad_fem in (
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], checked_items=items + ["other"])),
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], checked_items=items + items[:1])),
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], checked_items=[" " + x + " " for x in items])),
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], cad_sha256=None)),
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], revision=None)),
+        dict(fem_ok, open_limitations=["load drift"]),
+        dict(fem_ok, load_drift_contaminated=True),
+    ):
+        ok_n8, _ = _validate_working_clearance_envelope(
+            bad_fem,
+            expected_schema="working_clearance_fem.v1",
+            expected_tool="femis",
+            expected_check_type="working_clearance_fem",
+            expected_input_sha256=bad_fem["solver_sha256"],
+            expected_mode=bad_fem["mode"],
+        )
+        assert ok_n8 is False
+    ok_good, st_good = _validate_working_clearance_envelope(
+        fem_ok,
+        expected_schema="working_clearance_fem.v1",
+        expected_tool="femis",
+        expected_check_type="working_clearance_fem",
+        expected_input_sha256=fem_ok["solver_sha256"],
+        expected_mode=fem_ok["mode"],
+    )
+    assert ok_good is True and st_good == "QUALIFIED"

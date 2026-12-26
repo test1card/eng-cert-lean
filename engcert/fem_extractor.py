@@ -927,7 +927,9 @@ def _consume_femis_quantities(
         }
 
     metrics: dict[str, int] = {}
-    metric_chrono: dict[str, tuple[tuple[int, int, Fraction], Fraction, bool]] = {}
+    exact_bounds: dict[str, tuple[int, int]] = {}
+    metric_chrono: dict[str, tuple[tuple[int, int, Fraction], tuple[Any, ...], bool]] = {}
+    poisoned_metrics: set[str] = set()
     intervals_by_key: dict[str, dict[str, Any]] = {}
     has_agent_assumption = False
     non_finite_errors = 0
@@ -935,33 +937,71 @@ def _consume_femis_quantities(
     integrity_reasons: list[str] = []
 
     heat_items: list[dict[str, Any]] = []
-    buckling_vals: list[float] = []
+    buckling_vals: list[Fraction] = []
 
-    def _should_apply(metric_key: str, q: dict[str, Any], scaled_val: Fraction, *, is_aggregate_override: bool = False) -> bool:
-        """E4: Reject older steps overwriting newer AND reject conflicting duplicates at identical timestamp!"""
+    def _quantity_sig(q: dict[str, Any], scaled_val: Fraction, category: str) -> tuple[Any, ...]:
+        """N3: Full normalized signature `(value, unc_kind, unc_hw_scaled, provenance)` for duplicate conflict detection."""
+        prov_raw = str(q.get("provenance") or "agent_assumption").strip()
+        prov = PROVENANCE_KIND_MAP.get(prov_raw, "agentAssumption")
+        unc = q.get("uncertainty")
+        if not isinstance(unc, dict):
+            return (scaled_val, None, None, prov)
+        hw_raw = unc.get("half_width")
+        u_kind_raw = str(unc.get("kind") or "").strip()
+        u_kind = UNCERTAINTY_KIND_MAP.get(u_kind_raw, u_kind_raw or None)
+        if hw_raw is None or isinstance(hw_raw, bool):
+            return (scaled_val, u_kind, None, prov)
+        hw_frac = _to_exact_fraction(hw_raw, field="uncertainty.half_width")
+        hw_unit = unc.get("unit") or q.get("unit")
+        if category == "temp_mK" and (hw_unit or "").strip() == "degC":
+            scaled_hw = hw_frac * 1000
+        elif category == "raw":
+            scaled_hw = hw_frac
+        else:
+            scaled_hw = _scale_explicit_unit_frac(hw_frac, hw_unit, category, scales)
+        return (scaled_val, u_kind, scaled_hw, prov)
+
+    def _should_apply(
+        metric_key: str,
+        q: dict[str, Any],
+        scaled_val: Fraction,
+        category: str,
+        *,
+        is_aggregate_override: bool = False,
+    ) -> bool:
+        """E4 + N3: Reject older steps overwriting newer AND reject ANY conflicting duplicate (value/uncertainty/provenance)!"""
         nonlocal integrity_errors
         ck = _quantity_chrono_key_exact(q, strict_time=strict_json_report)
+        sig = _quantity_sig(q, scaled_val, category)
         prev = metric_chrono.get(metric_key)
         if prev is not None:
-            prev_ck, prev_val, prev_is_agg = prev
+            prev_ck, prev_sig, prev_is_agg = prev
             if ck < prev_ck:
                 return False
             if ck == prev_ck:
                 # For multi-set reactions, FEMis appends `reaction_*_total_net` after per-set records.
                 if is_aggregate_override and not prev_is_agg:
-                    metric_chrono[metric_key] = (ck, scaled_val, True)
+                    metric_chrono[metric_key] = (ck, sig, True)
                     return True
                 if not is_aggregate_override and prev_is_agg:
                     return False
                 if metric_key.startswith("reaction_") and not is_aggregate_override and not prev_is_agg:
-                    metric_chrono[metric_key] = (ck, scaled_val, False)
+                    metric_chrono[metric_key] = (ck, sig, False)
                     return True
-                # Same scalar metric duplicated at identical (step, inc, time) with conflicting value -> FAIL CLOSED!
-                if scaled_val != prev_val:
+                if metric_key in poisoned_metrics:
+                    return False
+                # N3: Compare full signature (value + uncertainty kind/half_width + provenance)!
+                if sig != prev_sig:
                     integrity_errors += 1
                     integrity_reasons.append(f"conflicting_duplicate_metric:{metric_key}@{ck}")
+                    poisoned_metrics.add(metric_key)
+                    metrics.pop(metric_key, None)
+                    exact_bounds.pop(metric_key, None)
+                    intervals_by_key.pop(metric_key, None)
                 return False
-        metric_chrono[metric_key] = (ck, scaled_val, is_aggregate_override)
+            # Newer step supersedes older step
+            poisoned_metrics.discard(metric_key)
+        metric_chrono[metric_key] = (ck, sig, is_aggregate_override)
         return True
 
     def _update_interval(metric_key: str, scaled_nom_frac: Fraction, q: dict[str, Any], category: str) -> None:
@@ -1063,76 +1103,92 @@ def _consume_femis_quantities(
         try:
             if qid_l.startswith("reaction_mag"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_mag_mN", q, sc, is_aggregate_override=is_total_net_rx):
+                if _should_apply("reaction_mag_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
                     metrics["reaction_mag_mN"] = int(round(float(sc)))
+                    exact_bounds["reaction_mag_mN"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("reaction_mag_mN", sc, q, "force_mN")
             elif qid_l.startswith("reaction_fx"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_fx_mN", q, sc, is_aggregate_override=is_total_net_rx):
+                if _should_apply("reaction_fx_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
                     metrics["reaction_fx_mN"] = int(round(float(sc)))
+                    exact_bounds["reaction_fx_mN"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("reaction_fx_mN", sc, q, "force_mN")
             elif qid_l.startswith("reaction_fy"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_fy_mN", q, sc, is_aggregate_override=is_total_net_rx):
+                if _should_apply("reaction_fy_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
                     metrics["reaction_fy_mN"] = int(round(float(sc)))
+                    exact_bounds["reaction_fy_mN"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("reaction_fy_mN", sc, q, "force_mN")
             elif qid_l.startswith("reaction_fz"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
-                if _should_apply("reaction_fz_mN", q, sc, is_aggregate_override=is_total_net_rx):
+                if _should_apply("reaction_fz_mN", q, sc, "force_mN", is_aggregate_override=is_total_net_rx):
                     metrics["reaction_fz_mN"] = int(round(float(sc)))
+                    exact_bounds["reaction_fz_mN"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("reaction_fz_mN", sc, q, "force_mN")
             elif qid_l in ("mesh_mass", "total_mass", "model_mass") or qid_l.startswith("total_mass_"):
                 if str(q.get("method") or "") != "anisotropic_effective_modal_mass":
                     sc = _scale_explicit_unit_frac(val_frac, unit, "mass_g", scales)
-                    if sc >= 0 and _should_apply("mesh_mass_g", q, sc):
+                    if sc >= 0 and _should_apply("mesh_mass_g", q, sc, "mass_g"):
                         metrics["mesh_mass_g"] = int(round(float(sc)))
+                        exact_bounds["mesh_mass_g"] = (math.floor(sc), math.ceil(sc))
                         _update_interval("mesh_mass_g", sc, q, "mass_g")
             elif qid_l in ("mode_1", "mode_1_hz", "mode_1_mhz", "mode_1_khz", "mode_1_freq", "modal_freq_1", "freq_mode_1"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "freq_mHz", scales)
-                if _should_apply("mode_1_mHz", q, sc):
-                    metrics["mode_1_mHz"] = math.floor(max(Fraction(0), sc))
+                if _should_apply("mode_1_mHz", q, sc, "freq_mHz"):
+                    sc_pos = max(Fraction(0), sc)
+                    metrics["mode_1_mHz"] = math.floor(sc_pos)
+                    exact_bounds["mode_1_mHz"] = (math.floor(sc_pos), math.ceil(sc_pos))
                     _update_interval("mode_1_mHz", sc, q, "freq_mHz")
             elif qid_l.startswith("buckling_factor") or qid_l.startswith("buckling_sf") or qid_l.startswith("buckling_mode"):
-                # E6: Buckling factor MUST be dimensionless (reject K, N, etc.!)
+                # E6 + N6: Buckling factor MUST be dimensionless AND kept as exact Fraction until floor!
                 sc = _scale_explicit_unit_frac(val_frac, unit, "dimensionless", scales)
                 _quantity_chrono_key_exact(q, strict_time=strict_json_report)
-                buckling_vals.append(float(sc))
+                buckling_vals.append(sc)
             elif qid_l in ("temp_max", "temp_max_k", "temperature_max", "max_temp", "max_temp_k", "max_temp_mk"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "temp_mK", scales)
-                if _should_apply("max_temp_mK", q, sc):
+                if _should_apply("max_temp_mK", q, sc, "temp_mK"):
                     metrics["max_temp_mK"] = math.ceil(sc)
+                    exact_bounds["max_temp_mK"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("max_temp_mK", sc, q, "temp_mK")
             elif qid_l in ("temp_min", "temp_min_k", "temperature_min", "min_temp", "min_temp_k", "min_temp_mk"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "temp_mK", scales)
-                if _should_apply("min_temp_mK", q, sc):
+                if _should_apply("min_temp_mK", q, sc, "temp_mK"):
                     metrics["min_temp_mK"] = math.floor(sc)
+                    exact_bounds["min_temp_mK"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("min_temp_mK", sc, q, "temp_mK")
             elif qid_l in ("max_disp", "max_disp_um", "disp_max", "displacement_max"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "length_um", scales)
-                if _should_apply("max_disp_um", q, sc):
+                if _should_apply("max_disp_um", q, sc, "length_um"):
                     metrics["max_disp_um"] = math.ceil(sc)
+                    exact_bounds["max_disp_um"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("max_disp_um", sc, q, "length_um")
             elif qid_l in ("max_mises", "max_mises_kpa", "mises_max", "stress_mises_max"):
                 sc = _scale_explicit_unit_frac(val_frac, unit, "stress_kPa", scales)
-                if _should_apply("max_mises_kPa", q, sc):
+                if _should_apply("max_mises_kPa", q, sc, "stress_kPa"):
                     metrics["max_mises_kPa"] = math.ceil(sc)
+                    exact_bounds["max_mises_kPa"] = (math.floor(sc), math.ceil(sc))
                     _update_interval("max_mises_kPa", sc, q, "stress_kPa")
             elif qid_l.startswith("heat_flow") or qid_l.startswith("heat_net") or qid_l.startswith("heat_abs"):
                 heat_items.append(q)
             else:
-                if _should_apply(qid, q, val_frac):
+                if _should_apply(qid, q, val_frac, "raw"):
                     _update_interval(qid, val_frac, q, "raw")
         except ValueError as exc:
             integrity_errors += 1
             integrity_reasons.append(str(exc))
 
     if buckling_vals:
-        neg_vals = [v for v in buckling_vals if v < 0.0]
-        pos_vals = [v for v in buckling_vals if v > 0.0]
+        # N6: Exact Fraction arithmetic all the way to floor (zero float64 truncation on 1.9999999999999999999)!
+        neg_vals = [v for v in buckling_vals if v < 0]
+        pos_vals = [v for v in buckling_vals if v > 0]
         metrics["has_negative_buckling"] = 1 if neg_vals else 0
-        metrics["min_signed_buckling_sf_milli"] = int(math.floor(min(buckling_vals) * 1000.0))
+        min_signed = min(buckling_vals) * 1000
+        metrics["min_signed_buckling_sf_milli"] = math.floor(min_signed)
+        exact_bounds["min_signed_buckling_sf_milli"] = (math.floor(min_signed), math.ceil(min_signed))
         if pos_vals:
-            metrics["buckling_sf_milli"] = int(math.floor(min(pos_vals) * 1000.0))
+            min_pos = min(pos_vals) * 1000
+            metrics["buckling_sf_milli"] = math.floor(min_pos)
+            exact_bounds["buckling_sf_milli"] = (math.floor(min_pos), math.ceil(min_pos))
 
     if heat_items:
         diag = ev.get("diagnostics") or {}
@@ -1173,17 +1229,41 @@ def _consume_femis_quantities(
                 if explicit_net:
                     q_net = explicit_net[0]
                     net_mw = _scale_explicit_unit_frac(_to_exact_fraction(q_net["value"], field="heat_flow_net"), q_net.get("unit"), "heat_mW", scales)
+                    # N4: Cross-check explicit `heat_flow_net` aggregate against exact sum of all ports in final slice!
+                    if per_set_items:
+                        port_sum_mw = sum((v for v, _ in by_loc.values()), Fraction(0))
+                        net_loc = str(q_net.get("location") or "").strip()
+                        if net_loc.startswith("sets:"):
+                            declared_ports = [p.strip() for p in net_loc[5:].split("+") if p.strip()]
+                            present_names = {
+                                (loc[4:] if loc.startswith("set:") else loc)
+                                for loc in by_loc.keys()
+                            }
+                            missing_decl = [p for p in declared_ports if p not in present_names]
+                            if missing_decl:
+                                raise ValueError(
+                                    f"heat_flow_net declares ports {declared_ports}, missing from quantities: {missing_decl}"
+                                )
+                        if abs(net_mw - port_sum_mw) > Fraction(1, 1000):
+                            raise ValueError(
+                                f"heat_flow_net aggregate ({float(net_mw)} mW) disagrees with exact sum of ports "
+                                f"({float(port_sum_mw)} mW); refusing tampered or inconsistent aggregate."
+                            )
                     metrics["heat_net_mW"] = int(round(float(net_mw)))
+                    exact_bounds["heat_net_mW"] = (math.floor(net_mw), math.ceil(net_mw))
                     _update_interval("heat_net_mW", net_mw, q_net, "heat_mW")
                     if not per_set_items:
                         metrics["heat_abs_mW"] = int(round(float(abs(net_mw))))
+                        exact_bounds["heat_abs_mW"] = (math.floor(abs(net_mw)), math.ceil(abs(net_mw)))
                 if per_set_items:
                     last_q = per_set_items[-1]
                     abs_mw = abs(_scale_explicit_unit_frac(_to_exact_fraction(last_q["value"], field="heat_abs"), last_q.get("unit"), "heat_mW", scales))
                     metrics["heat_abs_mW"] = int(round(float(abs_mw)))
+                    exact_bounds["heat_abs_mW"] = (math.floor(abs_mw), math.ceil(abs_mw))
                     if "heat_net_mW" not in metrics:
                         net_sum = sum((v for v, _ in by_loc.values()), Fraction(0))
                         metrics["heat_net_mW"] = int(round(float(net_sum)))
+                        exact_bounds["heat_net_mW"] = (math.floor(net_sum), math.ceil(net_sum))
                     if heat_set:
                         set_matches = [
                             (v_mw, q_item) for loc, (v_mw, q_item) in by_loc.items()
@@ -1191,7 +1271,9 @@ def _consume_femis_quantities(
                             or str(q_item.get("quantity_id") or "") == f"heat_flow_{heat_set}"
                         ]
                         if set_matches:
-                            metrics[f"heat_set_abs_{heat_set}_mW"] = int(round(float(abs(set_matches[-1][0]))))
+                            sm_val = abs(set_matches[-1][0])
+                            metrics[f"heat_set_abs_{heat_set}_mW"] = int(round(float(sm_val)))
+                            exact_bounds[f"heat_set_abs_{heat_set}_mW"] = (math.floor(sm_val), math.ceil(sm_val))
             except ValueError as exc:
                 integrity_errors += 1
                 integrity_reasons.append(str(exc))
@@ -1205,6 +1287,7 @@ def _consume_femis_quantities(
         "integrity_reasons": integrity_reasons,
         "non_finite_errors": non_finite_errors,
         "interval_count": len(intervals),
+        "exact_bounds": exact_bounds,
     }
     return metrics, intervals, buckling_vals, meta
 
@@ -1624,15 +1707,15 @@ def extract_solver_run(
             run_completed = False
 
     bfs = [] if is_json_report else ev.get("results", {}).get("buckling_factors", [])
-    legacy_buckling_vals = [float(b["buckling_factor"]) for b in bfs] if bfs else []
-    all_buckling_vals = list(q_buckling_vals) + legacy_buckling_vals
+    legacy_buckling_vals = [_to_exact_fraction(b["buckling_factor"], field="buckling_factor") for b in bfs] if bfs else []
+    all_buckling_vals: list[Fraction] = list(q_buckling_vals) + legacy_buckling_vals
     if all_buckling_vals:
-        neg_vals = [v for v in all_buckling_vals if v < 0.0]
-        pos_vals = [v for v in all_buckling_vals if v > 0.0]
+        neg_vals = [v for v in all_buckling_vals if v < 0]
+        pos_vals = [v for v in all_buckling_vals if v > 0]
         metrics["has_negative_buckling"] = 1 if neg_vals else 0
-        metrics["min_signed_buckling_sf_milli"] = int(math.floor(min(all_buckling_vals) * 1000.0))
+        metrics["min_signed_buckling_sf_milli"] = math.floor(min(all_buckling_vals) * 1000)
         if pos_vals:
-            metrics["buckling_sf_milli"] = int(math.floor(min(pos_vals) * 1000.0))
+            metrics["buckling_sf_milli"] = math.floor(min(pos_vals) * 1000)
         if bfs:
             lines["buckling_sf_milli"] = bfs[0].get("line")
 

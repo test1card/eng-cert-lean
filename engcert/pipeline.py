@@ -24,6 +24,8 @@ import shutil
 import subprocess
 import tempfile
 import time
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -77,7 +79,7 @@ _MANIFEST_ALLOWED_KEYS = {
 
 
 def load_strict_json(path: Path) -> Any:
-    """Parse JSON fail-closed: reject duplicate keys and NaN/Infinity constants."""
+    """Parse JSON fail-closed: reject duplicate keys, NaN/Infinity, and preserve exact Decimal digits (N7)."""
     def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
@@ -89,11 +91,33 @@ def load_strict_json(path: Path) -> Any:
     def _reject_const(tok: str) -> Any:
         raise ValueError(f"Non-finite JSON constant {tok!r} forbidden in {path}")
 
+    def _parse_dec(tok: str) -> Decimal:
+        try:
+            d = Decimal(tok)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid JSON number {tok!r} in {path}") from exc
+        if not d.is_finite():
+            raise ValueError(f"Non-finite JSON number {tok!r} in {path}")
+        return d
+
     return json.loads(
         path.read_text(encoding="utf-8"),
         object_pairs_hook=_no_dup_pairs,
         parse_constant=_reject_const,
+        parse_float=_parse_dec,
     )
+
+
+def _json_decimal_default(obj: Any) -> Any:
+    """Lossless JSON serializer for Decimal values preserved by `load_strict_json` (N7)."""
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal {obj!r} cannot be serialized to JSON")
+        f = float(obj)
+        if not math.isfinite(f) or (obj != 0 and abs(obj.adjusted()) > 100) or Fraction(Decimal(str(f))) != Fraction(obj):
+            raise ValueError(f"Precision loss serializing Decimal({obj!r}) to JSON float ({f!r})")
+        return f
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 def _strict_bool(v: Any, field: str) -> bool:
@@ -1024,14 +1048,21 @@ def _map_external_status(raw: Any) -> str:
     return "usageError"
 
 
-def _strict_str_list_field(obj: dict[str, Any], key: str) -> tuple[bool, list[str]]:
-    """P0-4 Pass-2 fix: require strict JSON list of non-blank strings; wrong types OR blank items like ' ' fail closed!"""
+def _strict_str_list_field(obj: dict[str, Any], key: str, *, strict_trimmed: bool = False) -> tuple[bool, list[str]]:
+    """P0-4 + N8: require strict JSON list of non-blank strings; reject leading/trailing spaces when `strict_trimmed=True`!"""
     if key not in obj:
         return False, []
     val = obj[key]
-    if not isinstance(val, list) or not all(isinstance(x, str) and bool(x.strip()) for x in val):
+    if not isinstance(val, list):
         return False, []
-    return True, [x.strip() for x in val]
+    out: list[str] = []
+    for x in val:
+        if not isinstance(x, str) or not x.strip():
+            return False, []
+        if strict_trimmed and x != x.strip():
+            return False, []
+        out.append(x.strip())
+    return True, out
 
 
 def _extract_external_check_record(
@@ -1163,6 +1194,22 @@ _REQUIRED_WC_FEM_QUALIFIED_CHECKS = (
 )
 
 
+_WC_FEM_ALLOWED_TOP_KEYS = frozenset({
+    "schema",
+    "clearance_id",
+    "cad_sha256",
+    "solver_sha256",
+    "mode",
+    "dg_thermal_um",
+    "dg_mech_um",
+    "u_num_um",
+    "uncertainty_kind",
+    "provenance",
+    "status",
+    "triad_envelope",
+})
+
+
 def _validate_working_clearance_envelope(
     payload: dict[str, Any],
     *,
@@ -1173,7 +1220,7 @@ def _validate_working_clearance_envelope(
     expected_input_sha256: str | None = None,
     expected_mode: str | None = None,
 ) -> tuple[bool, str]:
-    """Hardened validator (P0-4 + Addendum 1.0.1 X1) for `triad_envelope.v1` inside `working_clearance_{cad,fem}.v1`."""
+    """Hardened validator (P0-4 + Addendum 1.0.1 X1 + N8) for `triad_envelope.v1` inside `working_clearance_{cad,fem}.v1`."""
     if payload.get("schema") != expected_schema:
         return False, ""
     if _contains_agent_assumption(payload):
@@ -1184,7 +1231,7 @@ def _validate_working_clearance_envelope(
     if str(env_obj.get("tool") or "").strip().lower() != expected_tool:
         return False, ""
     tv = env_obj.get("tool_version")
-    if not isinstance(tv, str) or not tv.strip():
+    if not isinstance(tv, str) or not tv.strip() or tv != tv.strip():
         return False, ""
     if str(env_obj.get("check_type") or "").strip() != expected_check_type:
         return False, ""
@@ -1194,17 +1241,51 @@ def _validate_working_clearance_envelope(
         return False, top_st
     if require_pass and top_st != "PASS":
         return False, top_st
-    ok_m, modes_checked = _strict_str_list_field(env_obj, "modes_checked")
-    ok_c, checked_items = _strict_str_list_field(env_obj, "checked_items")
-    ok_s, skipped = _strict_str_list_field(env_obj, "skipped_checks")
+    # N8: Strict untrimmed strings on modes_checked, checked_items, skipped_checks (blocks " gci_positive_bound "!)
+    ok_m, modes_checked = _strict_str_list_field(env_obj, "modes_checked", strict_trimmed=True)
+    ok_c, checked_items = _strict_str_list_field(env_obj, "checked_items", strict_trimmed=True)
+    ok_s, skipped = _strict_str_list_field(env_obj, "skipped_checks", strict_trimmed=True)
     ok_l, open_limitations = _strict_str_list_field(env_obj, "open_limitations")
     if not (ok_m and ok_c and ok_s and ok_l) or len(skipped) > 0:
         return False, top_st
     if not checked_items:
         return False, top_st
+    # N8: Reject top-level blocker fields (`open_limitations`, `load_drift_contaminated`) everywhere!
+    if "open_limitations" in payload:
+        top_ol = payload.get("open_limitations")
+        if not isinstance(top_ol, list) or len(top_ol) > 0:
+            return False, top_st
+    if payload.get("load_drift_contaminated") is True:
+        return False, top_st
+    # N8: `triad_envelope.cad_sha256` MUST be a valid non-null 64-hex string matching top-level `cad_sha256`!
+    top_cad = str(payload.get("cad_sha256") or "").strip()
+    env_cad_raw = env_obj.get("cad_sha256")
+    if not isinstance(env_cad_raw, str) or not _is_hex64(env_cad_raw) or not _is_hex64(top_cad):
+        return False, top_st
+    if env_cad_raw.lower() != top_cad.lower():
+        return False, top_st
+    # N8: Check revision consistency between top-level and envelope
+    env_rev_raw = env_obj.get("revision")
+    top_rev_raw = payload.get("revision")
+    if env_rev_raw is not None and (not isinstance(env_rev_raw, str) or not env_rev_raw.strip() or env_rev_raw != env_rev_raw.strip()):
+        return False, top_st
+    if top_rev_raw is not None and (not isinstance(top_rev_raw, str) or not top_rev_raw.strip()):
+        return False, top_st
+    if env_rev_raw is not None and top_rev_raw is not None and env_rev_raw.strip() != top_rev_raw.strip():
+        return False, top_st
     if expected_check_type == "working_clearance_fem" and top_st == "QUALIFIED":
-        checked_set = set(checked_items)
-        if any(req_chk not in checked_set for req_chk in _REQUIRED_WC_FEM_QUALIFIED_CHECKS):
+        # N8: Strict top-level key allowlist for QUALIFIED working_clearance_fem.v1 (blocks stray blocker flags!)
+        if any(k not in _WC_FEM_ALLOWED_TOP_KEYS for k in payload):
+            return False, top_st
+        # N8: Exact 7 unique canonical checked_items (no extras, no duplicates, no whitespace!)
+        if (
+            len(checked_items) != len(_REQUIRED_WC_FEM_QUALIFIED_CHECKS)
+            or len(set(checked_items)) != len(_REQUIRED_WC_FEM_QUALIFIED_CHECKS)
+            or set(checked_items) != set(_REQUIRED_WC_FEM_QUALIFIED_CHECKS)
+        ):
+            return False, top_st
+        # N8: QUALIFIED working_clearance_fem requires explicit non-null revision in triad_envelope!
+        if not isinstance(env_rev_raw, str) or not env_rev_raw.strip():
             return False, top_st
         # Addendum 1.0.1 §9.1 (X1): ANY non-empty blocker / open_limitations blocks QUALIFIED!
         if len(open_limitations) > 0:
@@ -1219,10 +1300,6 @@ def _validate_working_clearance_envelope(
     if expected_input_sha256 and env_in_sha.lower() != expected_input_sha256.lower():
         return False, top_st
     if expected_mode and (not modes_checked or expected_mode not in modes_checked):
-        return False, top_st
-    top_cad = str(payload.get("cad_sha256") or "").strip()
-    env_cad = str(env_obj.get("cad_sha256") or "").strip()
-    if env_cad and top_cad and env_cad.lower() != top_cad.lower():
         return False, top_st
     return True, top_st
 
@@ -1482,6 +1559,35 @@ def audit_project(
         runs.append(rec)
         run_prov.append(prov)
 
+    # N5: Apply conservative directional integer rounding (`floor` for >=, `ceil` for <=, non-match for exact == on fractional!)
+    prov_by_run = {str(p["runId"]): p for p in run_prov}
+    for r_rec in runs:
+        rid = str(r_rec["runId"])
+        eb = (prov_by_run.get(rid, {}).get("femisQuantities") or {}).get("exact_bounds") or {}
+        if not eb:
+            continue
+        metrics_by_key = {m["key"]: m for m in r_rec["metrics"]}
+        for mkey, (lo_i, hi_i) in eb.items():
+            if lo_i == hi_i or mkey not in metrics_by_key:
+                continue
+            chosen: int | None = None
+            for req in charter["requirements"]:
+                if req.get("runId") != rid or req.get("metric") != mkey:
+                    continue
+                rt = req.get("type")
+                if rt == "runLowerBound" and lo_i < int(req["minVal"]):
+                    chosen = lo_i
+                    break
+                if rt == "runUpperBound" and hi_i > int(req["maxVal"]):
+                    chosen = hi_i
+                    break
+                if rt == "runParity" and int(req.get("absTol", 0)) == 0 and int(req.get("relTolPermille", 0)) == 0:
+                    tgt = int(req["target"])
+                    chosen = hi_i if tgt == lo_i else lo_i
+                    break
+            if chosen is not None:
+                metrics_by_key[mkey]["value"] = chosen
+
     gcis, gci_prov = [], []
     for gci_spec in raw_manifest.get("gciStudies", []):
         rec, prov = extract_gci_study(gci_spec, base_dir=base_dir)
@@ -1538,6 +1644,7 @@ def audit_project(
                 },
                 indent=2,
                 ensure_ascii=False,
+                default=_json_decimal_default,
             ) + "\n",
             encoding="utf-8",
         )

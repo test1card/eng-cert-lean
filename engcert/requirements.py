@@ -81,8 +81,27 @@ def _to_exact_frac(val: Any, *, field: str) -> Fraction:
     raise ValueError(f"{field} must be finite number, got {val!r}")
 
 
+def _lossless_export_float(val: Any, *, field: str) -> float:
+    """N7: Convert exact numeric value to JSON float ONLY if zero precision is lost."""
+    exact = _to_exact_frac(val, field=field)
+    f = float(val)
+    if not math.isfinite(f) or Fraction(Decimal(str(f))) != exact:
+        raise ValueError(
+            f"Precision loss exporting {field}={val!r} to JSON float ({f!r}); refusing silent truncation."
+        )
+    return f
+
+
+def _preserve_exact_num(val: Any, *, field: str) -> int | float | Decimal:
+    """N7: Validate finite number while preserving exact `Decimal` digits (no premature float64 cast)."""
+    _to_exact_frac(val, field=field)
+    if isinstance(val, (int, Decimal)):
+        return val
+    return float(val)
+
+
 def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
-    """Validate a single `triad_requirement.v1` entry fail-closed (Addendum 1.0.1 §9.2 + X2/X3/X4)."""
+    """Validate a single `triad_requirement.v1` entry fail-closed (Addendum 1.0.1 §9.2 + X2/X3/X4/N7)."""
     if not isinstance(req, dict):
         raise ValueError(f"triad_requirement[{idx}] must be a JSON object")
     if req.get("schema") != TRIAD_REQUIREMENT_SCHEMA:
@@ -108,8 +127,7 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
     op = crit.get("op")
     if op not in VALID_CRITERION_OPS:
         raise ValueError(f"triad_requirement[{req['id']}] invalid criterion.op {op!r}")
-    limit = crit.get("limit")
-    _to_exact_frac(limit, field=f"triad_requirement[{req['id']}].criterion.limit")
+    limit = _preserve_exact_num(crit.get("limit"), field=f"triad_requirement[{req['id']}].criterion.limit")
     unit_raw = crit.get("unit")
     if not isinstance(unit_raw, str) or unit_raw.strip() not in CANONICAL_UNITS:
         raise ValueError(
@@ -121,7 +139,7 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
     crit_out: dict[str, Any] = {
         "metric": crit["metric"].strip(),
         "op": op,
-        "limit": float(limit),
+        "limit": limit,
         "unit": unit_clean,
     }
     if op == "within":
@@ -135,12 +153,12 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
             af = _to_exact_frac(abs_tol, field=f"triad_requirement[{req['id']}].criterion.abs_tol")
             if af < 0:
                 raise ValueError(f"triad_requirement[{req['id']}] negative abs_tol forbidden")
-            crit_out["abs_tol"] = float(abs_tol)
+            crit_out["abs_tol"] = _preserve_exact_num(abs_tol, field=f"triad_requirement[{req['id']}].criterion.abs_tol")
         if rel_tol is not None:
             rf = _to_exact_frac(rel_tol, field=f"triad_requirement[{req['id']}].criterion.rel_tol")
             if rf < 0:
                 raise ValueError(f"triad_requirement[{req['id']}] negative rel_tol forbidden")
-            crit_out["rel_tol"] = float(rel_tol)
+            crit_out["rel_tol"] = _preserve_exact_num(rel_tol, field=f"triad_requirement[{req['id']}].criterion.rel_tol")
     else:
         for tol_k in ("abs_tol", "rel_tol"):
             if tol_k in crit and crit.get(tol_k) is not None:
@@ -299,6 +317,40 @@ def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tu
     )
 
 
+def _convert_tolerance_to_charter_frac(metric: str, unit: str, value: Any) -> tuple[str, Fraction]:
+    """N12: Convert a tolerance DIFFERENCE (`abs_tol`) to EngCert target units WITHOUT affine temperature offset!
+
+    For `degC`, `ΔT = 1 °C` equals `1000 mK` (NEVER `(1 + 273.15) * 1000 = 274150 mK`!).
+    """
+    m = metric.strip()
+    u = unit.strip()
+    v = _to_exact_frac(value, field=f"tolerance({m})")
+    if m in ("temp_max_K", "max_temp_K", "max_temp_mK", "temp_max", "temperature_max") and u == "degC":
+        return "max_temp_mK", v * 1000
+    if m in ("temp_min_K", "min_temp_K", "min_temp_mK", "temp_min", "temperature_min") and u == "degC":
+        return "min_temp_mK", v * 1000
+    return _convert_criterion_to_charter_frac(metric, unit, value)
+
+
+def _merge_requirement_provenance(req_id: str, t_prov: Any, c_prov: Any) -> str | None:
+    """N1: Validate and merge provenance from `triadRequirements` and `requirements`; fail closed on conflict."""
+    tp: str | None = None
+    if t_prov is not None:
+        if not isinstance(t_prov, str) or t_prov.strip() not in VALID_PROVENANCES:
+            raise ValueError(f"Invalid triadRequirement provenance {t_prov!r} on requirement {req_id!r}")
+        tp = t_prov.strip()
+    cp: str | None = None
+    if c_prov is not None:
+        if not isinstance(c_prov, str) or c_prov.strip() not in VALID_PROVENANCES:
+            raise ValueError(f"Invalid Charter provenance {c_prov!r} on requirement {req_id!r}")
+        cp = c_prov.strip()
+    if tp is not None and cp is not None and tp != cp:
+        raise ValueError(
+            f"Conflicting provenance for requirement {req_id!r}: triadRequirement={tp!r} != Charter={cp!r}"
+        )
+    return tp if tp is not None else cp
+
+
 def _export_charter_metric_to_canonical(metric: str, value_int: int, *, abs_tol_int: int = 0) -> tuple[str, float, str, float | None]:
     """X4: Map EngCert integer Charter metric -> `(exported_metric, float_value, §9.2 canonical unit, abs_tol_in_unit)`.
 
@@ -342,6 +394,8 @@ def validate_triad_charter_alignment(
                 f"Semantic mismatch for requirement '{tid}': triadRequirement mode={treq['mode']!r} "
                 f"!= Charter mode={creq['mode']!r}"
             )
+        # N1: Reject conflicting provenance between triadRequirement and Charter requirement
+        _merge_requirement_provenance(tid, treq.get("provenance"), creq.get("provenance"))
         crit = treq["criterion"]
         op = crit["op"]
         m_key, scaled_frac = _convert_criterion_to_charter_frac(crit["metric"], crit["unit"], crit["limit"])
@@ -395,11 +449,28 @@ def validate_triad_charter_alignment(
                         f"Semantic mismatch for '{tid}': triadRequirement ({op} {float(scaled_frac)}) "
                         f"!= Charter runParity (target={creq['target']})"
                     )
-                if op == "==" and (int(creq.get("absTol", 0)) != 0 or int(creq.get("relTolPermille", 0)) != 0):
-                    raise ValueError(
-                        f"Semantic mismatch for '{tid}': triadRequirement exact '==' "
-                        f"!= Charter runParity with non-zero tolerances (absTol={creq.get('absTol')}, relTolPermille={creq.get('relTolPermille')})"
-                    )
+                ch_abs = Fraction(int(creq.get("absTol", 0)))
+                ch_rel = Fraction(int(creq.get("relTolPermille", 0)))
+                if op == "==":
+                    if ch_abs != 0 or ch_rel != 0:
+                        raise ValueError(
+                            f"Semantic mismatch for '{tid}': triadRequirement exact '==' "
+                            f"!= Charter runParity with non-zero tolerances (absTol={creq.get('absTol')}, relTolPermille={creq.get('relTolPermille')})"
+                        )
+                else:
+                    # N2 & N12: verify BOTH normalized tolerances (abs_tol and rel_tol) match Charter!
+                    exp_abs = Fraction(0)
+                    if crit.get("abs_tol") is not None:
+                        _, exp_abs = _convert_tolerance_to_charter_frac(crit["metric"], crit["unit"], crit["abs_tol"])
+                    exp_rel = Fraction(0)
+                    if crit.get("rel_tol") is not None:
+                        exp_rel = _to_exact_frac(crit["rel_tol"], field=f"triadRequirement[{tid}].rel_tol") * 1000
+                    if exp_abs != ch_abs or exp_rel != ch_rel:
+                        raise ValueError(
+                            f"Semantic mismatch for '{tid}': triadRequirement within tolerances "
+                            f"(abs={float(exp_abs)}, rel={float(exp_rel)} permille) "
+                            f"!= Charter runParity (absTol={creq.get('absTol', 0)}, relTolPermille={creq.get('relTolPermille', 0)})"
+                        )
 
 
 def map_triad_requirement_to_charter_req(
@@ -507,13 +578,22 @@ def map_triad_requirement_to_charter_req(
                 **extra_prov,
             }
         if op == "within":
-            abs_tol = int(b.get("absTol", 0))
-            if "abs_tol" in crit and "absTol" not in b:
-                _, at_frac = _convert_criterion_to_charter_frac(crit["metric"], crit["unit"], crit["abs_tol"])
-                abs_tol = math.floor(at_frac)
-            rel_tol = int(b.get("relTolPermille", 0))
-            if "rel_tol" in crit and "relTolPermille" not in b:
-                rel_tol = math.floor(_to_exact_frac(crit["rel_tol"], field="rel_tol") * 1000)
+            # N2 & N12: exact normalized tolerances (no degC +273.15 shift on ΔT, no silent override by binding!)
+            crit_abs_tol = 0
+            if crit.get("abs_tol") is not None:
+                _, at_frac = _convert_tolerance_to_charter_frac(crit["metric"], crit["unit"], crit["abs_tol"])
+                crit_abs_tol = math.floor(at_frac)
+            crit_rel_tol = 0
+            if crit.get("rel_tol") is not None:
+                crit_rel_tol = math.floor(_to_exact_frac(crit["rel_tol"], field="rel_tol") * 1000)
+            if "absTol" in b and int(b["absTol"]) != crit_abs_tol:
+                raise ValueError(
+                    f"Binding absTol={b['absTol']} conflicts with criterion.abs_tol ({crit_abs_tol}) on '{rid}'"
+                )
+            if "relTolPermille" in b and int(b["relTolPermille"]) != crit_rel_tol:
+                raise ValueError(
+                    f"Binding relTolPermille={b['relTolPermille']} conflicts with criterion.rel_tol ({crit_rel_tol}) on '{rid}'"
+                )
             return {
                 "reqId": rid,
                 "type": "runParity",
@@ -521,8 +601,8 @@ def map_triad_requirement_to_charter_req(
                 "runId": run_id,
                 "metric": m_key,
                 "target": int(round(float(scaled_frac))),
-                "absTol": abs_tol,
-                "relTolPermille": rel_tol,
+                "absTol": crit_abs_tol,
+                "relTolPermille": crit_rel_tol,
                 "dependsOn": list(treq["depends_on"]),
                 **extra_prov,
             }
@@ -565,6 +645,7 @@ def map_triad_requirement_to_charter_req(
             "requiredItems": list(b.get("requiredItems") or []),
             "allowedSkipped": list(b.get("allowedSkipped") or []),
             "dependsOn": list(treq["depends_on"]),
+            **extra_prov,
         }
 
     if b.get("packageId") and b.get("rkdCharter"):
@@ -575,6 +656,7 @@ def map_triad_requirement_to_charter_req(
             "packageId": str(b["packageId"]),
             "rkdCharter": dict(b["rkdCharter"]),
             "dependsOn": list(treq["depends_on"]),
+            **extra_prov,
         }
 
     return None
@@ -634,13 +716,28 @@ def export_charter_to_triad_requirements(
         else:
             a_status = "PROVED"
 
-        if rid in existing_by_id:
-            entry = dict(existing_by_id[rid])
-            # X2: Never promote an `agent_assumption` requirement to PROVED on export!
-            if entry.get("provenance") == "agent_assumption" and a_status == "PROVED":
-                entry["analysis_status"] = "INCONCLUSIVE"
-            else:
-                entry["analysis_status"] = a_status
+        # N1: Merge provenance from BOTH triadRequirements and Charter requirements BEFORE branching!
+        existing_entry = existing_by_id.get(rid)
+        merged_prov = _merge_requirement_provenance(
+            rid,
+            existing_entry.get("provenance") if existing_entry is not None else None,
+            req.get("provenance"),
+        )
+        if merged_prov == "agent_assumption" and a_status == "PROVED":
+            a_status = "INCONCLUSIVE"
+
+        if existing_entry is not None:
+            entry = dict(existing_entry)
+            crit_e = dict(entry["criterion"])
+            crit_e["limit"] = _lossless_export_float(crit_e["limit"], field=f"{rid}.criterion.limit")
+            if "abs_tol" in crit_e:
+                crit_e["abs_tol"] = _lossless_export_float(crit_e["abs_tol"], field=f"{rid}.criterion.abs_tol")
+            if "rel_tol" in crit_e:
+                crit_e["rel_tol"] = _lossless_export_float(crit_e["rel_tol"], field=f"{rid}.criterion.rel_tol")
+            entry["criterion"] = crit_e
+            entry["analysis_status"] = a_status
+            if merged_prov is not None:
+                entry["provenance"] = merged_prov
             out.append(entry)
             continue
 
@@ -705,15 +802,7 @@ def export_charter_to_triad_requirements(
                 "triad_requirement.v1 criterion without an explicit triadRequirements entry."
             )
 
-        req_prov = req.get("provenance")
-        if req_prov is not None:
-            pr_clean = str(req_prov).strip()
-            if pr_clean not in VALID_PROVENANCES:
-                raise ValueError(f"Invalid provenance {req_prov!r} on requirement {rid!r}")
-            if pr_clean == "agent_assumption" and a_status == "PROVED":
-                a_status = "INCONCLUSIVE"
-        else:
-            pr_clean = None
+        pr_clean = merged_prov
 
         entry_out: dict[str, Any] = {
             "schema": TRIAD_REQUIREMENT_SCHEMA,
@@ -736,7 +825,17 @@ def export_charter_to_triad_requirements(
 
     for tid, entry in existing_by_id.items():
         if tid not in seen:
-            out.append(dict(entry))
+            e_copy = dict(entry)
+            crit_e = dict(e_copy["criterion"])
+            crit_e["limit"] = _lossless_export_float(crit_e["limit"], field=f"{tid}.criterion.limit")
+            if "abs_tol" in crit_e:
+                crit_e["abs_tol"] = _lossless_export_float(crit_e["abs_tol"], field=f"{tid}.criterion.abs_tol")
+            if "rel_tol" in crit_e:
+                crit_e["rel_tol"] = _lossless_export_float(crit_e["rel_tol"], field=f"{tid}.criterion.rel_tol")
+            e_copy["criterion"] = crit_e
+            if e_copy.get("provenance") == "agent_assumption" and e_copy.get("analysis_status") == "PROVED":
+                e_copy["analysis_status"] = "INCONCLUSIVE"
+            out.append(e_copy)
     return out
 
 
