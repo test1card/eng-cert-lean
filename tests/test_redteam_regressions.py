@@ -2039,3 +2039,115 @@ def test_rt32_astra_reaudit_n1_to_n8_n12(tmp_path):
         expected_mode=fem_ok["mode"],
     )
     assert ok_good is True and st_good == "QUALIFIED"
+
+
+def test_rt33_astra_round3_s1_to_s5(tmp_path):
+    """Direct regression suite for ALL 5 Astra Round-3 P0s (S1-S5) + positive controls."""
+    from engcert.requirements import (
+        export_charter_to_triad_requirements,
+        map_triad_requirement_to_charter_req,
+        validate_triad_charter_alignment,
+        validate_triad_requirement,
+    )
+
+    demo_dir = ROOT / "cases/working_clearance_demo"
+    step_p = demo_dir / "shield_s1_vessel.step"
+    cad_sha = _sha256(step_p)
+    src_sha = "1" * 64
+    ch_wc = json.loads((demo_dir / "charter.json").read_text(encoding="utf-8"))
+    tr0 = ch_wc["triadRequirements"][0]
+
+    q_base = {
+        "schema": "femis.quantity.v1", "quantity_id": "temp_max", "value": 69, "unit": "K",
+        "step": 1, "increment": 1, "time": 1, "mode": "cryo", "location": "set:F",
+        "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": cad_sha,
+        "provenance": "computed_solver", "status": "QUALIFIED",
+        "uncertainty": {"kind": "gci_bound", "unit": "K", "half_width": 0.00001},
+    }
+
+    def _audit_qs(qs_raw: str, req_obj: dict, *, checked: list[str]) -> dict:
+        qp = tmp_path / "q_s.json"
+        qp.write_text(
+            '{"status":"PASS","audit":{"overall":"PASS"},"triad_envelope":{"schema":"triad_envelope.v1","tool":"femis",'
+            '"tool_version":"1.3.0","check_type":"solver_evidence","revision":"Rev 1","cad_sha256":"' + cad_sha + '",'
+            '"input_sha256":"' + src_sha + '","modes_checked":["cryo"],"checked_items":' + json.dumps(checked) + ','
+            '"skipped_checks":[],"open_limitations":[],"status":"PASS"},"evidence":{"solver":"CalculiX",'
+            '"primary_artifact":{"sha256":"' + src_sha + '"},"diagnostics":{"run_completed":true,"errors":0},'
+            '"quantities":' + qs_raw + '}}',
+            encoding="utf-8",
+        )
+        cp = tmp_path / "ch_s.json"
+        cp.write_text(
+            json.dumps(
+                {
+                    "projectName": "S_Probe",
+                    "requiredModes": [{"name": "cryo", "kind": "physics"}],
+                    "allowedDetachedParts": [], "allowedCollisions": [],
+                    "requirements": [req_obj],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mp = tmp_path / "mf_s.json"
+        mp.write_text(
+            json.dumps({"revision": "Rev 1", "geometry": {"stepPath": str(step_p)}, "runs": [{"runId": "r", "mode": "cryo", "unitSystem": "SI-m", "path": str(qp)}]}),
+            encoding="utf-8",
+        )
+        return audit_project(cp, mp)
+
+    # --- S1: runParity with non-zero tolerance rejects 1.4 mW vs 0±1 mW and 68.9999 K vs 70±1 K ---
+    req_h1 = {"reqId": "H", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "heat_net_mW", "target": 0, "absTol": 1, "relTolPermille": 0}
+    q_s_sink = dict(q_base, quantity_id="heat_flow_SINK", location="set:SINK", unit="W", value=-17.0, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.00001})
+    q_s_src_14 = dict(q_base, quantity_id="heat_flow_SRC", location="set:SRC", unit="W", value=17.0014, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.00001})
+    q_s_net_14 = dict(q_base, quantity_id="heat_flow_net", location="sets:SINK+SRC", unit="W", value=0.0014, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.00001})
+    q_s_src_09 = dict(q_base, quantity_id="heat_flow_SRC", location="set:SRC", unit="W", value=17.0009, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.00001})
+    q_s_net_09 = dict(q_base, quantity_id="heat_flow_net", location="sets:SINK+SRC", unit="W", value=0.0009, uncertainty={"kind": "gci_bound", "unit": "W", "half_width": 0.00001})
+    assert _audit_qs(json.dumps([q_s_sink, q_s_src_14, q_s_net_14]), req_h1, checked=["heat_flow"])["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([q_s_sink, q_s_src_09, q_s_net_09]), req_h1, checked=["heat_flow"])["outcome"] == "PROVED"
+
+    req_t1k = {"reqId": "T", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "max_temp_mK", "target": 70000, "absTol": 1000, "relTolPermille": 0}
+    assert _audit_qs(json.dumps([dict(q_base, value="VAL")]).replace('"VAL"', "68.9999"), req_t1k, checked=["temp_max"])["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([dict(q_base, value=69)]), req_t1k, checked=["temp_max"])["outcome"] == "PROVED"
+
+    # --- S2: heat_flow_net with `sets:SINK+SRC` rejects BOTH missing all ports (`none`) AND extra undeclared port (`Z`) ---
+    req_h0 = {"reqId": "H", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "heat_net_mW", "target": 0, "absTol": 0, "relTolPermille": 0}
+    req_hm2 = {"reqId": "H", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "heat_net_mW", "target": -2000, "absTol": 0, "relTolPermille": 0}
+    q_p_src = dict(q_s_sink, quantity_id="heat_flow_SRC", location="set:SRC", value=15.0)
+    q_p_net_ok = dict(q_s_sink, quantity_id="heat_flow_net", location="sets:SINK+SRC", value=-2.0)
+    q_p_net_0 = dict(q_s_sink, quantity_id="heat_flow_net", location="sets:SINK+SRC", value=0.0)
+    q_p_extra = dict(q_s_sink, quantity_id="heat_flow_Z", location="set:Z", value=2.0)
+    assert _audit_qs(json.dumps([q_s_sink, q_p_src, q_p_net_ok]), req_hm2, checked=["heat_flow"])["outcome"] == "PROVED"
+    assert _audit_qs(json.dumps([q_p_net_0]), req_h0, checked=["heat_flow"])["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([q_s_sink, q_p_src, q_p_net_0, q_p_extra]), req_h0, checked=["heat_flow"])["outcome"] == "REFUTED"
+
+    # --- S3: Conflicting duplicate reaction_fx_FIXED (20 N vs 5 N) MUST REFUTE in BOTH orderings! ---
+    q_fx20 = dict(q_base, quantity_id="reaction_fx_FIXED", location="set:FIXED", unit="N", value=20.0, uncertainty={"kind": "gci_bound", "unit": "N", "half_width": 0.00001})
+    q_fx5 = dict(q_fx20, value=5.0)
+    req_fx10 = {"reqId": "R", "type": "runUpperBound", "mode": "cryo", "runId": "r", "metric": "reaction_fx_mN", "maxVal": 10000}
+    assert _audit_qs(json.dumps([q_fx20]), req_fx10, checked=["reaction_fx"])["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([q_fx20, q_fx5]), req_fx10, checked=["reaction_fx"])["outcome"] == "REFUTED"
+    assert _audit_qs(json.dumps([q_fx5, q_fx20]), req_fx10, checked=["reaction_fx"])["outcome"] == "REFUTED"
+
+    # --- S4: artifactBound derives [minVal, maxVal] strictly from criterion; rejects binding absTol=10 vs criterion ±1 ---
+    tr_art = validate_triad_requirement(
+        dict(tr0, id="A", mode="cryo", owner_tool="engcert", target_object="a", criterion={"metric": "heat_net_mW", "op": "within", "limit": 0, "unit": "mW", "abs_tol": 1})
+    )
+    mapped_art_ok = map_triad_requirement_to_charter_req(tr_art, binding={"artifactId": "a"})
+    assert mapped_art_ok is not None and mapped_art_ok["minVal"] == -1 and mapped_art_ok["maxVal"] == 1
+    validate_triad_charter_alignment([tr_art], [mapped_art_ok])
+    with pytest.raises(ValueError, match="conflicts with criterion tolerance"):
+        map_triad_requirement_to_charter_req(tr_art, binding={"artifactId": "a", "absTol": 10})
+    with pytest.raises(ValueError, match="Semantic mismatch"):
+        validate_triad_charter_alignment([tr_art], [dict(mapped_art_ok, minVal=-10, maxVal=10)])
+
+    # --- S5: Duplicate requirement IDs within triadRequirements OR requirements rejected BEFORE dict construction! ---
+    tr_clean = dict(tr0, experimental_status="NOT_REQUIRED")
+    ch_dup = dict(ch_wc, triadRequirements=[dict(tr_clean, provenance="agent_assumption"), tr_clean])
+    with pytest.raises(ValueError, match="Duplicate requirement ID"):
+        export_charter_to_triad_requirements(ch_dup)
+    with pytest.raises(ValueError, match="Duplicate requirement ID"):
+        validate_triad_charter_alignment(ch_dup["triadRequirements"], ch_wc["requirements"])
+    ch_dup_p = tmp_path / "ch_dup.json"
+    ch_dup_p.write_text(json.dumps(ch_dup), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate requirement ID"):
+        audit_project(ch_dup_p, demo_dir / "manifest_proved.json")

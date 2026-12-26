@@ -929,6 +929,7 @@ def _consume_femis_quantities(
     metrics: dict[str, int] = {}
     exact_bounds: dict[str, tuple[int, int]] = {}
     metric_chrono: dict[str, tuple[tuple[int, int, Fraction], tuple[Any, ...], bool]] = {}
+    reaction_support_chrono: dict[tuple[str, str, str], tuple[tuple[int, int, Fraction], tuple[Any, ...]]] = {}
     poisoned_metrics: set[str] = set()
     intervals_by_key: dict[str, dict[str, Any]] = {}
     has_agent_assumption = False
@@ -969,17 +970,39 @@ def _consume_femis_quantities(
         *,
         is_aggregate_override: bool = False,
     ) -> bool:
-        """E4 + N3: Reject older steps overwriting newer AND reject ANY conflicting duplicate (value/uncertainty/provenance)!"""
+        """E4 + N3 + S3: Reject older steps overwriting newer AND reject ANY conflicting duplicate (including same-support reactions)!"""
         nonlocal integrity_errors
         ck = _quantity_chrono_key_exact(q, strict_time=strict_json_report)
         sig = _quantity_sig(q, scaled_val, category)
+
+        # S3: Check per-(metric, quantity_id, location) duplicate conflict BEFORE multi-support aggregation!
+        if metric_key.startswith("reaction_"):
+            rkey = (metric_key, str(q.get("quantity_id") or "").strip(), str(q.get("location") or "").strip())
+            prev_r = reaction_support_chrono.get(rkey)
+            if prev_r is not None:
+                prev_r_ck, prev_r_sig = prev_r
+                if ck < prev_r_ck:
+                    return False
+                if ck == prev_r_ck:
+                    if sig != prev_r_sig:
+                        integrity_errors += 1
+                        integrity_reasons.append(f"conflicting_duplicate_reaction:{rkey}@{ck}")
+                        poisoned_metrics.add(metric_key)
+                        metrics.pop(metric_key, None)
+                        exact_bounds.pop(metric_key, None)
+                        intervals_by_key.pop(metric_key, None)
+                    return False
+            reaction_support_chrono[rkey] = (ck, sig)
+
         prev = metric_chrono.get(metric_key)
         if prev is not None:
             prev_ck, prev_sig, prev_is_agg = prev
             if ck < prev_ck:
                 return False
             if ck == prev_ck:
-                # For multi-set reactions, FEMis appends `reaction_*_total_net` after per-set records.
+                if metric_key in poisoned_metrics:
+                    return False
+                # For multi-set reactions, FEMis appends `reaction_*_total_net` after distinct per-set records.
                 if is_aggregate_override and not prev_is_agg:
                     metric_chrono[metric_key] = (ck, sig, True)
                     return True
@@ -988,8 +1011,6 @@ def _consume_femis_quantities(
                 if metric_key.startswith("reaction_") and not is_aggregate_override and not prev_is_agg:
                     metric_chrono[metric_key] = (ck, sig, False)
                     return True
-                if metric_key in poisoned_metrics:
-                    return False
                 # N3: Compare full signature (value + uncertainty kind/half_width + provenance)!
                 if sig != prev_sig:
                     integrity_errors += 1
@@ -1229,21 +1250,23 @@ def _consume_femis_quantities(
                 if explicit_net:
                     q_net = explicit_net[0]
                     net_mw = _scale_explicit_unit_frac(_to_exact_fraction(q_net["value"], field="heat_flow_net"), q_net.get("unit"), "heat_mW", scales)
-                    # N4: Cross-check explicit `heat_flow_net` aggregate against exact sum of all ports in final slice!
+                    net_loc = str(q_net.get("location") or "").strip()
+                    present_names = {
+                        (loc[4:] if loc.startswith("set:") else loc)
+                        for loc in by_loc.keys()
+                    }
+                    # S2 + N4: For `sets:...` aggregate, require EXACT non-empty set equality `declared_ports == actual_ports` BEFORE summing!
+                    if net_loc.startswith("sets:"):
+                        declared_ports = [p.strip() for p in net_loc[5:].split("+") if p.strip()]
+                        if not declared_ports or len(set(declared_ports)) != len(declared_ports):
+                            raise ValueError(f"Invalid or empty declared port list in heat_flow_net location {net_loc!r}")
+                        declared_set = set(declared_ports)
+                        if present_names != declared_set:
+                            raise ValueError(
+                                f"heat_flow_net declared ports {sorted(declared_set)} != actual port quantities {sorted(present_names)}"
+                            )
                     if per_set_items:
                         port_sum_mw = sum((v for v, _ in by_loc.values()), Fraction(0))
-                        net_loc = str(q_net.get("location") or "").strip()
-                        if net_loc.startswith("sets:"):
-                            declared_ports = [p.strip() for p in net_loc[5:].split("+") if p.strip()]
-                            present_names = {
-                                (loc[4:] if loc.startswith("set:") else loc)
-                                for loc in by_loc.keys()
-                            }
-                            missing_decl = [p for p in declared_ports if p not in present_names]
-                            if missing_decl:
-                                raise ValueError(
-                                    f"heat_flow_net declares ports {declared_ports}, missing from quantities: {missing_decl}"
-                                )
                         if abs(net_mw - port_sum_mw) > Fraction(1, 1000):
                             raise ValueError(
                                 f"heat_flow_net aggregate ({float(net_mw)} mW) disagrees with exact sum of ports "

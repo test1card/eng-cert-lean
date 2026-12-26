@@ -206,8 +206,33 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
     return out
 
 
+def _assert_unique_requirement_ids(
+    triad_reqs: list[dict[str, Any]],
+    charter_reqs: list[dict[str, Any]],
+) -> None:
+    """S5: Reject duplicate normalized IDs within EACH collection BEFORE building any dictionary!"""
+    seen_t: set[str] = set()
+    for idx, raw in enumerate(triad_reqs):
+        if isinstance(raw, dict) and raw.get("id") is not None:
+            tid = str(raw["id"]).strip()
+            if tid in seen_t:
+                raise ValueError(f"Duplicate requirement ID {tid!r} inside triadRequirements (index {idx})")
+            seen_t.add(tid)
+    seen_c: set[str] = set()
+    for idx, raw in enumerate(charter_reqs):
+        if isinstance(raw, dict) and raw.get("reqId") is not None:
+            cid = str(raw["reqId"]).strip()
+            if cid in seen_c:
+                raise ValueError(f"Duplicate requirement ID {cid!r} inside Charter requirements (index {idx})")
+            seen_c.add(cid)
+
+
 def assert_no_unconfirmed_requirement_provenance(charter: dict[str, Any]) -> None:
-    """X2: Fail closed in `audit`/`verify` if any requirement carries `provenance == 'agent_assumption'`."""
+    """X2 + S5: Reject duplicate IDs and fail closed in `audit`/`verify` if any requirement carries `agent_assumption`."""
+    _assert_unique_requirement_ids(
+        list(charter.get("triadRequirements", [])),
+        list(charter.get("requirements", [])),
+    )
     for idx, raw in enumerate(charter.get("triadRequirements", [])):
         if isinstance(raw, dict) and raw.get("provenance") is not None:
             pr = str(raw["provenance"]).strip()
@@ -382,10 +407,11 @@ def validate_triad_charter_alignment(
     triad_reqs: list[dict[str, Any]],
     charter_reqs: list[dict[str, Any]],
 ) -> None:
-    """P0-8 + X3: Fail closed if any `triadRequirement` contradicts Lean Charter on mode, metric, unit, op, tolerance, or exact bound!"""
-    ch_by_id = {str(r["reqId"]): r for r in charter_reqs}
+    """P0-8 + X3 + S4 + S5: Reject duplicate IDs and fail closed if any `triadRequirement` contradicts Lean Charter!"""
+    _assert_unique_requirement_ids(triad_reqs, charter_reqs)
+    ch_by_id = {str(r["reqId"]).strip(): r for r in charter_reqs}
     for treq in triad_reqs:
-        tid = treq["id"]
+        tid = str(treq["id"]).strip()
         creq = ch_by_id.get(tid)
         if creq is None:
             continue
@@ -471,6 +497,63 @@ def validate_triad_charter_alignment(
                             f"(abs={float(exp_abs)}, rel={float(exp_rel)} permille) "
                             f"!= Charter runParity (absTol={creq.get('absTol', 0)}, relTolPermille={creq.get('relTolPermille', 0)})"
                         )
+        elif rtype == "artifactBound":
+            # S4: Strictly verify metric AND both [minVal, maxVal] bounds against normalized criterion!
+            ch_metric = str(creq.get("metric") or "")
+            if m_key != ch_metric:
+                raise ValueError(
+                    f"Semantic mismatch for '{tid}': triadRequirement metric={m_key!r} "
+                    f"!= Charter artifactBound metric={ch_metric!r}"
+                )
+            ch_lo = int(creq["minVal"])
+            ch_hi = int(creq["maxVal"])
+            if ch_lo > ch_hi:
+                raise ValueError(f"Semantic mismatch for '{tid}': invalid artifactBound [{ch_lo}, {ch_hi}]")
+            if op == "==":
+                if Fraction(ch_lo) != scaled_frac or Fraction(ch_hi) != scaled_frac:
+                    raise ValueError(
+                        f"Semantic mismatch for '{tid}': triadRequirement (== {float(scaled_frac)}) "
+                        f"!= Charter artifactBound [{ch_lo}, {ch_hi}]"
+                    )
+            elif op == "within":
+                exp_abs = Fraction(0)
+                if crit.get("abs_tol") is not None:
+                    _, exp_abs = _convert_tolerance_to_charter_frac(crit["metric"], crit["unit"], crit["abs_tol"])
+                exp_rel_abs = Fraction(0)
+                if crit.get("rel_tol") is not None:
+                    exp_rel_abs = abs(scaled_frac) * _to_exact_frac(crit["rel_tol"], field=f"triadRequirement[{tid}].rel_tol")
+                tol_f = max(exp_abs, exp_rel_abs)
+                exp_lo = math.ceil(scaled_frac - tol_f)
+                exp_hi = math.floor(scaled_frac + tol_f)
+                if ch_lo != exp_lo or ch_hi != exp_hi:
+                    raise ValueError(
+                        f"Semantic mismatch for '{tid}': triadRequirement within [{exp_lo}, {exp_hi}] "
+                        f"!= Charter artifactBound [{ch_lo}, {ch_hi}]"
+                    )
+            elif op == "<=":
+                if Fraction(ch_hi) != scaled_frac:
+                    raise ValueError(
+                        f"Semantic mismatch for '{tid}': triadRequirement (<= {float(scaled_frac)}) "
+                        f"!= Charter artifactBound maxVal={ch_hi}"
+                    )
+            elif op == "<":
+                if ch_hi != math.ceil(scaled_frac) - 1:
+                    raise ValueError(
+                        f"Semantic mismatch for '{tid}': triadRequirement (< {float(scaled_frac)}) "
+                        f"!= Charter artifactBound maxVal={ch_hi}"
+                    )
+            elif op == ">=":
+                if Fraction(ch_lo) != scaled_frac:
+                    raise ValueError(
+                        f"Semantic mismatch for '{tid}': triadRequirement (>= {float(scaled_frac)}) "
+                        f"!= Charter artifactBound minVal={ch_lo}"
+                    )
+            elif op == ">":
+                if ch_lo != math.floor(scaled_frac) + 1:
+                    raise ValueError(
+                        f"Semantic mismatch for '{tid}': triadRequirement (> {float(scaled_frac)}) "
+                        f"!= Charter artifactBound minVal={ch_lo}"
+                    )
 
 
 def map_triad_requirement_to_charter_req(
@@ -612,15 +695,40 @@ def map_triad_requirement_to_charter_req(
         if op in ("<=", "<"):
             lo = int(b.get("minVal", -10**9))
             hi = _upper_int(scaled_frac, op == "<")
+            if "maxVal" in b and int(b["maxVal"]) != hi:
+                raise ValueError(f"Binding maxVal={b['maxVal']} conflicts with criterion ({hi}) on '{rid}'")
         elif op in (">=", ">"):
             lo = _lower_int(scaled_frac, op == ">")
             hi = int(b.get("maxVal", 10**9))
+            if "minVal" in b and int(b["minVal"]) != lo:
+                raise ValueError(f"Binding minVal={b['minVal']} conflicts with criterion ({lo}) on '{rid}'")
         elif op == "==":
-            lo = hi = int(round(float(scaled_frac)))
+            if scaled_frac.denominator != 1:
+                raise ValueError(f"Exact '==' criterion ({float(scaled_frac)}) on '{rid}' is non-integer for artifactBound")
+            lo = hi = int(scaled_frac)
+            if "absTol" in b and int(b["absTol"]) != 0:
+                raise ValueError(f"Binding absTol={b['absTol']} conflicts with exact '==' on '{rid}'")
         else:
-            tol = int(b.get("absTol", 0))
-            lo = int(round(float(scaled_frac))) - tol
-            hi = int(round(float(scaled_frac))) + tol
+            # S4: Derive artifactBound [minVal, maxVal] strictly from normalized criterion tolerances; reject conflicting binding!
+            exp_abs = Fraction(0)
+            if crit.get("abs_tol") is not None:
+                _, exp_abs = _convert_tolerance_to_charter_frac(crit["metric"], crit["unit"], crit["abs_tol"])
+            exp_rel_abs = Fraction(0)
+            if crit.get("rel_tol") is not None:
+                exp_rel_abs = abs(scaled_frac) * _to_exact_frac(crit["rel_tol"], field=f"triadRequirement[{rid}].rel_tol")
+            tol_f = max(exp_abs, exp_rel_abs)
+            if "absTol" in b and Fraction(int(b["absTol"])) != tol_f:
+                raise ValueError(
+                    f"Binding absTol={b['absTol']} conflicts with criterion tolerance ({float(tol_f)}) on '{rid}'"
+                )
+            lo = math.ceil(scaled_frac - tol_f)
+            hi = math.floor(scaled_frac + tol_f)
+            if lo > hi:
+                raise ValueError(f"Unrepresentable empty integer artifactBound [{lo}, {hi}] for '{rid}'")
+            if "minVal" in b and int(b["minVal"]) != lo:
+                raise ValueError(f"Binding minVal={b['minVal']} conflicts with criterion ({lo}) on '{rid}'")
+            if "maxVal" in b and int(b["maxVal"]) != hi:
+                raise ValueError(f"Binding maxVal={b['maxVal']} conflicts with criterion ({hi}) on '{rid}'")
         return {
             "reqId": rid,
             "type": "artifactBound",

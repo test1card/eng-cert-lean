@@ -1559,7 +1559,14 @@ def audit_project(
         runs.append(rec)
         run_prov.append(prov)
 
-    # N5: Apply conservative directional integer rounding (`floor` for >=, `ceil` for <=, non-match for exact == on fractional!)
+    # N5 + S1: Apply conservative directional integer rounding across ALL operators:
+    #   - runLowerBound: `floor` must satisfy `>= minVal`
+    #   - runUpperBound: `ceil` must satisfy `<= maxVal`
+    #   - runParity: BOTH endpoints `[floor, ceil]` must satisfy `absOrRelWithin` (and exact 0-tol rejects any non-integer!)
+    def _within_parity(v: int, target: int, abs_tol: int, rel_tol: int) -> bool:
+        diff = abs(v - target)
+        return diff <= abs_tol or (diff * 1000 <= abs(target) * rel_tol)
+
     prov_by_run = {str(p["runId"]): p for p in run_prov}
     for r_rec in runs:
         rid = str(r_rec["runId"])
@@ -1581,10 +1588,19 @@ def audit_project(
                 if rt == "runUpperBound" and hi_i > int(req["maxVal"]):
                     chosen = hi_i
                     break
-                if rt == "runParity" and int(req.get("absTol", 0)) == 0 and int(req.get("relTolPermille", 0)) == 0:
+                if rt == "runParity":
                     tgt = int(req["target"])
-                    chosen = hi_i if tgt == lo_i else lo_i
-                    break
+                    abs_t = int(req.get("absTol", 0))
+                    rel_t = int(req.get("relTolPermille", 0))
+                    if not _within_parity(lo_i, tgt, abs_t, rel_t):
+                        chosen = lo_i
+                        break
+                    if not _within_parity(hi_i, tgt, abs_t, rel_t):
+                        chosen = hi_i
+                        break
+                    if abs_t == 0 and rel_t == 0:
+                        chosen = hi_i if tgt == lo_i else lo_i
+                        break
             if chosen is not None:
                 metrics_by_key[mkey]["value"] = chosen
 
