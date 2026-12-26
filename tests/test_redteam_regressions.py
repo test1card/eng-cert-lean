@@ -2151,3 +2151,155 @@ def test_rt33_astra_round3_s1_to_s5(tmp_path):
     ch_dup_p.write_text(json.dumps(ch_dup), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate requirement ID"):
         audit_project(ch_dup_p, demo_dir / "manifest_proved.json")
+
+
+def test_rt34_astra_round4_t1_to_t4(tmp_path):
+    """Direct regression suite for ALL 4 Astra Round-4 findings (T1-T3 P0, T4 P1) + positive controls."""
+    from engcert.requirements import (
+        export_charter_to_triad_requirements,
+        validate_triad_charter_alignment,
+        validate_triad_requirement,
+    )
+
+    demo_dir = ROOT / "cases/working_clearance_demo"
+    step_p = demo_dir / "shield_s1_vessel.step"
+    cad_sha = _sha256(step_p)
+    src_sha = "1" * 64
+    ch_wc = json.loads((demo_dir / "charter.json").read_text(encoding="utf-8"))
+    tr0 = ch_wc["triadRequirements"][0]
+
+    # --- T1: Raw CalculiX duplicate FSUM records on same support FIXED (`reaction_fx_FIXED_1=20` vs `reaction_fx_FIXED_2=5`) -> REFUTED in BOTH orders! ---
+    inp_p = tmp_path / "t.inp"
+    inp_p.write_text("*HEADING\nT1\n", encoding="utf-8")
+    (tmp_path / "t.sta").write_text("SUMMARY OF JOB INFORMATION\n", encoding="utf-8")
+    (tmp_path / "t.log").write_text(" Job finished\n", encoding="utf-8")
+    ch_fx_p = tmp_path / "ch_t1.json"
+    ch_fx_p.write_text(
+        json.dumps(
+            {
+                "projectName": "T1",
+                "requiredModes": [{"name": "m", "kind": "physics"}],
+                "allowedDetachedParts": [], "allowedCollisions": [],
+                "requirements": [{"reqId": "R", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "reaction_fx_mN", "maxVal": 10000}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_t1_dat(body: str) -> dict:
+        dp = tmp_path / "t.dat"
+        dp.write_text(" S T E P       1\n INCREMENT     1\n" + body, encoding="utf-8")
+        mm = tmp_path / "t_mesh.json"
+        mm.write_text(json.dumps({"inp_sha256": _sha256(inp_p), "dat_sha256": _sha256(dp), "step_sha256": cad_sha}), encoding="utf-8")
+        mf = tmp_path / "t_mf.json"
+        mf.write_text(
+            json.dumps({"revision": "R", "geometry": {"stepPath": str(step_p)}, "runs": [{"runId": "r", "mode": "m", "unitSystem": "SI-m", "path": str(dp), "meshManifestPath": str(mm)}]}),
+            encoding="utf-8",
+        )
+        return audit_project(ch_fx_p, mf)
+
+    assert _run_t1_dat(" total force (fx,fy,fz) for set FIXED and time 1\n  5.0 0.0 0.0\n")["outcome"] == "PROVED"
+    assert _run_t1_dat(" total force (fx,fy,fz) for set FIXED and time 1\n  20.0 0.0 0.0\n")["outcome"] == "REFUTED"
+    assert _run_t1_dat(
+        " total force (fx,fy,fz) for set FIXED and time 1\n  20.0 0.0 0.0\n"
+        " total force (fx,fy,fz) for set FIXED and time 1\n  5.0 0.0 0.0\n"
+    )["outcome"] == "REFUTED"
+    assert _run_t1_dat(
+        " total force (fx,fy,fz) for set FIXED and time 1\n  5.0 0.0 0.0\n"
+        " total force (fx,fy,fz) for set FIXED and time 1\n  20.0 0.0 0.0\n"
+    )["outcome"] == "REFUTED"
+    # Distinct supports FIXED=4 + B=5 -> total_net=9 N <= 10 N still PROVED!
+    assert _run_t1_dat(
+        " total force (fx,fy,fz) for set FIXED and time 1\n  4.0 0.0 0.0\n"
+        " total force (fx,fy,fz) for set B and time 1\n  5.0 0.0 0.0\n"
+    )["outcome"] == "PROVED"
+
+    # --- T2: Duplicate heat port via `location="set:SRC"` and `location="SRC"` MUST FAIL CLOSED! ---
+    q_h = {
+        "schema": "femis.quantity.v1", "quantity_id": "heat_flow_SINK", "value": -17.0, "unit": "W",
+        "step": 1, "increment": 1, "time": 1, "mode": "cryo", "location": "set:SINK",
+        "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": cad_sha,
+        "provenance": "computed_solver", "status": "QUALIFIED",
+        "uncertainty": {"kind": "gci_bound", "unit": "W", "half_width": 0.00001},
+    }
+    q_t2 = [
+        q_h,
+        dict(q_h, quantity_id="heat_flow_SRC", location="set:SRC", value=15.0),
+        dict(q_h, quantity_id="heat_flow_SRC", location="SRC", value=2.0),
+        dict(q_h, quantity_id="heat_flow_net", location="sets:SINK+SRC", value=0.0),
+    ]
+    qp_t2 = tmp_path / "q_t2.json"
+    qp_t2.write_text(
+        json.dumps(
+            {
+                "status": "PASS", "audit": {"overall": "PASS"},
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1", "tool": "femis", "tool_version": "1.3.0",
+                    "check_type": "solver_evidence", "revision": "Rev 1", "cad_sha256": cad_sha,
+                    "input_sha256": src_sha, "modes_checked": ["cryo"], "checked_items": ["heat_flow"],
+                    "skipped_checks": [], "open_limitations": [], "status": "PASS",
+                },
+                "evidence": {"solver": "CalculiX", "primary_artifact": {"sha256": src_sha}, "diagnostics": {"run_completed": True, "errors": 0}, "quantities": q_t2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ch_t2_p = tmp_path / "ch_t2.json"
+    ch_t2_p.write_text(
+        json.dumps(
+            {
+                "projectName": "T2", "requiredModes": [{"name": "cryo", "kind": "physics"}],
+                "allowedDetachedParts": [], "allowedCollisions": [],
+                "requirements": [{"reqId": "H", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "heat_net_mW", "target": 0, "absTol": 0, "relTolPermille": 0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mf_t2_p = tmp_path / "mf_t2.json"
+    mf_t2_p.write_text(
+        json.dumps({"revision": "Rev 1", "geometry": {"stepPath": str(step_p)}, "runs": [{"runId": "r", "mode": "cryo", "unitSystem": "SI-m", "path": str(qp_t2)}]}),
+        encoding="utf-8",
+    )
+    assert audit_project(ch_t2_p, mf_t2_p)["outcome"] == "REFUTED"
+
+    # --- T3: Artifact metric `1.0000000000000001` with ceil (and `1.4` with default round) MUST REFUTE [-1, 1] (while 1.0 PROVES)! ---
+    def _audit_art_token(tok: str, rmode: str) -> dict:
+        ap = tmp_path / "art_t3.json"
+        ap.write_text('{"status":"PASS","cad_sha256":"' + cad_sha + '","q":' + tok + '}', encoding="utf-8")
+        cp = tmp_path / "ch_t3.json"
+        cp.write_text(
+            json.dumps(
+                {
+                    "projectName": "T3",
+                    "requiredModes": [{"name": "m", "kind": "artifact"}],
+                    "allowedDetachedParts": [], "allowedCollisions": [],
+                    "artifactPolicies": {"a": {"extractMetrics": {"heat_net_mW": {"keys": ["q"], "scale": 1, "round": rmode}}}},
+                    "requirements": [{"reqId": "A", "type": "artifactBound", "mode": "m", "artifactId": "a", "metric": "heat_net_mW", "minVal": -1, "maxVal": 1}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mp = tmp_path / "mf_t3.json"
+        mp.write_text(
+            json.dumps({"revision": "R", "geometry": {"stepPath": str(step_p)}, "artifacts": [{"artifactId": "a", "mode": "m", "jsonPath": str(ap), "cadStepShaKeys": ["cad_sha256"]}]}),
+            encoding="utf-8",
+        )
+        return audit_project(cp, mp)
+
+    assert _audit_art_token("1.0000000000000001", "ceil")["outcome"] == "REFUTED"
+    assert _audit_art_token("1.4", "round")["outcome"] == "REFUTED"
+    assert _audit_art_token("1", "ceil")["outcome"] == "PROVED"
+    assert _audit_art_token("0.9", "round")["outcome"] == "PROVED"
+
+    # --- T4: Leading/trailing whitespace in reqId or triadRequirement.id MUST fail closed! ---
+    with pytest.raises(ValueError, match="whitespace"):
+        validate_triad_requirement(dict(tr0, id=" CLR-001 "))
+    ch_t4 = dict(ch_wc, requirements=[dict(ch_wc["requirements"][0], reqId=" CLR-001 ")])
+    with pytest.raises(ValueError, match="whitespace"):
+        validate_triad_charter_alignment(ch_t4["triadRequirements"], ch_t4["requirements"])
+    with pytest.raises(ValueError, match="whitespace"):
+        export_charter_to_triad_requirements(ch_t4)
+    ch_t4_p = tmp_path / "ch_t4.json"
+    ch_t4_p.write_text(json.dumps(ch_t4), encoding="utf-8")
+    with pytest.raises(ValueError, match="whitespace"):
+        audit_project(ch_t4_p, demo_dir / "manifest_proved.json")

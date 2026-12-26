@@ -929,7 +929,7 @@ def _consume_femis_quantities(
     metrics: dict[str, int] = {}
     exact_bounds: dict[str, tuple[int, int]] = {}
     metric_chrono: dict[str, tuple[tuple[int, int, Fraction], tuple[Any, ...], bool]] = {}
-    reaction_support_chrono: dict[tuple[str, str, str], tuple[tuple[int, int, Fraction], tuple[Any, ...]]] = {}
+    reaction_support_chrono: dict[tuple[str, str], tuple[tuple[int, int, Fraction], tuple[Any, ...], str]] = {}
     poisoned_metrics: set[str] = set()
     intervals_by_key: dict[str, dict[str, Any]] = {}
     has_agent_assumption = False
@@ -975,24 +975,32 @@ def _consume_femis_quantities(
         ck = _quantity_chrono_key_exact(q, strict_time=strict_json_report)
         sig = _quantity_sig(q, scaled_val, category)
 
-        # S3: Check per-(metric, quantity_id, location) duplicate conflict BEFORE multi-support aggregation!
-        if metric_key.startswith("reaction_"):
-            rkey = (metric_key, str(q.get("quantity_id") or "").strip(), str(q.get("location") or "").strip())
+        # T1 + S3: Check per-(metric, canonical_support) duplicate conflict WITHOUT quantity_id BEFORE multi-support aggregation!
+        # Catches raw CalculiX duplicate FSUM records on the same support (`reaction_fx_FIXED_1` vs `reaction_fx_FIXED_2`).
+        if metric_key.startswith("reaction_") and not is_aggregate_override:
+            loc_s = str(q.get("location") or "").strip()
+            qid_s = str(q.get("quantity_id") or "").strip()
+            canon_sup = loc_s[4:].strip() if loc_s.startswith("set:") else (loc_s or qid_s)
+            rkey = (metric_key, canon_sup)
             prev_r = reaction_support_chrono.get(rkey)
             if prev_r is not None:
-                prev_r_ck, prev_r_sig = prev_r
+                prev_r_ck, prev_r_sig, prev_r_qid = prev_r
                 if ck < prev_r_ck:
                     return False
                 if ck == prev_r_ck:
-                    if sig != prev_r_sig:
-                        integrity_errors += 1
+                    if sig != prev_r_sig or qid_s != prev_r_qid:
+                        # Poison this conflicting reaction metric so NO requirement can pass on it,
+                        # and fail the whole run on strict JSON reports (raw multi-load-case MAPDL files
+                        # like s1_modal_mapdl may emit multiple FSUMs for X/Y/Z while certifying mode_1/mass).
+                        if strict_json_report:
+                            integrity_errors += 1
                         integrity_reasons.append(f"conflicting_duplicate_reaction:{rkey}@{ck}")
                         poisoned_metrics.add(metric_key)
                         metrics.pop(metric_key, None)
                         exact_bounds.pop(metric_key, None)
                         intervals_by_key.pop(metric_key, None)
                     return False
-            reaction_support_chrono[rkey] = (ck, sig)
+            reaction_support_chrono[rkey] = (ck, sig, qid_s)
 
         prev = metric_chrono.get(metric_key)
         if prev is not None:
@@ -1218,14 +1226,26 @@ def _consume_femis_quantities(
             integrity_reasons.append("diagnostics_heat_time_mismatch")
         else:
             try:
+                def _canonical_heat_port(q_item: dict[str, Any]) -> str:
+                    loc_s = str(q_item.get("location") or "").strip()
+                    if loc_s.startswith("set:"):
+                        name = loc_s[4:].strip()
+                    elif loc_s:
+                        name = loc_s
+                    else:
+                        qid_s = str(q_item.get("quantity_id") or "").strip()
+                        name = qid_s[len("heat_flow_"):].strip() if qid_s.startswith("heat_flow_") else qid_s
+                    if not name:
+                        raise ValueError(f"Empty heat-flow port name on quantity {q_item.get('quantity_id')!r}")
+                    return name
+
                 by_tuple: dict[tuple[int, int, Fraction], list[dict[str, Any]]] = {}
-                all_port_locs: set[str] = set()
+                all_port_names: set[str] = set()
                 for q in heat_items:
                     tkey = _quantity_chrono_key_exact(q, strict_time=strict_json_report)
                     by_tuple.setdefault(tkey, []).append(q)
                     if not _is_global_net_heat_quantity(q):
-                        loc = str(q.get("location") or q.get("quantity_id") or "")
-                        all_port_locs.add(loc)
+                        all_port_names.add(_canonical_heat_port(q))
                 final_key = max(by_tuple.keys())
                 final_group = by_tuple[final_key]
 
@@ -1235,27 +1255,31 @@ def _consume_femis_quantities(
                 if len(explicit_net) > 1:
                     raise ValueError(f"Duplicate global heat_flow_net records in final slice {final_key}")
 
-                by_loc: dict[str, tuple[Fraction, dict[str, Any]]] = {}
+                # T2: Canonicalize port name (`strip` + strip `set:`) BEFORE uniqueness check and summation!
+                by_port: dict[str, tuple[Fraction, dict[str, Any]]] = {}
+                seen_port_qids: set[str] = set()
                 for q in per_set_items:
-                    loc = str(q.get("location") or q.get("quantity_id") or "")
-                    if loc in by_loc:
-                        raise ValueError(f"Duplicate heat-flow port {loc!r} in final slice {final_key}")
-                    v_mw = _scale_explicit_unit_frac(_to_exact_fraction(q["value"], field=f"heat[{loc}]"), q.get("unit"), "heat_mW", scales)
-                    by_loc[loc] = (v_mw, q)
+                    pname = _canonical_heat_port(q)
+                    pqid = str(q.get("quantity_id") or "").strip()
+                    if pname in by_port or (pqid and pqid in seen_port_qids):
+                        raise ValueError(
+                            f"Duplicate heat-flow port {pname!r} (quantity_id={pqid!r}) in final slice {final_key}"
+                        )
+                    v_mw = _scale_explicit_unit_frac(_to_exact_fraction(q["value"], field=f"heat[{pname}]"), q.get("unit"), "heat_mW", scales)
+                    by_port[pname] = (v_mw, q)
+                    if pqid:
+                        seen_port_qids.add(pqid)
 
-                if len(by_tuple) > 1 and all_port_locs and set(by_loc.keys()) != all_port_locs:
-                    missing = sorted(all_port_locs - set(by_loc.keys()))
+                if len(by_tuple) > 1 and all_port_names and set(by_port.keys()) != all_port_names:
+                    missing = sorted(all_port_names - set(by_port.keys()))
                     raise ValueError(f"Incomplete heat-flow port set in final slice {final_key}: missing {missing}")
 
                 if explicit_net:
                     q_net = explicit_net[0]
                     net_mw = _scale_explicit_unit_frac(_to_exact_fraction(q_net["value"], field="heat_flow_net"), q_net.get("unit"), "heat_mW", scales)
                     net_loc = str(q_net.get("location") or "").strip()
-                    present_names = {
-                        (loc[4:] if loc.startswith("set:") else loc)
-                        for loc in by_loc.keys()
-                    }
-                    # S2 + N4: For `sets:...` aggregate, require EXACT non-empty set equality `declared_ports == actual_ports` BEFORE summing!
+                    present_names = set(by_port.keys())
+                    # S2 + T2 + N4: For `sets:...` aggregate, require EXACT non-empty set equality `declared_ports == actual_ports` BEFORE summing!
                     if net_loc.startswith("sets:"):
                         declared_ports = [p.strip() for p in net_loc[5:].split("+") if p.strip()]
                         if not declared_ports or len(set(declared_ports)) != len(declared_ports):
@@ -1266,7 +1290,7 @@ def _consume_femis_quantities(
                                 f"heat_flow_net declared ports {sorted(declared_set)} != actual port quantities {sorted(present_names)}"
                             )
                     if per_set_items:
-                        port_sum_mw = sum((v for v, _ in by_loc.values()), Fraction(0))
+                        port_sum_mw = sum((v for v, _ in by_port.values()), Fraction(0))
                         if abs(net_mw - port_sum_mw) > Fraction(1, 1000):
                             raise ValueError(
                                 f"heat_flow_net aggregate ({float(net_mw)} mW) disagrees with exact sum of ports "
@@ -1284,14 +1308,15 @@ def _consume_femis_quantities(
                     metrics["heat_abs_mW"] = int(round(float(abs_mw)))
                     exact_bounds["heat_abs_mW"] = (math.floor(abs_mw), math.ceil(abs_mw))
                     if "heat_net_mW" not in metrics:
-                        net_sum = sum((v for v, _ in by_loc.values()), Fraction(0))
+                        net_sum = sum((v for v, _ in by_port.values()), Fraction(0))
                         metrics["heat_net_mW"] = int(round(float(net_sum)))
                         exact_bounds["heat_net_mW"] = (math.floor(net_sum), math.ceil(net_sum))
                     if heat_set:
+                        hs_canon = heat_set[4:].strip() if heat_set.startswith("set:") else heat_set.strip()
                         set_matches = [
-                            (v_mw, q_item) for loc, (v_mw, q_item) in by_loc.items()
-                            if loc in (heat_set, f"set:{heat_set}")
-                            or str(q_item.get("quantity_id") or "") == f"heat_flow_{heat_set}"
+                            (v_mw, q_item) for pname, (v_mw, q_item) in by_port.items()
+                            if pname == hs_canon
+                            or str(q_item.get("quantity_id") or "") == f"heat_flow_{hs_canon}"
                         ]
                         if set_matches:
                             sm_val = abs(set_matches[-1][0])
@@ -1311,6 +1336,7 @@ def _consume_femis_quantities(
         "non_finite_errors": non_finite_errors,
         "interval_count": len(intervals),
         "exact_bounds": exact_bounds,
+        "poisoned_metrics": sorted(poisoned_metrics),
     }
     return metrics, intervals, buckling_vals, meta
 
@@ -1417,6 +1443,9 @@ def _extract_qoi_scaled(
         val = float(peaks["max_mises"]) * scales["stress_to_kPa"]
         return val, int(round(val * 1000.0)), peaks["max_mises_line"]
     if qoi == "reaction_mag_mN":
+        _, _, _, q_meta = _consume_femis_quantities(ev, scales=scales, strict_json_report=False)
+        if "reaction_mag_mN" in set(q_meta.get("poisoned_metrics") or ()):
+            raise ValueError(f"Conflicting duplicate reactions on same support in {solver_path}")
         rx = ev.get("results", {}).get("reactions", [])
         if not rx:
             raise ValueError(f"No reactions found in {solver_path}")
@@ -1670,6 +1699,7 @@ def extract_solver_run(
         expected_cad_sha=cad_hash or json_env_cad_sha or None,
         expected_source_sha=json_env_input_sha or None,
     )
+    poisoned = set(q_meta.get("poisoned_metrics") or ())
     if q_meta.get("non_finite_errors", 0) > 0:
         solver_errors += int(q_meta["non_finite_errors"])
         run_completed = False
@@ -1692,11 +1722,16 @@ def extract_solver_run(
             solver_errors += 1
             run_completed = False
         else:
-            metrics.setdefault("reaction_mag_mN", int(round(mag * scales["force_to_mN"])))
-            metrics.setdefault("reaction_fx_mN", int(round(fx * scales["force_to_mN"])))
-            metrics.setdefault("reaction_fy_mN", int(round(fy * scales["force_to_mN"])))
-            metrics.setdefault("reaction_fz_mN", int(round(fz * scales["force_to_mN"])))
-            lines["reaction_mag_mN"] = last_rx.get("line")
+            for mk, mv in (
+                ("reaction_mag_mN", int(round(mag * scales["force_to_mN"]))),
+                ("reaction_fx_mN", int(round(fx * scales["force_to_mN"]))),
+                ("reaction_fy_mN", int(round(fy * scales["force_to_mN"]))),
+                ("reaction_fz_mN", int(round(fz * scales["force_to_mN"]))),
+            ):
+                if mk not in poisoned:
+                    metrics.setdefault(mk, mv)
+            if "reaction_mag_mN" not in poisoned:
+                lines["reaction_mag_mN"] = last_rx.get("line")
 
     raw_mass = None if is_json_report else ev.get("model", {}).get("total_mass")
     mass_kind = None if is_json_report else ev.get("model", {}).get("mass_kind")
@@ -1705,26 +1740,27 @@ def extract_solver_run(
         if not math.isfinite(mval) or mval < 0.0:
             solver_errors += 1
             run_completed = False
-        else:
+        elif "mesh_mass_g" not in poisoned:
             metrics.setdefault("mesh_mass_g", int(round(mval * scales["mass_to_g"])))
 
     hfs = [] if is_json_report else ev.get("results", {}).get("heat_flows", [])
     if hfs:
         try:
             val_last, ln_last = _extract_heat_value_w(ev, "last_abs", None)
-            if val_last is not None and math.isfinite(val_last):
+            if val_last is not None and math.isfinite(val_last) and "heat_abs_mW" not in poisoned:
                 metrics.setdefault("heat_abs_mW", int(round(val_last * scales["heat_to_mW"])))
                 lines["heat_abs_mW"] = ln_last
             val_net, ln_net = _extract_heat_value_w(ev, "net_sum", None)
-            if val_net is not None and math.isfinite(val_net):
+            if val_net is not None and math.isfinite(val_net) and "heat_net_mW" not in poisoned:
                 metrics.setdefault("heat_net_mW", int(round(val_net * scales["heat_to_mW"])))
                 lines["heat_net_mW"] = ln_net
             if spec.get("heatSet"):
                 hs = str(spec["heatSet"])
+                hs_key = f"heat_set_abs_{hs}_mW"
                 v_set, ln_set = _extract_heat_value_w(ev, "set_abs", hs)
-                if v_set is not None and math.isfinite(v_set):
-                    metrics.setdefault(f"heat_set_abs_{hs}_mW", int(round(v_set * scales["heat_to_mW"])))
-                    lines[f"heat_set_abs_{hs}_mW"] = ln_set
+                if v_set is not None and math.isfinite(v_set) and hs_key not in poisoned:
+                    metrics.setdefault(hs_key, int(round(v_set * scales["heat_to_mW"])))
+                    lines[hs_key] = ln_set
         except ValueError:
             solver_errors += 1
             run_completed = False
@@ -1749,15 +1785,15 @@ def extract_solver_run(
         if not math.isfinite(f1):
             solver_errors += 1
             run_completed = False
-        else:
+        elif "mode_1_mHz" not in poisoned:
             metrics.setdefault("mode_1_mHz", int(math.floor(max(0.0, f1) * scales["freq_to_mHz"])))
             lines["mode_1_mHz"] = modes_1[0].get("line")
 
     tb = None if is_json_report else ev.get("results", {}).get("temperature_bounds")
     if tb:
-        if tb.get("max") is not None:
+        if tb.get("max") is not None and "max_temp_mK" not in poisoned:
             metrics.setdefault("max_temp_mK", int(math.ceil(float(tb["max"]) * 1000.0)))
-        if tb.get("min") is not None:
+        if tb.get("min") is not None and "min_temp_mK" not in poisoned:
             metrics.setdefault("min_temp_mK", int(math.floor(float(tb["min"]) * 1000.0)))
 
     # P0-3 fix: parse .dat field peaks + actual element/node IDs, intersect with .inp coverage!

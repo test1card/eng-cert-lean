@@ -112,6 +112,10 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
         val = req.get(key)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"triad_requirement[{idx}] missing non-empty string field {key!r}")
+    if req["id"] != req["id"].strip():
+        raise ValueError(
+            f"triad_requirement[{idx}] id must not have leading/trailing whitespace: {req['id']!r}"
+        )
     owner = req["owner_tool"].strip().lower()
     if owner not in VALID_OWNER_TOOLS:
         raise ValueError(f"triad_requirement[{req['id']}] invalid owner_tool {owner!r}")
@@ -210,21 +214,29 @@ def _assert_unique_requirement_ids(
     triad_reqs: list[dict[str, Any]],
     charter_reqs: list[dict[str, Any]],
 ) -> None:
-    """S5: Reject duplicate normalized IDs within EACH collection BEFORE building any dictionary!"""
+    """S5 + T4: Reject whitespace-padded IDs and duplicate IDs within EACH collection BEFORE building any dictionary!"""
     seen_t: set[str] = set()
     for idx, raw in enumerate(triad_reqs):
         if isinstance(raw, dict) and raw.get("id") is not None:
-            tid = str(raw["id"]).strip()
-            if tid in seen_t:
-                raise ValueError(f"Duplicate requirement ID {tid!r} inside triadRequirements (index {idx})")
-            seen_t.add(tid)
+            raw_tid = raw["id"]
+            if not isinstance(raw_tid, str) or not raw_tid.strip() or raw_tid != raw_tid.strip():
+                raise ValueError(
+                    f"triadRequirements[{idx}].id must be non-empty without leading/trailing whitespace: {raw_tid!r}"
+                )
+            if raw_tid in seen_t:
+                raise ValueError(f"Duplicate requirement ID {raw_tid!r} inside triadRequirements (index {idx})")
+            seen_t.add(raw_tid)
     seen_c: set[str] = set()
     for idx, raw in enumerate(charter_reqs):
         if isinstance(raw, dict) and raw.get("reqId") is not None:
-            cid = str(raw["reqId"]).strip()
-            if cid in seen_c:
-                raise ValueError(f"Duplicate requirement ID {cid!r} inside Charter requirements (index {idx})")
-            seen_c.add(cid)
+            raw_cid = raw["reqId"]
+            if not isinstance(raw_cid, str) or not raw_cid.strip() or raw_cid != raw_cid.strip():
+                raise ValueError(
+                    f"Charter requirements[{idx}].reqId must be non-empty without leading/trailing whitespace: {raw_cid!r}"
+                )
+            if raw_cid in seen_c:
+                raise ValueError(f"Duplicate requirement ID {raw_cid!r} inside Charter requirements (index {idx})")
+            seen_c.add(raw_cid)
 
 
 def assert_no_unconfirmed_requirement_provenance(charter: dict[str, Any]) -> None:

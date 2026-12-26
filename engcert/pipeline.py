@@ -986,31 +986,52 @@ def _extract_artifact_record(
     if has_aa or bad_status:
         cad_hash = ""
 
+    def _to_exact_art_frac(v: Any, field_name: str) -> Fraction:
+        if isinstance(v, bool) or v is None:
+            raise ValueError(f"Non-numeric artifact {field_name}: {v!r}")
+        if isinstance(v, Decimal):
+            if not v.is_finite() or (v != 0 and abs(v.adjusted()) > 100):
+                raise ValueError(f"Non-finite or overflow artifact {field_name}: {v!r}")
+            return Fraction(v)
+        if isinstance(v, int):
+            if abs(v) > 10**100:
+                raise ValueError(f"Overflow artifact {field_name}: {v!r}")
+            return Fraction(v)
+        if isinstance(v, float):
+            if not math.isfinite(v) or abs(v) > 1e100:
+                raise ValueError(f"Non-finite artifact {field_name}: {v!r}")
+            return Fraction(Decimal(str(v)))
+        raise ValueError(f"Artifact metric '{field_name}' must be numeric, got {type(v).__name__}")
+
     metrics: dict[str, int] = {}
+    exact_bounds: dict[str, tuple[int, int]] = {}
     for metric_key, spec_val in (charter_extract_metrics or {}).items():
         if isinstance(spec_val, dict):
             json_keys = list(spec_val["keys"])
-            scale = float(spec_val.get("scale", 1.0))
+            scale_raw = spec_val.get("scale", 1)
             rmode = str(spec_val.get("round", "round"))
         else:
             json_keys = list(spec_val)
-            scale = 1.0
+            scale_raw = 1
             rmode = "round"
         raw_v = _nested_get(payload, json_keys)
         if isinstance(raw_v, bool):
             metrics[metric_key] = 1 if raw_v else 0
+            exact_bounds[metric_key] = (metrics[metric_key], metrics[metric_key])
         elif isinstance(raw_v, str):
             raise ValueError(f"Artifact metric '{metric_key}' is string {raw_v!r}; use numeric raw fields.")
         else:
-            scaled = float(raw_v) * scale
-            if not math.isfinite(scaled):
-                raise ValueError(f"Non-finite artifact metric '{metric_key}': {scaled!r}")
+            # T3: Exact rational Fraction product (Decimal * Decimal) BEFORE single floor/ceil/round!
+            scaled_frac = _to_exact_art_frac(raw_v, metric_key) * _to_exact_art_frac(scale_raw, f"{metric_key}.scale")
+            lo_i = math.floor(scaled_frac)
+            hi_i = math.ceil(scaled_frac)
+            exact_bounds[metric_key] = (lo_i, hi_i)
             if rmode == "floor":
-                metrics[metric_key] = int(math.floor(scaled))
+                metrics[metric_key] = lo_i
             elif rmode == "ceil":
-                metrics[metric_key] = int(math.ceil(scaled))
+                metrics[metric_key] = hi_i
             else:
-                metrics[metric_key] = int(round(scaled))
+                metrics[metric_key] = int(round(scaled_frac))
 
     rec = {
         "artifactId": str(spec["artifactId"]),
@@ -1027,6 +1048,7 @@ def _extract_artifact_record(
         "sha256": art_sha,
         "cadHash": cad_hash,
         "metrics": metrics,
+        "exactBounds": exact_bounds,
     }
     return rec, prov
 
@@ -1624,6 +1646,31 @@ def audit_project(
         rec, prov = _extract_artifact_record(art_spec, base_dir=base_dir, charter_extract_metrics=pol_metrics)
         artifacts.append(rec)
         art_prov.append(prov)
+
+    # T3: Conservative two-sided bound check for artifactBound on fractional artifact metrics!
+    art_prov_by_id = {str(p["artifactId"]): p for p in art_prov}
+    for a_rec in artifacts:
+        aid = str(a_rec["artifactId"])
+        eb = art_prov_by_id.get(aid, {}).get("exactBounds") or {}
+        if not eb:
+            continue
+        am_by_key = {m["key"]: m for m in a_rec["metrics"]}
+        for mkey, (lo_i, hi_i) in eb.items():
+            if lo_i == hi_i or mkey not in am_by_key:
+                continue
+            chosen: int | None = None
+            for req in charter["requirements"]:
+                if req.get("type") == "artifactBound" and req.get("artifactId") == aid and req.get("metric") == mkey:
+                    min_v = int(req["minVal"])
+                    max_v = int(req["maxVal"])
+                    if lo_i < min_v:
+                        chosen = lo_i
+                        break
+                    if hi_i > max_v:
+                        chosen = hi_i
+                        break
+            if chosen is not None:
+                am_by_key[mkey]["value"] = chosen
 
     ext_checks, ext_prov = [], []
     for ec_spec in raw_manifest.get("externalChecks", []):
