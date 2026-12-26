@@ -186,9 +186,17 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "h1Um": 1000,
         "h2Um": 2000,
         "h3Um": 4000,
+        "h1Micro": 1_000_000,
+        "h2Micro": 2_000_000,
+        "h3Micro": 4_000_000,
         "f1Scaled": 484391,
         "f2Scaled": 478976,
         "f3Scaled": 455297,
+        "f1Pm": 484_391_200,
+        "f2Pm": 478_975_500,
+        "f3Pm": 455_296_700,
+        "gciFsNum": 125,
+        "gciFsDen": 100,
         "gciFinePermille": 5,
         "gciFinePpm": 4145,
         "gciFineAbsUmCeil": 3,
@@ -481,6 +489,30 @@ def test_anti_gaming_exploits_all_blocked_v41():
         ("wc_gci_ceil_2_below_primary_f_r3_08", lambda c, e: (
             e["gci"][1].update({"gciFineAbsUmCeil": 2}),
             e["workingClearances"][0]["fem"].update({"uNumUm": 2}),
+        )),
+        ("wc_neg_f_scaled_r4_08", lambda c, e: (
+            e["gci"][1].update({"f1Scaled": -484391, "f2Scaled": -478976, "f3Scaled": -455297, "f1Pm": -484_391_200, "f2Pm": -478_975_500, "f3Pm": -455_296_700}),
+            e["workingClearances"][0]["fem"].update({"liveDgUm": 0, "dgThermalUm": 0, "dgMechUm": 0}),
+        )),
+        ("wc_d7_uneven_ppm4100_r4_09", lambda c, e: (
+            e["gci"][1].update({"h3Micro": 4_001_000, "gciFinePpm": 4100, "gciFineAbsUmCeil": 2}),
+            e["workingClearances"][0]["fem"].update({"uNumUm": 2}),
+        )),
+        ("wc_casefold_nsets_r4_11", lambda c, e: (
+            c["requirements"][13].update({"nsetA": "nset_a", "nsetB": "NSET_A"}),
+            e["workingClearances"][0]["fem"].update({"sourceNsetA": "nset_a", "sourceNsetB": "NSET_A", "uncertaintyKind": "intervalBound"}),
+        )),
+        ("wc_unicode_ws_nset_r4_11", lambda c, e: (
+            c["requirements"][13].update({"nsetA": "\u00a0NSET_A"}),
+            e["workingClearances"][0]["fem"].update({"sourceNsetA": "\u00a0NSET_A", "uncertaintyKind": "intervalBound"}),
+        )),
+        ("wc_boundary_1p0000014_r4_12", lambda c, e: (
+            c["requirements"][13].update({"direction": "1.0000014,0,0"}),
+            e["workingClearances"][0]["fem"].update({"sourceDirection": "1.0000014,0,0", "uncertaintyKind": "intervalBound"}),
+        )),
+        ("wc_exponent_normal_r4_12", lambda c, e: (
+            c["requirements"][13].update({"direction": "6e-1,8e-1,0"}),
+            e["workingClearances"][0]["fem"].update({"sourceDirection": "6e-1,8e-1,0", "uncertaintyKind": "intervalBound"}),
         )),
         ("wc_live_dg_zero_vs_gci_f1_r3_09", lambda c, e: e["workingClearances"][0]["fem"].update({"liveDgUm": 0})),
         ("wc_live_dg_unverified_r3_09", lambda c, e: e["workingClearances"][0]["fem"].update({"liveDgVerified": False})),

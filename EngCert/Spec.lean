@@ -462,12 +462,14 @@ instance (wc : WorkingClearanceRecord) (ea eb em ed : String) :
     Decidable (WorkingClearanceOrientationBound wc ea eb em ed) := by
   unfold WorkingClearanceOrientationBound; infer_instance
 
-/-- Q2 + R3-08 + R3-09: Live 3-grid GCI binding for `workingClearance` when `uncertaintyKind = .gciBound`:
-    - Verifies exact primary `(h1, h2, h3, f1, f2, f3)` lower bound on `gciFineAbsUmCeil` for uniform refinement,
-    - Verifies high-resolution `gciFinePpm` bound `(gciFinePpm - 1) * |f1Scaled| ≤ gciFineAbsUmCeil * 10^9`
-      for all grids (including non-uniform `r21 ≠ r32`),
-    - Verifies `liveDgUm * 1000 ≥ g.f1Scaled - 1` (blocks `liveDgUm = 0` when `f1Scaled > 0`!), and
-    - Enforces `uNumUm ≥ gciFineAbsUmCeil > 0`! -/
+/-- Q2 + R3-08 + R3-09 + R4-08 + R4-09: Live 3-grid GCI binding for `workingClearance` when `uncertaintyKind = .gciBound`:
+    - R4-08: Requires positive `f1Scaled`/`f1Pm` and non-negative `f2`/`f3` for clearance closure QoIs,
+      with two-sided `liveDgUm` ceiling consistency (`f1Pm ≤ liveDgUm * 10^6 + 1 ∧ liveDgUm * 10^6 < f1Pm + 1000001`).
+    - R4-09: Verifies exact conservative lower bound on `gciFineAbsUmCeil` directly from high-precision
+      primary `(h1Micro..h3Micro, f1Pm..f3Pm)` — NEVER relying solely on rounded `ppm`:
+        * Case 1 (`h2Micro^2 ≤ h1Micro * h3Micro`, i.e., `r32 ≥ r21`): `Fs * e21_lo^2 ≤ gciFineAbsUmCeil * 10^6 * denom_hi`.
+        * Case 2 (`h2Micro^2 > h1Micro * h3Micro`, i.e., `r32 < r21`): certified integer `Nat.pow` upper bound
+          on observed order `p* ≤ pUpperNum / pUpperDen` proving `Fs * e21_lo ≤ gciFineAbsUmCeil * 10^6 * (r21Hi - 1)`. -/
 def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : SolverRun)
     (wc : WorkingClearanceRecord) (gciStudyId expNsetA expNsetB expMethod expDir : String) : Prop :=
   if wc.fem.uncertaintyKind ≠ .gciBound then True
@@ -478,6 +480,10 @@ def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : Solver
     | some g =>
         let e21Abs : Nat := Int.natAbs (g.f2Scaled - g.f1Scaled)
         let e32Abs : Nat := Int.natAbs (g.f3Scaled - g.f2Scaled)
+        let e21Pm : Int := g.f2Pm - g.f1Pm
+        let e32Pm : Int := g.f3Pm - g.f2Pm
+        let e21PmAbs : Nat := Int.natAbs e21Pm
+        let e32PmAbs : Nat := Int.natAbs e32Pm
         g.mode = mode ∧
         g.unitSystem = run.unitSystem ∧
         g.fineBundleSha256 = run.bundleSha256 ∧
@@ -485,20 +491,53 @@ def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : Solver
         g.h1Um > 0 ∧
         g.h2Um * 1000 ≥ 1300 * g.h1Um ∧
         g.h3Um * 1000 ≥ 1300 * g.h2Um ∧
-        g.f1Scaled ≠ 0 ∧
+        g.h1Micro > 0 ∧
+        g.h2Micro * 1000 ≥ 1300 * g.h1Micro ∧
+        g.h3Micro * 1000 ≥ 1300 * g.h2Micro ∧
+        Int.natAbs (Int.ofNat g.h1Micro - Int.ofNat (g.h1Um * 1000)) ≤ 1000 ∧
+        Int.natAbs (Int.ofNat g.h2Micro - Int.ofNat (g.h2Um * 1000)) ≤ 1000 ∧
+        Int.natAbs (Int.ofNat g.h3Micro - Int.ofNat (g.h3Um * 1000)) ≤ 1000 ∧
+        g.f1Scaled > 0 ∧
+        g.f2Scaled ≥ 0 ∧
+        g.f3Scaled ≥ 0 ∧
+        g.f1Pm > 0 ∧
+        g.f2Pm ≥ 0 ∧
+        g.f3Pm ≥ 0 ∧
+        Int.natAbs (g.f1Pm - g.f1Scaled * 1000) ≤ 1000 ∧
+        Int.natAbs (g.f2Pm - g.f2Scaled * 1000) ≤ 1000 ∧
+        Int.natAbs (g.f3Pm - g.f3Scaled * 1000) ≤ 1000 ∧
         (g.f2Scaled - g.f1Scaled) * (g.f3Scaled - g.f2Scaled) > 0 ∧
+        e21Pm * e32Pm > 0 ∧
         (g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um → e21Abs < e32Abs) ∧
         g.status = .pass ∧
         g.gciFineAbsUmCeil > 0 ∧
         g.gciFinePpm > 0 ∧
         g.gciFinePpm ≤ g.gciFinePermille * 1000 ∧
         (g.gciFinePermille - 1) * 1000 < g.gciFinePpm ∧
-        (g.gciFinePpm - 1) * Int.natAbs g.f1Scaled ≤ g.gciFineAbsUmCeil * 1000000000 ∧
-        (g.h2Um * g.h2Um = g.h1Um * g.h3Um → e32Abs > e21Abs →
-          let e21Lo := e21Abs - 2
-          let denomHi := (e32Abs - e21Abs) + 4
-          125 * e21Lo * e21Lo ≤ g.gciFineAbsUmCeil * 100000 * denomHi) ∧
-        wc.fem.liveDgUm * 1000 ≥ g.f1Scaled - 1 ∧
+        g.gciFsDen > 0 ∧
+        g.gciFsNum * 100 ≥ 125 * g.gciFsDen ∧
+        (if g.h2Micro * g.h2Micro ≤ g.h1Micro * g.h3Micro then
+          e32PmAbs > e21PmAbs ∧
+          let e21Lo := e21PmAbs - 2
+          let denomHi := (e32PmAbs - e21PmAbs) + 4
+          g.gciFsNum * e21Lo * e21Lo ≤ g.gciFineAbsUmCeil * g.gciFsDen * 1000000 * denomHi
+        else
+          let k := g.pUpperNum
+          let D := g.pUpperDen
+          let e21Lo := e21PmAbs - 2
+          let e32Hi := e32PmAbs + 2
+          k > 0 ∧ k ≤ 256 ∧ D > 0 ∧ D ≤ 32 ∧
+          g.r21PowLoDen > 0 ∧ g.r21PowHiDen > 0 ∧ g.r32PowLoDen > 0 ∧
+          g.r21PowHiNum > g.r21PowHiDen ∧ g.r32PowLoNum > g.r32PowLoDen ∧
+          g.r21PowLoNum ^ D * g.h1Micro ^ k ≤ g.h2Micro ^ k * g.r21PowLoDen ^ D ∧
+          g.h2Micro ^ k * g.r21PowHiDen ^ D ≤ g.r21PowHiNum ^ D * g.h1Micro ^ k ∧
+          g.r32PowLoNum ^ D * g.h2Micro ^ k ≤ g.h3Micro ^ k * g.r32PowLoDen ^ D ∧
+          e21Lo * g.r21PowLoNum * (g.r32PowLoNum - g.r32PowLoDen) * g.r21PowHiDen ≥
+            e32Hi * (g.r21PowHiNum - g.r21PowHiDen) * g.r21PowLoDen * g.r32PowLoDen ∧
+          g.gciFsNum * e21Lo * g.r21PowHiDen ≤
+            g.gciFineAbsUmCeil * g.gciFsDen * 1000000 * (g.r21PowHiNum - g.r21PowHiDen)) ∧
+        g.f1Pm ≤ wc.fem.liveDgUm * 1000000 + 1 ∧
+        wc.fem.liveDgUm * 1000000 < g.f1Pm + 1000001 ∧
         wc.fem.uNumUm ≥ Int.ofNat g.gciFineAbsUmCeil
 
 instance (p : EvidencePackage) (mode : String) (run : SolverRun) (wc : WorkingClearanceRecord)
@@ -1219,7 +1258,7 @@ theorem qualified_working_clearance_gci_and_orientation_sound (c : Charter) (p :
       rw [hwc, hrun] at hsat
       rcases hsat with ⟨hSound, _, _, _, _, hOrient, hGci⟩
       have hLive : wc.fem.dgThermalUm + wc.fem.dgMechUm ≥ wc.fem.liveDgUm :=
-        hSound.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hSound.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
       refine ⟨wc, run, rfl, rfl, hLive, hOrient, ?_⟩
       intro hKind
       unfold WorkingClearanceGciBound at hGci
@@ -1230,7 +1269,7 @@ theorem qualified_working_clearance_gci_and_orientation_sound (c : Charter) (p :
       | none => rw [hg] at hMatch; exact False.elim hMatch
       | some g =>
         rw [hg] at hMatch
-        rcases hMatch with ⟨_, _, hFineSha, hQoi, _, _, _, _, _, _, hPass, hPos, _, _, _, _, _, _, hBound⟩
+        rcases hMatch with ⟨_, _, hFineSha, hQoi, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hPass, hPos, _, _, _, _, _, _, _, _, hBound⟩
         exact ⟨g, rfl, hFineSha, hQoi, hPass, hPos, hBound⟩
 
 /-- Triad 1.1 §2.2 anti-modal-swap theorem for thermal bounds:

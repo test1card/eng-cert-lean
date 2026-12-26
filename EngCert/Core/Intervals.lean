@@ -302,17 +302,21 @@ structure WorkingClearanceFem where
 def isValidClosureMethod (m : String) : Bool :=
   m == "directional" || m == "radial_xy" || m == "radial_xz" || m == "radial_yz" || m == "omnidirectional"
 
-/-- Strict trimmed non-empty node set name check (rejects leading/trailing spaces & wildcards). -/
-def isValidNsetName (s : String) : Bool :=
+/-- R4-11: Pure ASCII visible non-whitespace token check (`0x21 <= c <= 0x7E`, rejects `U+00A0` & wildcards). -/
+def isAsciiTrimmedToken (s : String) : Bool :=
   let cs := s.toList
   match cs with
   | [] => false
-  | _  =>
-    let hasEdgeWs :=
-      match cs.head?, cs.getLast? with
-      | some c1, some c2 => c1.isWhitespace || c2.isWhitespace
-      | _, _ => true
-    !hasEdgeWs && cs.all (fun c => c != '*' && c != '?')
+  | _  => cs.all (fun c => 33 ≤ c.toNat && c.toNat ≤ 126 && c != '*' && c != '?')
+
+/-- R4-11: Strict ASCII NSET name check (identical in Lean 4, Python, and FEMis §8.2). -/
+def isValidNsetName (s : String) : Bool :=
+  isAsciiTrimmedToken s
+
+/-- R4-11: Pure ASCII case-folding (`a`..`z` -> `A`..`Z`) for case-insensitive NSET uniqueness (`vessel_inner` vs `VESSEL_INNER`). -/
+def asciiToUpper (s : String) : String :=
+  String.ofList (s.toList.map (fun c =>
+    if 'a' ≤ c && c ≤ 'z' then Char.ofNat (c.toNat - 32) else c))
 
 /-- Canonical signed Cartesian axis token check (rejects unsigned `"x"` / `"y"` / `"z"`). -/
 def isValidAxisDirection (d : String) : Bool :=
@@ -338,9 +342,14 @@ private def pow10Nat : Nat → Nat
   | 0     => 1
   | n + 1 => 10 * pow10Nat n
 
-/-- Parse a strict canonical decimal token (optional leading `-`, digits, optional `.digits`; no spaces or `+`)
-    into exact `(numerator : Int, denominator : Nat)` with `denominator > 0`.
+/-- R4-12 (§8.1): Strict canonical decimal token `^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$`
+    (rejects leading `+`, scientific notation `6e-1`, leading zeros `01`, and whitespace).
     Uses pure structural list recursion so it reduces cleanly inside Lean 4 `decide` with 0 `ofReduceBool`. -/
+private def isValidCanonIntPart : List Char → Bool
+  | ['0']      => true
+  | c :: rest  => ('1' ≤ c && c ≤ '9') && rest.all (fun ch => '0' ≤ ch && ch ≤ '9')
+  | []         => false
+
 def parseDecChars (cs : List Char) : Option (Int × Nat) :=
   let (neg, rest) := match cs with
     | '-' :: r => (true, r)
@@ -349,11 +358,13 @@ def parseDecChars (cs : List Char) : Option (Int × Nat) :=
   else
     match splitCharList '.' rest with
     | [intPart] =>
-      match parseDigitsNat intPart with
-      | some n => some (if neg then -(Int.ofNat n) else Int.ofNat n, 1)
-      | none   => none
+      if !isValidCanonIntPart intPart then none
+      else
+        match parseDigitsNat intPart with
+        | some n => some (if neg then -(Int.ofNat n) else Int.ofNat n, 1)
+        | none   => none
     | [intPart, fracPart] =>
-      if fracPart.isEmpty then none
+      if !isValidCanonIntPart intPart || fracPart.isEmpty then none
       else
         match parseDigitsNat intPart, parseDigitsNat fracPart with
         | some ni, some nf =>
@@ -366,7 +377,8 @@ def parseDecChars (cs : List Char) : Option (Int × Nat) :=
 def parseDecTok (tok : String) : Option (Int × Nat) :=
   parseDecChars tok.toList
 
-/-- Exact rational check that `"nx,ny,nz"` is a canonical 3D unit vector (`| ||n||^2 - 1 | <= 3e-6`, R3-12/R3-13). -/
+/-- R4-12 (§8.1): Exact rational check that `"nx,ny,nz"` is a canonical 3D unit vector satisfying
+    `(1 - 10^-6)^2 = 999998000001 / 10^12 <= nx^2 + ny^2 + nz^2 <= 1000002000001 / 10^12 = (1 + 10^-6)^2`. -/
 def isValidUnitNormalVec (d : String) : Bool :=
   match splitCharList ',' d.toList with
   | [s1, s2, s3] =>
@@ -376,9 +388,11 @@ def isValidUnitNormalVec (d : String) : Bool :=
       let a : Int := n1 * Int.ofNat (d2 * d3)
       let b : Int := n2 * Int.ofNat (d1 * d3)
       let c : Int := n3 * Int.ofNat (d1 * d2)
-      let normSq : Int := a * a + b * b + c * c
-      let dSq : Int := bigD * bigD
-      dSq > 0 && Int.natAbs (normSq - dSq) * 1000000 ≤ 3 * Int.natAbs dSq
+      let normSq : Nat := Int.natAbs (a * a + b * b + c * c)
+      let dSq : Nat := Int.natAbs (bigD * bigD)
+      dSq > 0 &&
+        999998000001 * dSq ≤ normSq * 1000000000000 &&
+        normSq * 1000000000000 ≤ 1000002000001 * dSq
     | _, _, _ => false
   | _ => false
 
@@ -416,7 +430,7 @@ def invertDirection (d : String) : String :=
 def clearanceOrientationMatches (sA sB sMethod sDir expA expB expMethod expDir : String) : Bool :=
   if !isValidNsetName sA || !isValidNsetName sB || !isValidNsetName expA || !isValidNsetName expB then
     false
-  else if sA == sB || expA == expB then
+  else if asciiToUpper sA == asciiToUpper sB || asciiToUpper expA == asciiToUpper expB then
     false
   else if !isValidClosureMethod sMethod || !isValidClosureMethod expMethod || sMethod != expMethod then
     false
@@ -430,10 +444,10 @@ def clearanceOrientationMatches (sA sB sMethod sDir expA expB expMethod expDir :
     sDir == "" && expDir == "" &&
       ((sA == expA && sB == expB) || (sA == expB && sB == expA))
 
-/-- Q2 + R3-13: Verify that a GCI study's `qoiKey` matches the Charter's clearance closure target
+/-- Q2 + R3-13 + R4-11: Verify that a GCI study's `qoiKey` matches the Charter's clearance closure target
     (supporting both `x` and `+x` shorthand, canonical unit normals, and simultaneously inverted `(B, A, -dir)`). -/
 def gciQoiMatchesClearance (qoiKey expA expB expMethod expDir : String) : Bool :=
-  if !isValidNsetName expA || !isValidNsetName expB || expA == expB || !isValidClosureMethod expMethod then
+  if !isValidNsetName expA || !isValidNsetName expB || asciiToUpper expA == asciiToUpper expB || !isValidClosureMethod expMethod then
     false
   else if expMethod == "directional" then
     if !isValidDirection expDir then false
@@ -503,6 +517,7 @@ def WorkingClearanceIntegrity (liveCadHash : String) (wc : WorkingClearanceRecor
   (wc.fem.analysisKind = .thermoMechanical ∨ (wc.fem.dgThermalUm = 0 ∧ wc.fem.analysisKind = .static)) ∧
   wc.cad.dgMfgUm ≥ 0 ∧
   wc.cad.dgAsmUm ≥ 0 ∧
+  (wc.fem.sourceNsetA = "" ∨ (isValidNsetName wc.fem.sourceNsetA = true ∧ isValidNsetName wc.fem.sourceNsetB = true ∧ asciiToUpper wc.fem.sourceNsetA ≠ asciiToUpper wc.fem.sourceNsetB)) ∧
   wc.fem.liveDgVerified = true ∧
   wc.fem.liveDgUm ≥ 0 ∧
   wc.fem.dgThermalUm ≥ 0 ∧
@@ -589,7 +604,7 @@ theorem working_clearance_proved_sound (liveCadHash : String) (wc : WorkingClear
     wc.fem.uncertaintyKind.isDeterministicBound = true ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
   rcases h with ⟨hInt, _, _, hPairCad, hPairFem, _, hAllDet, hKind, hEval⟩
-  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, hAk, _, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
+  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, hAk, _, _, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
   have hNe : ∀ p : ProvenanceKind, p.isQualified = true → p ≠ .agentAssumption := by
     intro p hp heq; subst heq; cases hp
   refine ⟨hCadSha.trans hFemSha.symm, hCadSha, hPairCad, hPairFem, hAk,
@@ -609,7 +624,7 @@ theorem working_clearance_refuted_sound (liveCadHash : String) (wc : WorkingClea
     (hRef : evalWorkingClearance wc gReqUm = .refuted) :
     wc.minUm ≤ wc.maxUm ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → ¬ (gTrue ≥ gReqUm)) := by
-  rcases hInt with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUNonNeg, _, _, _, _, _, _, _⟩
+  rcases hInt with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hUNonNeg, _, _, _, _, _, _, _⟩
   refine ⟨?_, ?_⟩
   · unfold WorkingClearanceRecord.minUm WorkingClearanceRecord.maxUm; omega
   · intro gTrue ⟨_, hHi⟩

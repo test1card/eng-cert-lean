@@ -168,9 +168,26 @@ structure GciRawStudy where
   f3Scaled           : Int       -- coarse QoI in same units
   gciFinePermille    : Nat       -- conservative ceiling of GCI_fine in permille (10 = 1.0%)
   gciFinePpm         : Nat := 0  -- R3-08: conservative ceiling of GCI_fine in ppm (10000 = 1.0%)
-  gciFineAbsUmCeil   : Nat := 0  -- Q2/R3-08: conservative integer ceiling of GCI_fine_abs in um
+  gciFineAbsUmCeil   : Nat := 0  -- Q2/R3-08/R4-09: conservative integer ceiling of GCI_fine_abs in um
   formalOrderMilli   : Nat       -- formal order used for corroboration (e.g. 2000 = 2.0, 3000 = 3.0)
   status             : GciStatus
+  -- R4-09: High-precision primary grid values (`10^-6 mm` & `pm = 10^-6 um`) + certified order witness (`r32 < r21`)
+  h1Micro            : Nat := 0
+  h2Micro            : Nat := 0
+  h3Micro            : Nat := 0
+  f1Pm               : Int := 0
+  f2Pm               : Int := 0
+  f3Pm               : Int := 0
+  gciFsNum           : Nat := 125
+  gciFsDen           : Nat := 100
+  pUpperNum          : Nat := 0
+  pUpperDen          : Nat := 1
+  r21PowLoNum        : Nat := 0
+  r21PowLoDen        : Nat := 1
+  r21PowHiNum        : Nat := 0
+  r21PowHiDen        : Nat := 1
+  r32PowLoNum        : Nat := 0
+  r32PowLoDen        : Nat := 1
   deriving Repr, DecidableEq
 
 def GciStatusAllowed (allowMarginal : Bool) (st : GciStatus) : Prop :=

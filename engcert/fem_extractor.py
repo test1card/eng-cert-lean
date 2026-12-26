@@ -209,8 +209,9 @@ def _iter_inp_lines(inp_path: Path, seen: set[Path] | None = None, includes_out:
     with resolved.open("r", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             s = raw.strip()
-            if s.upper().startswith("*INCLUDE"):
-                m = re.search(r"INPUT\s*=\s*([^,\s]+)", s, re.IGNORECASE)
+            kw0 = re.sub(r"[ \t]+", "", s.split(",", 1)[0]).upper() if s.startswith("*") else ""
+            if kw0 == "*INCLUDE":
+                m = re.search(r"I\s*N\s*P\s*U\s*T\s*=\s*([^,]+)", s, re.IGNORECASE)
                 if not m:
                     raise ValueError(f"Malformed *INCLUDE line in {resolved}: {s!r}")
                 inc_name = m.group(1).strip().strip('"').strip("'")
@@ -1659,14 +1660,24 @@ def _resolve_verified_cad_hash(
                 exp_inc = str(inc_map.get(inc_p.name, ""))
                 if not exp_inc or sha256_file(inc_p) != exp_inc:
                     return "", f"include_sha256_mismatch({inc_p.name})"
-        # F3: If mesh manifest explicitly declares `unit_system`, verify it matches `spec["unitSystem"]`!
-        mm_us = m.get("unit_system")
-        if mm_us is not None and spec.get("unitSystem"):
-            try:
-                if normalize_unit_system(mm_us) != normalize_unit_system(spec["unitSystem"]):
-                    return "", f"unit_system_mismatch(manifest={mm_us},run={spec['unitSystem']})"
-            except ValueError:
-                return "", f"invalid_manifest_unit_system({mm_us})"
+        # F3 + R4-04: Check BOTH `unit_system` and `unitSystem` aliases; if both present they MUST agree with each other AND with `spec["unitSystem"]`!
+        unit_aliases: list[tuple[str, Any]] = []
+        for uk in ("unit_system", "unitSystem"):
+            if uk in m and m[uk] is not None:
+                unit_aliases.append((uk, m[uk]))
+        if unit_aliases:
+            canon_vals: list[str] = []
+            for uk, uv in unit_aliases:
+                if not isinstance(uv, str) or not uv.strip() or uv != uv.strip():
+                    return "", f"invalid_manifest_{uk}({uv!r})"
+                try:
+                    canon_vals.append(normalize_unit_system(uv))
+                except ValueError:
+                    return "", f"invalid_manifest_{uk}({uv!r})"
+            if len(set(canon_vals)) > 1:
+                return "", f"unit_system_alias_conflict(manifest={unit_aliases})"
+            if spec.get("unitSystem") and canon_vals[0] != normalize_unit_system(spec["unitSystem"]):
+                return "", f"unit_system_mismatch(manifest={canon_vals[0]},run={spec['unitSystem']})"
         return str(m.get("step_sha256", "")), f"mesh_manifest:{mpath.name}"
 
     if spec.get(prov_key):
@@ -1674,6 +1685,24 @@ def _resolve_verified_cad_hash(
         if not ppath.is_file():
             return "", f"missing_provenance_manifest:{ppath}"
         pm = json.loads(ppath.read_text(encoding="utf-8"))
+        # R4-04: Also check `unit_system` / `unitSystem` consistency on provenance manifest if declared
+        pm_unit_aliases: list[tuple[str, Any]] = []
+        for uk in ("unit_system", "unitSystem"):
+            if uk in pm and pm[uk] is not None:
+                pm_unit_aliases.append((uk, pm[uk]))
+        if pm_unit_aliases:
+            canon_pm: list[str] = []
+            for uk, uv in pm_unit_aliases:
+                if not isinstance(uv, str) or not uv.strip() or uv != uv.strip():
+                    return "", f"invalid_provenance_{uk}({uv!r})"
+                try:
+                    canon_pm.append(normalize_unit_system(uv))
+                except ValueError:
+                    return "", f"invalid_provenance_{uk}({uv!r})"
+            if len(set(canon_pm)) > 1:
+                return "", f"provenance_unit_system_alias_conflict({pm_unit_aliases})"
+            if spec.get("unitSystem") and canon_pm[0] != normalize_unit_system(spec["unitSystem"]):
+                return "", f"provenance_unit_system_mismatch(manifest={canon_pm[0]},run={spec['unitSystem']})"
         live_solver_sha = sha256_file(solver_path)
         expected_solver_sha = str(pm.get("solver_sha256", ""))
         if not expected_solver_sha or live_solver_sha != expected_solver_sha:
@@ -1774,42 +1803,98 @@ def _ceil_sum_of_sqrts(a_sq: Fraction, b_sq: Fraction) -> int:
     return k
 
 
+def _decimal_token_interval(tok: str) -> tuple[Fraction, Fraction] | None:
+    """R4-02 (§8.3): Exact printed-token rounding interval `[val - 0.5*ulp, val + 0.5*ulp]`
+    derived strictly from the literal printed decimal mantissa & exponent (ZERO fixed 1e-6 floor!)."""
+    s = tok.strip()
+    if not s:
+        return None
+    if "D" in s or "d" in s:
+        s = s.replace("D", "E").replace("d", "e")
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not d.is_finite():
+        return None
+    val = Fraction(d)
+    if "." not in s and "e" not in s.lower():
+        return val, val
+    exp = d.as_tuple().exponent
+    if not isinstance(exp, int):
+        return None
+    if exp >= 0:
+        half_ulp = Fraction(10 ** exp, 2)
+    else:
+        half_ulp = Fraction(1, 2 * (10 ** (-exp)))
+    return val - half_ulp, val + half_ulp
+
+
+def _decimal_tokens_overlap(tok_a: str, tok_b: str) -> bool:
+    ia = _decimal_token_interval(tok_a)
+    ib = _decimal_token_interval(tok_b)
+    if ia is None or ib is None:
+        return False
+    return max(ia[0], ib[0]) <= min(ia[1], ib[1])
+
+
 def _parse_ccx_inp_nsets(inp_path: Path) -> dict[str, set[int]]:
-    """R3-01: Recursively parse CalculiX `*NSET` definitions from `.inp` (including `*INCLUDE`, `GENERATE`,
-    and nested named NSET references) so displacement tables can be verified for 100% node completeness."""
+    """R3-01 + R4-01 (§8.4): Recursively parse CalculiX `*NSET` AND `*NODE, NSET=...` definitions from `.inp`
+    following exact `ccx` whitespace rules (strip ALL internal spaces/tabs in keywords & parameter keys/values,
+    e.g. `*NSET, NSET = VESSEL_INNER`, `*N SET, NSET=VESSEL_INNER`, `*INCLUDE`, `GENERATE`, nested refs)."""
     raw_nodes: dict[str, set[int]] = {}
     raw_refs: dict[str, list[str]] = {}
     cur_name: str | None = None
+    cur_mode: str = ""  # "nset" | "node"
     cur_gen = False
     for raw_ln in _iter_inp_lines(inp_path):
         s = raw_ln.strip()
         if not s or s.startswith("**"):
             continue
         if s.startswith("*"):
-            up = s.upper()
-            if up.startswith("*NSET"):
-                parts = [p.strip() for p in s.split(",")]
+            parts = [re.sub(r"[ \t]+", "", p).upper() for p in s.split(",")]
+            kw = parts[0]
+            if kw == "*NSET":
                 nset_name: str | None = None
                 gen = False
                 for p in parts[1:]:
-                    pu = p.upper()
-                    if pu.startswith("NSET="):
-                        nset_name = p.split("=", 1)[1].strip().upper()
-                    elif pu == "GENERATE":
+                    if p.startswith("NSET="):
+                        nset_name = p.split("=", 1)[1]
+                    elif p == "GENERATE":
                         gen = True
                 cur_name = nset_name if nset_name else None
+                cur_mode = "nset" if cur_name is not None else ""
                 cur_gen = gen
+                if cur_name is not None:
+                    raw_nodes.setdefault(cur_name, set())
+                    raw_refs.setdefault(cur_name, [])
+            elif kw == "*NODE":
+                nset_name = None
+                for p in parts[1:]:
+                    if p.startswith("NSET="):
+                        nset_name = p.split("=", 1)[1]
+                cur_name = nset_name if nset_name else None
+                cur_mode = "node" if cur_name is not None else ""
+                cur_gen = False
                 if cur_name is not None:
                     raw_nodes.setdefault(cur_name, set())
                     raw_refs.setdefault(cur_name, [])
             else:
                 cur_name = None
+                cur_mode = ""
                 cur_gen = False
             continue
         if cur_name is None:
             continue
         toks = [t.strip() for t in re.split(r"[\s,]+", s) if t.strip()]
         if not toks:
+            continue
+        if cur_mode == "node":
+            if toks[0].isdigit():
+                nid = int(toks[0])
+                if nid <= 0:
+                    raise ValueError(f"Non-positive node ID in *NODE,NSET={cur_name!r}: {toks[0]!r}")
+                raw_nodes[cur_name].add(nid)
             continue
         if cur_gen:
             if len(toks) not in (2, 3):
@@ -1831,7 +1916,7 @@ def _parse_ccx_inp_nsets(inp_path: Path) -> dict[str, set[int]]:
                         raise ValueError(f"Non-positive node ID in *NSET {cur_name!r}: {tok!r}")
                     raw_nodes[cur_name].add(nid)
                 else:
-                    raw_refs[cur_name].append(tok.upper())
+                    raw_refs[cur_name].append(re.sub(r"[ \t]+", "", tok).upper())
 
     # Transitive closure of nested NSET references
     resolved: dict[str, set[int]] = {k: set(v) for k, v in raw_nodes.items()}
@@ -1848,10 +1933,11 @@ def _parse_ccx_inp_nsets(inp_path: Path) -> dict[str, set[int]]:
     return resolved
 
 
-def _parse_ccx_sta_last_converged(sta_path: Path) -> tuple[int, int, Fraction]:
-    """R3-02: Strictly parse CalculiX `.sta` and return `(step, inc, tot_time_frac)` of last converged increment.
-    Fails closed on corrupted/truncated rows or empty `.sta` without converged increments."""
-    last: tuple[int, int, Fraction] | None = None
+def _parse_ccx_sta_last_converged(sta_path: Path) -> tuple[int, int, str]:
+    """R3-02 + R4-02: Strictly parse CalculiX `.sta` and return `(step, inc, tot_time_tok)` of last converged increment.
+    Fails closed on corrupted/truncated rows, non-finite timestamps, empty `.sta`, or trailing unconverged attempt (`1U`)."""
+    last: tuple[int, int, str] | None = None
+    trailing_unconverged = False
     with sta_path.open("r", encoding="utf-8", errors="replace") as fh:
         for lineno, raw in enumerate(fh, 1):
             s = raw.strip()
@@ -1863,8 +1949,10 @@ def _parse_ccx_sta_last_converged(sta_path: Path) -> tuple[int, int, Fraction]:
             parts = s.split()
             if len(parts) != 7:
                 raise ValueError(f"Malformed CalculiX .sta line at {sta_path.name}:{lineno}: {s!r}")
-            # Unconverged attempt rows have 'U' suffix on ATT (e.g. '1U'); skip them cleanly
+            # Unconverged attempt rows have 'U' suffix on ATT (e.g. '1U'); allowed mid-run if later converged,
+            # but a trailing unconverged row with no subsequent converged increment fails closed!
             if parts[2].upper().endswith("U") and parts[2][:-1].isdigit():
+                trailing_unconverged = True
                 continue
             try:
                 step = int(parts[0])
@@ -1880,9 +1968,12 @@ def _parse_ccx_sta_last_converged(sta_path: Path) -> tuple[int, int, Fraction]:
             inc_t = _parse_exact_dec_frac(parts[6])
             if tot_t is None or step_t is None or inc_t is None:
                 raise ValueError(f"Malformed/non-finite timestamp in {sta_path.name}:{lineno}: {s!r}")
-            last = (step, inc, tot_t)
+            trailing_unconverged = False
+            last = (step, inc, parts[4])
     if last is None:
         raise ValueError(f"No converged increments found in CalculiX .sta: {sta_path}")
+    if trailing_unconverged:
+        raise ValueError(f"Trailing unconverged attempt at end of CalculiX .sta: {sta_path}")
     return last
 
 
@@ -1935,6 +2026,7 @@ def _parse_ccx_displacements_strict(
                     "step": step,
                     "increment": inc,
                     "time_key": tk,
+                    "time_tok": m_dh.group(2).strip(),
                     "time_frac": t_frac,
                     "set": m_dh.group(1),
                     "nodes": [],
@@ -1988,7 +2080,7 @@ def _parse_ccx_displacements_strict(
 
     final_key = (blocks[-1]["step"], blocks[-1]["increment"], blocks[-1]["time_key"])
     final_step_inc = (blocks[-1]["step"], blocks[-1]["increment"])
-    final_time_frac: Fraction = blocks[-1]["time_frac"]
+    final_time_tok: str = str(blocks[-1]["time_tok"])
 
     if latest_step_inc > final_step_inc:
         raise ValueError(
@@ -2003,18 +2095,18 @@ def _parse_ccx_displacements_strict(
 
     sta_path = dat_path.with_suffix(".sta")
     if sta_path.is_file():
-        sta_step, sta_inc, sta_tot_t = _parse_ccx_sta_last_converged(sta_path)
+        sta_step, sta_inc, sta_tot_tok = _parse_ccx_sta_last_converged(sta_path)
         if final_step_inc != (sta_step, sta_inc):
             raise ValueError(
                 f"Stale CalculiX displacement snapshot {final_step_inc}: sibling .sta final "
                 f"converged (step, increment) is {(sta_step, sta_inc)} without matching U output"
             )
-        # R3-02: Verify .dat displacement timestamp matches .sta final TOT TIME within 6-digit print tolerance!
-        time_tol = max(Fraction(1, 10**6), abs(sta_tot_t) * Fraction(1, 10**5))
-        if abs(final_time_frac - sta_tot_t) > time_tol:
+        # R3-02 + R4-02 (§8.3): Exact printed-token rounding-interval overlap against .sta TOT TIME
+        # (ZERO fixed 1e-6 floor — catches D2 short_time 1e-8 vs 1e-6 and onlytot 1.0 vs 2.0!).
+        if not _decimal_tokens_overlap(final_time_tok, sta_tot_tok):
             raise ValueError(
-                f"CalculiX .dat/.sta timestamp mismatch in {dat_path.name}: "
-                f"dat time={float(final_time_frac)} vs sta TOT TIME={float(sta_tot_t)}"
+                f"CalculiX .dat/.sta TOT TIME mismatch in {dat_path.name}: "
+                f"dat time={final_time_tok!r} vs sta TOT TIME={sta_tot_tok!r}"
             )
 
     scoped = [b for b in blocks if (b["step"], b["increment"], b["time_key"]) == final_key]
@@ -2794,8 +2886,8 @@ def detect_analysis_kind_details(
     if _is_json_disguised_as_raw(solver_path):
         return "unknown", False, False
 
-    # X2 + Q8 + Q12 + R3-10: Ansys MAPDL (strip `!` comments BEFORE parsing; handle numeric ANTYPE,0/1/2,
-    # standalone banners, TUNIF, stateful PSTRES ON/OFF + SOLVE chronology, and BUCKLE + PRNSOL,U -> unknown!)
+    # X2 + Q8 + Q12 + R3-10 + R4-10: Ansys MAPDL (ignore non-executable text commands /COM, /TITLE, /STITLE, C***, !;
+    # handle numeric ANTYPE,0/1/2, per-solve PSTRES ON/OFF + LOAD STEP attribution, and BUCKLE + PRNSOL,U -> unknown!)
     modes_sorted = (ev.get("results") or {}).get("modes_hz") or []
     buckling_factors = (ev.get("results") or {}).get("buckling_factors") or []
     reactions_m = (ev.get("results") or {}).get("reactions") or []
@@ -2812,8 +2904,7 @@ def detect_analysis_kind_details(
     cur_antype = ""
     static_antype_lines: list[int] = []
     buckle_antype_lines: list[int] = []
-    static_solve_lines: list[int] = []
-    prestressed_static_solve_lines: list[int] = []
+    static_solves: list[dict[str, Any]] = []
     exec_solve_lines: list[int] = []
     fsum_cmd_lines: list[int] = []
     buckle_exec_lines: list[int] = []
@@ -2823,6 +2914,15 @@ def detect_analysis_kind_details(
             for lineno, ln in enumerate(fh, 1):
                 code = ln.split("!", 1)[0].strip().upper()
                 if not code:
+                    continue
+                # R4-10: Ignore non-executable MAPDL comment/title lines (`/COM`, `/TITLE`, `/STITLE`, `C***`)
+                cmd_body = re.sub(r"^\d+\s+", "", code)
+                if (
+                    cmd_body.startswith("/COM")
+                    or cmd_body.startswith("/TITLE")
+                    or cmd_body.startswith("/STITLE")
+                    or cmd_body.startswith("C***")
+                ):
                     continue
                 m_ant = _MAPDL_ANTYPE_RE.search(code)
                 if m_ant:
@@ -2850,9 +2950,13 @@ def detect_analysis_kind_details(
                     exec_solve_lines.append(lineno)
                 elif _MAPDL_SOLVE_CMD_RE.match(code):
                     if cur_antype == "static":
-                        static_solve_lines.append(lineno)
-                        if pstres_active:
-                            prestressed_static_solve_lines.append(lineno)
+                        static_solves.append(
+                            {
+                                "step_idx": len(static_solves) + 1,
+                                "line": lineno,
+                                "pstres_active": pstres_active,
+                            }
+                        )
                 if _MAPDL_FSUM_CMD_RE.match(code):
                     fsum_cmd_lines.append(lineno)
                 if _MAPDL_TUNIF_RE.search(code) or _MAPDL_BF_TEMP_RE.search(code):
@@ -2887,33 +2991,49 @@ def detect_analysis_kind_details(
         return "unknown", False, False
     if has_b and (has_s or has_disp_out):
         if bool(buckling_factors) and not has_disp_out and (last_antype == "buckling" or "BUCKL" in last_analysis_type):
-            # Q8 + R3-10: Stateful MAPDL PSTRES ON/OFF + SOLVE chronology check!
-            # Requires a static SOLVE with PSTRES active strictly preceding ANTYPE,BUCKLE, no static ANTYPE after
-            # final buckling, and every reaction strictly AFTER static SOLVE and BEFORE buckling!
+            # Q8 + R3-10 + R4-10: Per-solve stateful MAPDL PSTRES ON/OFF + LOAD STEP chronology check!
+            # 1. The LAST static SOLVE strictly before final ANTYPE,BUCKLE MUST have `pstres_active == True`
+            #    (blocks D4 `off`, `off2`, `off3`, `text` where a later static SOLVE turned PSTRES OFF!).
+            # 2. For inline journals, every reaction MUST follow a prestressed static SOLVE (the immediately
+            #    preceding static SOLVE AND any matching explicit LOAD STEP=N MUST have `pstres_active == True`)
+            #    and occur strictly before `first_buckle_ant`.
+            # 3. For real MAPDL echoed-input + execution files (`vessel_rev3_mapdl_fine.out`), echoed FSUM
+            #    precedes final ANTYPE,BUCKLE and every execution reaction lies between execution SOLVE and buckling.
             prestress = False
-            if bool(reactions_m) and static_antype_lines and buckle_antype_lines and prestressed_static_solve_lines:
+            if bool(reactions_m) and static_antype_lines and buckle_antype_lines and static_solves:
                 first_buckle_ant = min(buckle_antype_lines)
                 final_buckle_ant = max(buckle_antype_lines)
                 prior_static_ok = max(static_antype_lines) < final_buckle_ant
-                prestress_solve_before_buckle = any(s_ln < final_buckle_ant for s_ln in prestressed_static_solve_lines)
-                min_static_solve = min(static_solve_lines) if static_solve_lines else 0
+                solves_before_buckle = [s for s in static_solves if s["line"] < final_buckle_ant]
+                last_static_before_buckle_pstres = bool(solves_before_buckle) and bool(solves_before_buckle[-1]["pstres_active"])
                 exec_cutoff = min(buckle_exec_lines) if buckle_exec_lines else final_buckle_ant
-                rx_lines = [int(r["line"]) for r in reactions_m if isinstance(r, dict) and r.get("line") is not None]
-                if prior_static_ok and prestress_solve_before_buckle and rx_lines:
-                    # Direct inline journal (`map_positive`): every reaction strictly between prestressed static SOLVE and ANTYPE,BUCKLE
-                    inline_ok = all(min(prestressed_static_solve_lines) < ln_r < first_buckle_ant for ln_r in rx_lines)
-                    # Real MAPDL echoed-input + execution section (`vessel_rev3_mapdl_fine.out`):
-                    # echoed FSUM command strictly precedes ANTYPE,BUCKLE, execution SOLVE occurs after echoed input,
-                    # and every extracted reaction occurs after that execution SOLVE and strictly before buckling execution!
+                rx_entries = [r for r in reactions_m if isinstance(r, dict) and r.get("line") is not None]
+                if prior_static_ok and last_static_before_buckle_pstres and rx_entries:
+                    inline_ok = True
+                    for r_ent in rx_entries:
+                        ln_r = int(r_ent["line"])
+                        if not (ln_r < first_buckle_ant):
+                            inline_ok = False
+                            break
+                        prev_solves = [s for s in solves_before_buckle if s["line"] < ln_r]
+                        if not prev_solves or not prev_solves[-1]["pstres_active"]:
+                            inline_ok = False
+                            break
+                        r_step = r_ent.get("step")
+                        if isinstance(r_step, int) and not isinstance(r_step, bool) and r_step > 0:
+                            step_matches = [s for s in solves_before_buckle if s["step_idx"] == r_step]
+                            if step_matches and not step_matches[-1]["pstres_active"]:
+                                inline_ok = False
+                                break
                     echoed_fsum_ok = bool(fsum_cmd_lines) and all(fc < final_buckle_ant for fc in fsum_cmd_lines)
                     post_echo_solves = [el for el in exec_solve_lines if el > final_buckle_ant]
                     exec_section_ok = (
                         echoed_fsum_ok
                         and bool(post_echo_solves)
                         and bool(buckle_exec_lines)
-                        and all(min(post_echo_solves) < ln_r < exec_cutoff for ln_r in rx_lines)
+                        and all(min(post_echo_solves) < int(r_ent["line"]) < exec_cutoff for r_ent in rx_entries)
                     )
-                    if (min_static_solve > 0) and (inline_ok or exec_section_ok):
+                    if inline_ok or exec_section_ok:
                         prestress = True
             return "buckling", prestress, has_explicit_hdr
         return "unknown", False, False
@@ -3337,6 +3457,82 @@ def extract_solver_run(
     return run_record, provenance
 
 
+def _build_gci_order_witness(
+    h1_micro: int,
+    h2_micro: int,
+    h3_micro: int,
+    e21_pm_abs: int,
+    e32_pm_abs: int,
+    p_obs: float,
+    gci_abs_um_ceil: int,
+    *,
+    fs_num: int = 125,
+    fs_den: int = 100,
+) -> dict[str, int]:
+    """R4-09 Case 2: Construct an exact integer `Nat.pow` witness proving `p* <= k/D` and
+    `gci_abs_um_ceil >= Fs * e21_lo / (r21^(k/D) - 1)` when `r32 < r21` (`h2Micro^2 > h1Micro * h3Micro`)."""
+    zero = {
+        "pUpperNum": 0, "pUpperDen": 1,
+        "r21PowLoNum": 0, "r21PowLoDen": 1,
+        "r21PowHiNum": 0, "r21PowHiDen": 1,
+        "r32PowLoNum": 0, "r32PowLoDen": 1,
+    }
+    if not (h1_micro > 0 and h2_micro > h1_micro and h3_micro > h2_micro and e21_pm_abs > 2 and gci_abs_um_ceil > 0):
+        return zero
+    if not (math.isfinite(p_obs) and p_obs > 0.0):
+        return zero
+    D = 16
+    scale = 1_000_000
+    r21_f = h2_micro / h1_micro
+    r32_f = h3_micro / h2_micro
+    e21_lo = e21_pm_abs - 2
+    e32_hi = e32_pm_abs + 2
+    k_start = max(1, math.ceil(p_obs * D))
+    for k in range(k_start, min(256, k_start + 32) + 1):
+        q = k / D
+        r21_lo = max(1, math.floor((r21_f ** q) * scale) - 1)
+        r21_hi = math.ceil((r21_f ** q) * scale) + 1
+        r32_lo = max(1, math.floor((r32_f ** q) * scale) - 1)
+        h1_k = h1_micro ** k
+        h2_k = h2_micro ** k
+        h3_k = h3_micro ** k
+        sc_d = scale ** D
+        while (r21_lo ** D) * h1_k > h2_k * sc_d and r21_lo > 1:
+            r21_lo -= 1
+        while ((r21_lo + 1) ** D) * h1_k <= h2_k * sc_d:
+            r21_lo += 1
+        while h2_k * sc_d > (r21_hi ** D) * h1_k:
+            r21_hi += 1
+        while r21_hi > scale + 1 and h2_k * sc_d <= ((r21_hi - 1) ** D) * h1_k:
+            r21_hi -= 1
+        while (r32_lo ** D) * h2_k > h3_k * sc_d and r32_lo > 1:
+            r32_lo -= 1
+        while ((r32_lo + 1) ** D) * h2_k <= h3_k * sc_d:
+            r32_lo += 1
+        if r21_hi <= scale or r32_lo <= scale:
+            continue
+        order_ok = (
+            e21_lo * r21_lo * (r32_lo - scale) * scale
+            >= e32_hi * (r21_hi - scale) * scale * scale
+        )
+        bound_ok = (
+            fs_num * e21_lo * scale
+            <= gci_abs_um_ceil * fs_den * 1_000_000 * (r21_hi - scale)
+        )
+        if order_ok and bound_ok:
+            return {
+                "pUpperNum": k,
+                "pUpperDen": D,
+                "r21PowLoNum": r21_lo,
+                "r21PowLoDen": scale,
+                "r21PowHiNum": r21_hi,
+                "r21PowHiDen": scale,
+                "r32PowLoNum": r32_lo,
+                "r32PowLoDen": scale,
+            }
+    return zero
+
+
 def _map_gci_status(raw_status: str | None) -> str:
     s = (raw_status or "").strip().upper()
     if s == "PASS":
@@ -3418,10 +3614,14 @@ def extract_gci_study(
         qoi_parse_errors.append(f"coarse: {exc}")
 
     if spec.get("hValuesMm") is not None:
-        h1_mm, h2_mm, h3_mm = [float(x) for x in spec["hValuesMm"]]
-        h1_um = int(round(h1_mm * 1000.0))
-        h2_um = int(round(h2_mm * 1000.0))
-        h3_um = int(round(h3_mm * 1000.0))
+        h_fracs = [_to_exact_fraction(x, field="hValuesMm") for x in spec["hValuesMm"]]
+        h1_mm, h2_mm, h3_mm = [float(x) for x in h_fracs]
+        h1_um = int(round(h_fracs[0] * 1000))
+        h2_um = int(round(h_fracs[1] * 1000))
+        h3_um = int(round(h_fracs[2] * 1000))
+        h1_micro = int(round(h_fracs[0] * 1_000_000))
+        h2_micro = int(round(h_fracs[1] * 1_000_000))
+        h3_micro = int(round(h_fracs[2] * 1_000_000))
         h_source = "manifest_hValuesMm"
     else:
         n1 = _infer_element_count(inf_f["ev"])
@@ -3435,11 +3635,26 @@ def extract_gci_study(
         h1_um = 10000
         h2_um = int(round(10000.0 * (h2_mm / h1_mm)))
         h3_um = int(round(10000.0 * (h3_mm / h1_mm)))
+        h1_micro = 10_000_000
+        h2_micro = int(round(10_000_000.0 * (h2_mm / h1_mm)))
+        h3_micro = int(round(10_000_000.0 * (h3_mm / h1_mm)))
         h_source = f"inferred_3D_N_elems({n1},{n2},{n3})"
+
+    f1_pm = int(round(_to_exact_fraction(f1, field="f1") * 1_000_000)) if f1 is not None else 0
+    f2_pm = int(round(_to_exact_fraction(f2, field="f2") * 1_000_000)) if f2 is not None else 0
+    f3_pm = int(round(_to_exact_fraction(f3, field="f3") * 1_000_000)) if f3 is not None else 0
 
     formal_order = float(spec["formalOrder"])
     gci_abs_um_ceil = 0
     gci_ppm = 0
+    fs_num = 125
+    fs_den = 100
+    order_witness: dict[str, int] = {
+        "pUpperNum": 0, "pUpperDen": 1,
+        "r21PowLoNum": 0, "r21PowLoDen": 1,
+        "r21PowHiNum": 0, "r21PowHiDen": 1,
+        "r32PowLoNum": 0, "r32PowLoDen": 1,
+    }
     if qoi_parse_errors or f1 is None or f2 is None or f3 is None:
         gci_res: dict[str, Any] = {
             "status": "REJECT",
@@ -3450,6 +3665,11 @@ def extract_gci_study(
         status_str = "reject"
     else:
         gci_res = gci_mod.gci(h1_mm, f1, h2_mm, f2, h3_mm, f3, formal_order=formal_order)
+        fs_val = gci_res.get("Fs", 1.25)
+        if fs_val is not None and math.isfinite(float(fs_val)) and float(fs_val) >= 1.0:
+            fs_frac = _to_exact_fraction(fs_val, field="Fs")
+            fs_num = int(round(fs_frac * 100))
+            fs_den = 100
         gci_pct = gci_res.get("gci_fine_pct")
         if gci_pct is not None and math.isfinite(float(gci_pct)):
             gci_pct_frac = _to_exact_fraction(gci_pct, field="gci_fine_pct")
@@ -3464,6 +3684,20 @@ def extract_gci_study(
             if gci_abs_raw is not None and math.isfinite(float(gci_abs_raw)) and float(gci_abs_raw) > 0.0:
                 gci_abs_frac = _to_exact_fraction(gci_abs_raw, field="gci_fine_abs")
                 gci_abs_um_ceil = max(1, math.ceil(gci_abs_frac))
+            if h2_micro * h2_micro > h1_micro * h3_micro and gci_abs_um_ceil > 0:
+                p_obs_val = gci_res.get("observed_order_p")
+                if p_obs_val is not None and math.isfinite(float(p_obs_val)):
+                    order_witness = _build_gci_order_witness(
+                        h1_micro,
+                        h2_micro,
+                        h3_micro,
+                        abs(f2_pm - f1_pm),
+                        abs(f3_pm - f2_pm),
+                        float(p_obs_val),
+                        gci_abs_um_ceil,
+                        fs_num=fs_num,
+                        fs_den=fs_den,
+                    )
 
     record = {
         "studyId": str(spec["studyId"]),
@@ -3491,6 +3725,15 @@ def extract_gci_study(
         "gciFineAbsUmCeil": gci_abs_um_ceil,
         "formalOrderMilli": int(round(formal_order * 1000.0)),
         "status": status_str,
+        "h1Micro": h1_micro,
+        "h2Micro": h2_micro,
+        "h3Micro": h3_micro,
+        "f1Pm": f1_pm,
+        "f2Pm": f2_pm,
+        "f3Pm": f3_pm,
+        "gciFsNum": fs_num,
+        "gciFsDen": fs_den,
+        **order_witness,
     }
     provenance = {
         "studyId": record["studyId"],

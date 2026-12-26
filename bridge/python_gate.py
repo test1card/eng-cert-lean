@@ -14,7 +14,7 @@ from typing import Any
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _VALID_CLOSURE_METHODS = frozenset({"directional", "radial_xy", "radial_xz", "radial_yz", "omnidirectional"})
 _VALID_AXIS_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
-_DEC_TOK_RE = re.compile(r"^-?(?:[0-9]+)(?:\.[0-9]+)?\Z")
+_DEC_TOK_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 
 
 def _is_strict_int(v: Any) -> bool:
@@ -58,15 +58,24 @@ def _is_valid_unit_normal_vec(d: Any) -> bool:
     a = n1 * d2 * d3
     b = n2 * d1 * d3
     c = n3 * d1 * d2
-    norm_sq = a * a + b * b + c * c
-    d_sq = big_d * big_d
-    return d_sq > 0 and abs(norm_sq - d_sq) * 1_000_000 <= 3 * abs(d_sq)
+    norm_sq = abs(a * a + b * b + c * c)
+    d_sq = abs(big_d * big_d)
+    return (
+        d_sq > 0
+        and 999_998_000_001 * d_sq <= norm_sq * 1_000_000_000_000
+        and norm_sq * 1_000_000_000_000 <= 1_000_002_000_001 * d_sq
+    )
 
 
 def _is_valid_nset_name(s: Any) -> bool:
-    if not isinstance(s, str) or not s or s != s.strip():
+    """R4-11 (§8.2): Pure visible ASCII non-whitespace token (`0x21..0x7E`, rejects U+00A0 & wildcards)."""
+    if not isinstance(s, str) or not s:
         return False
-    return "*" not in s and "?" not in s
+    return all(33 <= ord(ch) <= 126 and ch not in ("*", "?") for ch in s)
+
+
+def _ascii_upper(s: str) -> str:
+    return "".join(chr(ord(c) - 32) if "a" <= c <= "z" else c for c in s)
 
 
 def _is_valid_direction(d: Any) -> bool:
@@ -462,7 +471,7 @@ def _clearance_orientation_matches(
         and _is_valid_nset_name(exp_a) and _is_valid_nset_name(exp_b)
     ):
         return False
-    if s_a == s_b or exp_a == exp_b:
+    if _ascii_upper(s_a) == _ascii_upper(s_b) or _ascii_upper(exp_a) == _ascii_upper(exp_b):
         return False
     if (
         not isinstance(s_method, str) or not isinstance(exp_method, str)
@@ -486,7 +495,7 @@ def _clearance_orientation_matches(
 def _gci_qoi_matches_clearance(qoi_key: Any, exp_a: Any, exp_b: Any, exp_method: Any, exp_dir: Any) -> bool:
     if not isinstance(qoi_key, str):
         return False
-    if not (_is_valid_nset_name(exp_a) and _is_valid_nset_name(exp_b)) or exp_a == exp_b:
+    if not (_is_valid_nset_name(exp_a) and _is_valid_nset_name(exp_b)) or _ascii_upper(exp_a) == _ascii_upper(exp_b):
         return False
     if not isinstance(exp_method, str) or exp_method not in _VALID_CLOSURE_METHODS or not isinstance(exp_dir, str):
         return False
@@ -529,6 +538,11 @@ def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
     if any(x is None for x in (g_cad, dg_mfg, dg_asm, dg_th, dg_mc, u_num, live_dg)):
         return False
     ak_ok = (f_ak == "thermoMechanical") or (dg_th == 0 and f_ak == "static")
+    s_na = f.get("sourceNsetA", "")
+    s_nb = f.get("sourceNsetB", "")
+    nset_pair_ok = (s_na == "") or (
+        _is_valid_nset_name(s_na) and _is_valid_nset_name(s_nb) and _ascii_upper(s_na) != _ascii_upper(s_nb)
+    )
     provs = [
         _norm_prov(c["provGCad"]), _norm_prov(c["provDgMfg"]), _norm_prov(c["provDgAsm"]),
         _norm_prov(f["provDgThermal"]), _norm_prov(f["provDgMech"]), _norm_prov(f["provUNum"]),
@@ -545,6 +559,7 @@ def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
         and c["envelopeValid"] is True
         and f["envelopeValid"] is True
         and f["femQualified"] is True
+        and nset_pair_ok
         and f.get("liveDgVerified") is True
         and (
             not str(c.get("revision") or "").strip()
@@ -731,26 +746,74 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                     h1 = _strict_nonneg_int_opt(g.get("h1Um"))
                     h2 = _strict_nonneg_int_opt(g.get("h2Um"))
                     h3 = _strict_nonneg_int_opt(g.get("h3Um"))
+                    h1_m = _strict_nonneg_int_opt(g.get("h1Micro"))
+                    h2_m = _strict_nonneg_int_opt(g.get("h2Micro"))
+                    h3_m = _strict_nonneg_int_opt(g.get("h3Micro"))
                     f1 = _strict_int_opt(g.get("f1Scaled"))
                     f2 = _strict_int_opt(g.get("f2Scaled"))
                     f3 = _strict_int_opt(g.get("f3Scaled"))
+                    f1_pm = _strict_int_opt(g.get("f1Pm"))
+                    f2_pm = _strict_int_opt(g.get("f2Pm"))
+                    f3_pm = _strict_int_opt(g.get("f3Pm"))
                     gci_pm = _strict_nonneg_int_opt(g.get("gciFinePermille"))
                     gci_ppm = _strict_nonneg_int_opt(g.get("gciFinePpm")) if "gciFinePpm" in g else None
                     abs_ceil = _strict_nonneg_int_opt(g.get("gciFineAbsUmCeil")) if "gciFineAbsUmCeil" in g else None
+                    fs_num = _strict_nonneg_int_opt(g.get("gciFsNum", 125))
+                    fs_den = _strict_nonneg_int_opt(g.get("gciFsDen", 100))
                     u_num = _strict_nonneg_int_opt(fem_obj.get("uNumUm"))
                     live_dg = _strict_nonneg_int_opt(fem_obj.get("liveDgUm"))
-                    if any(v is None for v in (h1, h2, h3, f1, f2, f3, gci_pm, gci_ppm, abs_ceil, u_num, live_dg)):
+                    if any(
+                        v is None
+                        for v in (
+                            h1, h2, h3, h1_m, h2_m, h3_m,
+                            f1, f2, f3, f1_pm, f2_pm, f3_pm,
+                            gci_pm, gci_ppm, abs_ceil, fs_num, fs_den, u_num, live_dg,
+                        )
+                    ):
                         gci_ok = False
                     else:
                         e21 = f2 - f1  # type: ignore[operator]
                         e32 = f3 - f2  # type: ignore[operator]
                         e21_abs = abs(e21)
                         e32_abs = abs(e32)
-                        unif_ok = True
-                        if h2 * h2 == h1 * h3 and e32_abs > e21_abs:  # type: ignore[operator]
-                            e21_lo = max(0, e21_abs - 2)
-                            denom_hi = (e32_abs - e21_abs) + 4
-                            unif_ok = 125 * e21_lo * e21_lo <= abs_ceil * 100_000 * denom_hi  # type: ignore[operator]
+                        e21_pm = f2_pm - f1_pm  # type: ignore[operator]
+                        e32_pm = f3_pm - f2_pm  # type: ignore[operator]
+                        e21_pm_abs = abs(e21_pm)
+                        e32_pm_abs = abs(e32_pm)
+                        if h2_m * h2_m <= h1_m * h3_m:  # type: ignore[operator]
+                            e21_lo = max(0, e21_pm_abs - 2)
+                            denom_hi = (e32_pm_abs - e21_pm_abs) + 4
+                            primary_bound_ok = (
+                                e32_pm_abs > e21_pm_abs
+                                and fs_num * e21_lo * e21_lo <= abs_ceil * fs_den * 1_000_000 * denom_hi  # type: ignore[operator]
+                            )
+                        else:
+                            k_u = _strict_nonneg_int_opt(g.get("pUpperNum", 0))
+                            d_u = _strict_nonneg_int_opt(g.get("pUpperDen", 1))
+                            r21_lo_n = _strict_nonneg_int_opt(g.get("r21PowLoNum", 0))
+                            r21_lo_d = _strict_nonneg_int_opt(g.get("r21PowLoDen", 1))
+                            r21_hi_n = _strict_nonneg_int_opt(g.get("r21PowHiNum", 0))
+                            r21_hi_d = _strict_nonneg_int_opt(g.get("r21PowHiDen", 1))
+                            r32_lo_n = _strict_nonneg_int_opt(g.get("r32PowLoNum", 0))
+                            r32_lo_d = _strict_nonneg_int_opt(g.get("r32PowLoDen", 1))
+                            if any(v is None for v in (k_u, d_u, r21_lo_n, r21_lo_d, r21_hi_n, r21_hi_d, r32_lo_n, r32_lo_d)):
+                                primary_bound_ok = False
+                            else:
+                                e21_lo = max(0, e21_pm_abs - 2)
+                                e32_hi = e32_pm_abs + 2
+                                primary_bound_ok = (
+                                    0 < k_u <= 256  # type: ignore[operator]
+                                    and 0 < d_u <= 32  # type: ignore[operator]
+                                    and r21_lo_d > 0 and r21_hi_d > 0 and r32_lo_d > 0  # type: ignore[operator]
+                                    and r21_hi_n > r21_hi_d and r32_lo_n > r32_lo_d  # type: ignore[operator]
+                                    and (r21_lo_n ** d_u) * (h1_m ** k_u) <= (h2_m ** k_u) * (r21_lo_d ** d_u)  # type: ignore[operator]
+                                    and (h2_m ** k_u) * (r21_hi_d ** d_u) <= (r21_hi_n ** d_u) * (h1_m ** k_u)  # type: ignore[operator]
+                                    and (r32_lo_n ** d_u) * (h2_m ** k_u) <= (h3_m ** k_u) * (r32_lo_d ** d_u)  # type: ignore[operator]
+                                    and e21_lo * r21_lo_n * (r32_lo_n - r32_lo_d) * r21_hi_d  # type: ignore[operator]
+                                        >= e32_hi * (r21_hi_n - r21_hi_d) * r21_lo_d * r32_lo_d  # type: ignore[operator]
+                                    and fs_num * e21_lo * r21_hi_d  # type: ignore[operator]
+                                        <= abs_ceil * fs_den * 1_000_000 * (r21_hi_n - r21_hi_d)  # type: ignore[operator]
+                                )
                         gci_ok = (
                             g["mode"] == req["mode"]
                             and _norm_unit(g["unitSystem"]) == _norm_unit(run["unitSystem"])
@@ -759,17 +822,29 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                             and h1 > 0  # type: ignore[operator]
                             and h2 * 1000 >= 1300 * h1  # type: ignore[operator]
                             and h3 * 1000 >= 1300 * h2  # type: ignore[operator]
-                            and f1 != 0
+                            and h1_m > 0  # type: ignore[operator]
+                            and h2_m * 1000 >= 1300 * h1_m  # type: ignore[operator]
+                            and h3_m * 1000 >= 1300 * h2_m  # type: ignore[operator]
+                            and abs(h1_m - h1 * 1000) <= 1000  # type: ignore[operator]
+                            and abs(h2_m - h2 * 1000) <= 1000  # type: ignore[operator]
+                            and abs(h3_m - h3 * 1000) <= 1000  # type: ignore[operator]
+                            and f1 > 0 and f2 >= 0 and f3 >= 0  # type: ignore[operator]
+                            and f1_pm > 0 and f2_pm >= 0 and f3_pm >= 0  # type: ignore[operator]
+                            and abs(f1_pm - f1 * 1000) <= 1000  # type: ignore[operator]
+                            and abs(f2_pm - f2 * 1000) <= 1000  # type: ignore[operator]
+                            and abs(f3_pm - f3 * 1000) <= 1000  # type: ignore[operator]
                             and (e21 * e32 > 0)
+                            and (e21_pm * e32_pm > 0)
                             and ((h2 * h2 > h1 * h3) or (e21_abs < e32_abs))  # type: ignore[operator]
                             and str(g["status"]).lower() == "pass"
                             and abs_ceil > 0  # type: ignore[operator]
                             and gci_ppm > 0  # type: ignore[operator]
                             and gci_ppm <= gci_pm * 1000  # type: ignore[operator]
                             and max(0, gci_pm - 1) * 1000 < gci_ppm  # type: ignore[operator]
-                            and max(0, gci_ppm - 1) * abs(f1) <= abs_ceil * 1_000_000_000  # type: ignore[arg-type,operator]
-                            and unif_ok
-                            and live_dg * 1000 >= f1 - 1  # type: ignore[operator]
+                            and fs_den > 0 and fs_num * 100 >= 125 * fs_den  # type: ignore[operator]
+                            and primary_bound_ok
+                            and f1_pm <= live_dg * 1_000_000 + 1  # type: ignore[operator]
+                            and live_dg * 1_000_000 < f1_pm + 1_000_001  # type: ignore[operator]
                             and u_num >= abs_ceil  # type: ignore[operator]
                         )
             if orient_ok and gci_ok:
@@ -838,6 +913,67 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
     return "refuted"
 
 
+def _validate_charter_req_types(req: dict[str, Any]) -> str | None:
+    """R4-13: Strict Nat/Int/Bool type validation on every Charter requirement BEFORE any arithmetic."""
+    rid = req.get("reqId")
+    t = req.get("type")
+    if t == "runParity":
+        if (
+            _strict_int_opt(req.get("target")) is None
+            or _strict_nonneg_int_opt(req.get("absTol", 0)) is None
+            or _strict_nonneg_int_opt(req.get("relTolPermille", 0)) is None
+        ):
+            return f"[CHARTER/TYPE] {rid} runParity non-int field"
+    elif t == "runLowerBound":
+        if _strict_int_opt(req.get("minVal")) is None:
+            return f"[CHARTER/TYPE] {rid} runLowerBound non-int minVal"
+    elif t == "runUpperBound":
+        if _strict_int_opt(req.get("maxVal")) is None:
+            return f"[CHARTER/TYPE] {rid} runUpperBound non-int maxVal"
+    elif t == "submodelMassParity":
+        if _strict_nonneg_int_opt(req.get("tolPermille")) is None:
+            return f"[CHARTER/TYPE] {rid} submodelMassParity non-nat tolPermille"
+        for pm in req.get("parts", []):
+            if not isinstance(pm, dict) or _strict_nonneg_int_opt(pm.get("densityKgM3")) is None:
+                return f"[CHARTER/TYPE] {rid} submodelMassParity non-nat densityKgM3"
+    elif t == "crossSolver":
+        if (
+            _strict_nonneg_int_opt(req.get("absTol", 0)) is None
+            or _strict_nonneg_int_opt(req.get("relTolPermille", 0)) is None
+        ):
+            return f"[CHARTER/TYPE] {rid} crossSolver non-nat tolerance"
+    elif t == "gciConverged":
+        if (
+            _strict_nonneg_int_opt(req.get("formalOrderMilli")) is None
+            or _strict_nonneg_int_opt(req.get("maxGciPermille")) is None
+            or ("allowMarginal" in req and not isinstance(req["allowMarginal"], bool))
+        ):
+            return f"[CHARTER/TYPE] {rid} gciConverged invalid numeric/bool field"
+    elif t in ("intervalUpperBound", "intervalLowerBound"):
+        if _strict_int_opt(req.get("limit")) is None:
+            return f"[CHARTER/TYPE] {rid} {t} non-int limit"
+    elif t == "workingClearance":
+        if _strict_int_opt(req.get("gReqUm")) is None:
+            return f"[CHARTER/TYPE] {rid} workingClearance non-int gReqUm"
+    elif t == "cadLowerBound":
+        if _strict_int_opt(req.get("minVal")) is None:
+            return f"[CHARTER/TYPE] {rid} cadLowerBound non-int minVal"
+    elif t == "cadUpperBound":
+        if _strict_int_opt(req.get("maxVal")) is None:
+            return f"[CHARTER/TYPE] {rid} cadUpperBound non-int maxVal"
+    elif t == "artifactBound":
+        if _strict_int_opt(req.get("minVal")) is None or _strict_int_opt(req.get("maxVal")) is None:
+            return f"[CHARTER/TYPE] {rid} artifactBound non-int minVal/maxVal"
+    elif t == "rkdPackage":
+        rc = req.get("rkdCharter") or {}
+        if _strict_nonneg_int_opt(rc.get("massRollupTolPermille", 5)) is None:
+            return f"[CHARTER/TYPE] {rid} rkdPackage non-nat massRollupTolPermille"
+    elif t == "externalCheckPassed":
+        if "allowWarn" in req and not isinstance(req["allowWarn"], bool):
+            return f"[CHARTER/TYPE] {rid} externalCheckPassed non-bool allowWarn"
+    return None
+
+
 def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     errs: list[str] = []
     reqs = charter.get("requirements", [])
@@ -845,6 +981,10 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         errs.append("[CHARTER] Empty requirements")
     if not _all_distinct([r["reqId"] for r in reqs]):
         errs.append("[CHARTER] Duplicate reqId")
+    for r in reqs:
+        terr = _validate_charter_req_types(r)
+        if terr:
+            errs.append(terr)
     failed_hw = _collect_failed_experimental_reqs(charter)
     if failed_hw:
         errs.append(f"[CHARTER/HARDWARE] Failed physical hardware test(s): {failed_hw}")
@@ -860,23 +1000,42 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     cad_hash = cad["cadHash"]
     if not is_valid_sha256_hex(cad_hash):
         errs.append("[CAD] Invalid cadHash")
-    if cad["volTolMilliMm3"] > max_vol_milli:
-        errs.append("[CAD] volTolMilliMm3 exceeds charter")
-    if cad["contactTolUm"] > max_contact_um:
-        errs.append("[CAD] contactTolUm exceeds charter")
-    if cad["totalSolids"] <= 0:
-        errs.append("[CAD] totalSolids <= 0")
-    if cad["invalidSolids"] != 0:
-        errs.append("[CAD] invalidSolids != 0")
-    if cad["booleanErrors"] != 0:
-        errs.append("[CAD] booleanErrors != 0")
-    if len(cad.get("collisions", [])) != cad["reportedCollisionCount"]:
-        errs.append("[CAD] Truncated collision list")
+    cad_ints_ok = (
+        _strict_nonneg_int_opt(cad.get("volTolMilliMm3")) is not None
+        and _strict_nonneg_int_opt(cad.get("contactTolUm")) is not None
+        and _strict_nonneg_int_opt(cad.get("totalSolids")) is not None
+        and _strict_nonneg_int_opt(cad.get("invalidSolids")) is not None
+        and _strict_nonneg_int_opt(cad.get("booleanErrors")) is not None
+        and _strict_nonneg_int_opt(cad.get("reportedCollisionCount")) is not None
+        and _strict_nonneg_int_opt(cad.get("totalVolumeMm3")) is not None
+        and all(
+            _strict_int_opt(m.get("value")) is not None
+            and ("hiVal" not in m or _strict_int_opt(m.get("hiVal")) is not None)
+            for m in cad.get("measurements", [])
+        )
+    )
+    if not cad_ints_ok:
+        errs.append("[CAD] Invalid non-integer CAD numeric field")
+    else:
+        if cad["volTolMilliMm3"] > max_vol_milli:
+            errs.append("[CAD] volTolMilliMm3 exceeds charter")
+        if cad["contactTolUm"] > max_contact_um:
+            errs.append("[CAD] contactTolUm exceeds charter")
+        if cad["totalSolids"] <= 0:
+            errs.append("[CAD] totalSolids <= 0")
+        if cad["invalidSolids"] != 0:
+            errs.append("[CAD] invalidSolids != 0")
+        if cad["booleanErrors"] != 0:
+            errs.append("[CAD] booleanErrors != 0")
+        if len(cad.get("collisions", [])) != cad["reportedCollisionCount"]:
+            errs.append("[CAD] Truncated collision list")
     allowed_cols = charter.get("allowedCollisions", [])
     for col in cad.get("collisions", []):
-        ok = any(
+        cvol = _strict_nonneg_int_opt(col.get("volumeMilliMm3"))
+        ok = cvol is not None and any(
             ((a["partA"] == col["partA"] and a["partB"] == col["partB"]) or (a["partA"] == col["partB"] and a["partB"] == col["partA"]))
-            and col["volumeMilliMm3"] <= a["maxVolumeMilliMm3"]
+            and _strict_nonneg_int_opt(a.get("maxVolumeMilliMm3")) is not None
+            and cvol <= a["maxVolumeMilliMm3"]
             for a in allowed_cols
         )
         if not ok:
@@ -894,11 +1053,25 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     for r in runs:
         ims = r.get("intervals", [])
         pf_sha = str(r.get("primaryFileSha256") or "")
-        # Q9: Reject non-boolean `hasPrestressedStaticStep` (e.g., string "false" or int 1)
+        # Q9 + R4-13: Strict bool/int validation on SolverRun fields (reject solverErrors=False, float metrics, etc.)
         if "hasPrestressedStaticStep" in r and not isinstance(r["hasPrestressedStaticStep"], bool):
             errs.append(f"[FEM/INTEGRITY] {r['runId']} invalid non-bool hasPrestressedStaticStep")
+        run_types_ok = (
+            _strict_nonneg_int_opt(r.get("solverErrors")) is not None
+            and all(
+                _strict_int_opt(m.get("value")) is not None
+                and ("hiVal" not in m or _strict_int_opt(m.get("hiVal")) is not None)
+                for m in r.get("metrics", [])
+            )
+            and all(
+                _strict_int_opt(im.get("nominal")) is not None
+                and _strict_nonneg_int_opt(im.get("halfWidth")) is not None
+                for im in ims
+            )
+        )
         if not (
-            r["cadHash"] == cad_hash
+            run_types_ok
+            and r["cadHash"] == cad_hash
             and is_valid_sha256_hex(r["bundleSha256"])
             and (pf_sha == "" or is_valid_sha256_hex(pf_sha))
             and r["runCompleted"] is True
@@ -914,7 +1087,7 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         errs.append("[GCI] Duplicate studyId")
     for g in gcis:
         hs = [g["fineBundleSha256"], g["medBundleSha256"], g["coarseBundleSha256"]]
-        # R3-11: strict int validation on all numeric GCI fields (reject bool/float/str/None)
+        # R3-11 + R4-13: strict int validation on ALL numeric GCI fields (reject bool/float/str/None)
         gci_ints_ok = (
             _strict_nonneg_int_opt(g.get("medErrors")) is not None
             and _strict_nonneg_int_opt(g.get("coarseErrors")) is not None
@@ -928,6 +1101,22 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
             and _strict_nonneg_int_opt(g.get("formalOrderMilli")) is not None
             and ("gciFineAbsUmCeil" not in g or _strict_nonneg_int_opt(g.get("gciFineAbsUmCeil")) is not None)
             and ("gciFinePpm" not in g or _strict_nonneg_int_opt(g.get("gciFinePpm")) is not None)
+            and ("h1Micro" not in g or _strict_nonneg_int_opt(g.get("h1Micro")) is not None)
+            and ("h2Micro" not in g or _strict_nonneg_int_opt(g.get("h2Micro")) is not None)
+            and ("h3Micro" not in g or _strict_nonneg_int_opt(g.get("h3Micro")) is not None)
+            and ("f1Pm" not in g or _strict_int_opt(g.get("f1Pm")) is not None)
+            and ("f2Pm" not in g or _strict_int_opt(g.get("f2Pm")) is not None)
+            and ("f3Pm" not in g or _strict_int_opt(g.get("f3Pm")) is not None)
+            and ("gciFsNum" not in g or _strict_nonneg_int_opt(g.get("gciFsNum")) is not None)
+            and ("gciFsDen" not in g or _strict_nonneg_int_opt(g.get("gciFsDen")) is not None)
+            and ("pUpperNum" not in g or _strict_nonneg_int_opt(g.get("pUpperNum")) is not None)
+            and ("pUpperDen" not in g or _strict_nonneg_int_opt(g.get("pUpperDen")) is not None)
+            and ("r21PowLoNum" not in g or _strict_nonneg_int_opt(g.get("r21PowLoNum")) is not None)
+            and ("r21PowLoDen" not in g or _strict_nonneg_int_opt(g.get("r21PowLoDen")) is not None)
+            and ("r21PowHiNum" not in g or _strict_nonneg_int_opt(g.get("r21PowHiNum")) is not None)
+            and ("r21PowHiDen" not in g or _strict_nonneg_int_opt(g.get("r21PowHiDen")) is not None)
+            and ("r32PowLoNum" not in g or _strict_nonneg_int_opt(g.get("r32PowLoNum")) is not None)
+            and ("r32PowLoDen" not in g or _strict_nonneg_int_opt(g.get("r32PowLoDen")) is not None)
         )
         if not (
             gci_ints_ok
@@ -988,18 +1177,19 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
 def check_package_outcome(charter: dict[str, Any], pkg: dict[str, Any]) -> tuple[str, list[str]]:
     """Return 3-valued outcome `('PROVED' | 'INDETERMINATE' | 'REFUTED', errors)` matching Lean 4 1:1."""
     int_errs = _check_integrity(charter, pkg)
+    if int_errs:
+        # R4-13: Stop before evaluating requirement arithmetic if any integrity/type check failed (0 TypeError).
+        return "REFUTED", int_errs
     req_states = [(req["reqId"], _eval_requirement_state(charter, pkg, req)) for req in charter.get("requirements", [])]
     req_errs = [f"[REQ/{rid}] {st}" for rid, st in req_states if st != "proved"]
-    all_errs = int_errs + req_errs
-    if not all_errs:
+    if not req_errs:
         return "PROVED", []
     if (
-        not int_errs
-        and all(st in ("proved", "indeterminate") for _, st in req_states)
+        all(st in ("proved", "indeterminate") for _, st in req_states)
         and any(st == "indeterminate" for _, st in req_states)
     ):
-        return "INDETERMINATE", all_errs
-    return "REFUTED", all_errs
+        return "INDETERMINATE", req_errs
+    return "REFUTED", req_errs
 
 
 def check_package(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
