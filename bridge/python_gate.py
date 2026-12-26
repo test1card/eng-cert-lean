@@ -394,7 +394,8 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
         allowed_skipped = list(req.get("allowedSkipped", []))
         if ec and ec["ownerTool"] == req["expectedOwner"] and ec["scope"] == req["expectedScope"]:
             modes_checked = list(ec.get("modesChecked", []))
-            mode_ok = req["mode"] in modes_checked
+            mode_agnostic = req["expectedScope"] in ("ssot_bom", "dfm_inspection", "tolerance_bearing")
+            mode_ok = (req["mode"] in modes_checked) or (mode_agnostic and len(modes_checked) == 0)
             skipped = list(ec.get("skippedChecks", []))
             checked = list(ec.get("checkedItems", []))
             st = ec["status"]

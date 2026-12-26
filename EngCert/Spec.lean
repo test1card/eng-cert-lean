@@ -360,6 +360,13 @@ def SubmodelDomainValid (parts : List PartMaterial) : Prop :=
 instance (parts : List PartMaterial) : Decidable (SubmodelDomainValid parts) := by
   unfold SubmodelDomainValid; infer_instance
 
+/-- Static/RKD/DFM/tolerance scopes in `TRIAD_1_0_CONTRACT.md` that have no operating mode
+    (e.g. `MechDfX` `ssot_bom_check.py`, `dfm_inspection_check.py`, `tolerance_bearing_check.py`
+    emit `modes_checked: []`). Mode-dependent scopes (`cots_envelope`, `gci_convergence`,
+    `solver_evidence`, `cad_dfa`, `ergonomics`, etc.) MUST explicitly list `mode ∈ modesChecked`. -/
+def isModeAgnosticScope (scope : String) : Bool :=
+  scope == "ssot_bom" || scope == "dfm_inspection" || scope == "tolerance_bearing"
+
 /-- Evaluate one frozen Charter requirement against raw EvidencePackage (`PROVED` check). -/
 def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
   | .runParity _ mode runId metric target absTol relTol =>
@@ -475,7 +482,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
       | some ec =>
           ec.ownerTool = expectedOwner ∧
           ec.scope = expectedScope ∧
-          mode ∈ ec.modesChecked ∧
+          (mode ∈ ec.modesChecked ∨ (isModeAgnosticScope expectedScope = true ∧ ec.modesChecked = [])) ∧
           ec.hasAgentAssumption = false ∧
           (∀ s ∈ ec.skippedChecks, s ∈ allowedSkipped) ∧
           (∀ item ∈ reqItems, item ∈ ec.checkedItems ∧ item ∉ ec.skippedChecks) ∧
@@ -927,7 +934,7 @@ theorem qualified_external_check_content_verified (c : Charter) (p : EvidencePac
       lookupExternalCheck p.externalChecks checkId = some ec ∧
       ec.ownerTool = expOwner ∧
       ec.scope = expScope ∧
-      mode ∈ ec.modesChecked ∧
+      (mode ∈ ec.modesChecked ∨ (isModeAgnosticScope expScope = true ∧ ec.modesChecked = [])) ∧
       ec.hasAgentAssumption = false ∧
       (∀ s ∈ ec.skippedChecks, s ∈ allowedSkipped) ∧
       (∀ item ∈ reqItems, item ∈ ec.checkedItems ∧ item ∉ ec.skippedChecks) ∧

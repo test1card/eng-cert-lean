@@ -391,3 +391,285 @@ def test_cli_impact_selective_invalidation_and_fail_closed():
     assert d_unk["unaffected_count"] == 0
     assert "cover_static_fine" in d_unk["rerun_checks"]["solver_runs"]
     assert "hx200_rkd" in d_unk["rerun_checks"]["rkd_packages"]
+
+
+MECHDFX_SCRIPTS = Path("/home/vladimir/projects/mechdfx-skill/scripts")
+FEMIS_SCRIPTS = Path("/home/vladimir/projects/femis-skill/repo/scripts")
+
+
+@pytest.mark.skipif(
+    not (MECHDFX_SCRIPTS / "triad_contract.py").is_file()
+    or not (MECHDFX_SCRIPTS / "ssot_bom_check.py").is_file()
+    or not (FEMIS_SCRIPTS / "clearance_evidence.py").is_file(),
+    reason="sibling Triad 1.0 repos (mechdfx-skill / femis-skill) absent",
+)
+def test_triad10_live_mechdfx_femis_engcert_e2e(tmp_path):
+    """Live 3-tool Triad 1.0 E2E: MechDfX (OCCT + ssot_bom) + FEMis (clearance_evidence) -> EngCert (Lean 4)."""
+    import sys
+
+    for p in (str(MECHDFX_SCRIPTS), str(FEMIS_SCRIPTS)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import clearance_evidence  # type: ignore
+    import triad_contract  # type: ignore
+    from engcert.step_extractor import sha256_file
+
+    step_path = ROOT / "cases/working_clearance_demo/shield_s1_vessel.step"
+    cad_sha = sha256_file(step_path)
+    sol_sha = "1" * 64
+
+    # 1. Live MechDfX OCCT working_clearance_cad.v1 + Live FEMis working_clearance_fem.v1 -> Lean 4 PROVED / INDETERMINATE / REFUTED
+    cad_rec = triad_contract.build_working_clearance_cad(
+        {
+            "clearance_id": "shield_s1_to_vessel_radial",
+            "revision": "Rev 1",
+            "mode": "cryo_4K_70K",
+            "step_path": str(step_path),
+            "group_a": ["Shield_S1"],
+            "group_b": ["Vacuum_Vessel"],
+            "dg_mfg_um": 300,
+            "dg_asm_um": 250,
+            "provenance": {
+                "g_cad_min_um": "measured_cad",
+                "dg_mfg_um": "extracted_drawing",
+                "dg_asm_um": "confirmed_engineer",
+            },
+        }
+    )
+    cad_wc_json = tmp_path / "cad_wc.json"
+    cad_wc_json.write_text(json.dumps(cad_rec, indent=2), encoding="utf-8")
+
+    for label, dg_th, u_num, qual, exp_rc, exp_outcome in (
+        ("proved", 650, 100, True, 0, "PROVED"),
+        ("indeterminate", 650, 200, True, 3, "INDETERMINATE"),
+        ("refuted", 900, 100, True, 2, "REFUTED"),
+        ("diagnostic", 650, 100, False, 2, "REFUTED"),
+    ):
+        fem_rec = clearance_evidence.build_working_clearance_fem(
+            clearance_id="shield_s1_to_vessel_radial",
+            cad_sha256=cad_sha,
+            solver_sha256=sol_sha,
+            mode="cryo_4K_70K",
+            dg_thermal_um=dg_th,
+            dg_mech_um=150,
+            u_num_um=u_num,
+            uncertainty_kind="gci_bound",
+            revision="Rev 1",
+            qualified=qual,
+        )
+        fem_wc_json = tmp_path / f"fem_wc_{label}.json"
+        fem_wc_json.write_text(json.dumps(fem_rec, indent=2), encoding="utf-8")
+        mf = tmp_path / f"manifest_{label}.json"
+        mf.write_text(
+            json.dumps(
+                {
+                    "revision": f"Live E2E {label}",
+                    "geometry": {"stepPath": str(step_path)},
+                    "runs": [],
+                    "gciStudies": [],
+                    "rkdPackages": [],
+                    "artifacts": [],
+                    "externalChecks": [],
+                    "workingClearances": [
+                        {
+                            "clearanceId": "shield_s1_to_vessel_radial",
+                            "cadReportPath": str(cad_wc_json),
+                            "femReportPath": str(fem_wc_json),
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        r = _run_cli(
+            "audit",
+            "--charter", "cases/working_clearance_demo/charter.json",
+            "--manifest", str(mf),
+            "--json",
+        )
+        assert r.returncode == exp_rc, f"{label}: rc={r.returncode} stderr={r.stderr} stdout={r.stdout}"
+        out = json.loads(r.stdout)
+        assert out["outcome"] == exp_outcome
+        assert out["kernel_verified"] is True
+
+    # 2. Live MechDfX ssot_bom_check.py (mode-agnostic modes_checked=[]) + QtyKind (discrete/AR/continuous_milli) -> Lean 4 PROVED!
+    pkg = {
+        "document_header": {
+            "designation": "CRYO-S1-001",
+            "title": "Shield S1 Assembly",
+            "revision": "Rev 1",
+        },
+        "source_artifacts": {
+            "cad_step": {"path": str(step_path), "sha256": cad_sha},
+        },
+        "cad_parts": [
+            {"part_number": "P-VESSEL", "qty": 1, "mass_each_kg": 10.0, "material": "SS304L"},
+            {"part_number": "P-RING", "qty": 1, "mass_each_kg": 1.2, "material": "G10"},
+            {"part_number": "P-SHIELD", "qty": 1, "mass_each_kg": 3.5, "material": "Cu OFHC"},
+        ],
+        "bom_items": [
+            {"balloon": "1", "part_number": "P-VESSEL", "qty": 1, "mass_each_kg": 10.0, "cad_status": "modeled", "material": "SS304L"},
+            {"balloon": "2", "part_number": "P-RING", "qty": 1, "mass_each_kg": 1.2, "cad_status": "modeled", "material": "G10"},
+            {"balloon": "3", "part_number": "P-SHIELD", "qty": 1, "mass_each_kg": 3.5, "cad_status": "modeled", "material": "Cu OFHC"},
+            {"balloon": "4", "part_number": "CONS-GREASE", "qty": "AR", "uom": "g", "notes": "Thin thermal film", "mass_each_kg": 0.0, "cad_status": "consumable", "material": "Apiezon N"},
+            {"balloon": "5", "part_number": "CONS-MLI", "qty": 2.5, "uom": "m2", "mass_each_kg": 0.05, "cad_status": "bulk_consumable", "material": "Aluminized Mylar"},
+        ],
+        "drawing_callouts": [
+            {"balloon": "1", "part_number": "P-VESSEL", "material": "SS304L", "qty": 1},
+            {"balloon": "2", "part_number": "P-RING", "material": "G10", "qty": 1},
+            {"balloon": "3", "part_number": "P-SHIELD", "material": "Cu OFHC", "qty": 1},
+            {"balloon": "4", "part_number": "CONS-GREASE", "material": "Apiezon N", "qty": "AR"},
+            {"balloon": "5", "part_number": "CONS-MLI", "material": "Aluminized Mylar", "qty": 2.5},
+        ],
+        "declared_total_mass_kg": 14.825,
+    }
+    pkg_json = tmp_path / "ssot_pkg.json"
+    pkg_json.write_text(json.dumps(pkg, indent=2), encoding="utf-8")
+    r_ssot = subprocess.run(
+        ["python3", str(MECHDFX_SCRIPTS / "ssot_bom_check.py"), "--input", str(pkg_json), "--initial-release", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_ssot.returncode == 0, r_ssot.stdout + r_ssot.stderr
+    ssot_rep_json = tmp_path / "ssot_report.json"
+    ssot_rep_json.write_text(r_ssot.stdout, encoding="utf-8")
+
+    ch_rkd = tmp_path / "charter_rkd.json"
+    ch_rkd.write_text(
+        json.dumps(
+            {
+                "projectName": "Live W2 SSOT + EngCert E2E",
+                "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+                "requiredModes": [
+                    {"name": "rkd_release", "kind": "rkd"},
+                    {"name": "ssot_gate", "kind": "artifact"},
+                ],
+                "allowedDetachedParts": [],
+                "allowedCollisions": [],
+                "requirements": [
+                    {
+                        "reqId": "RKD-1",
+                        "type": "rkdPackage",
+                        "mode": "rkd_release",
+                        "packageId": "pkg1",
+                        "rkdCharter": {
+                            "massRollupTolPermille": 10,
+                            "requireMaterialOnDraws": True,
+                            "requireE4Schematic": False,
+                            "allowedStandards": [],
+                        },
+                    },
+                    {
+                        "reqId": "EXT-SSOT",
+                        "type": "externalCheckPassed",
+                        "mode": "ssot_gate",
+                        "checkId": "w2_ssot",
+                        "expectedOwner": "mechdfx",
+                        "expectedScope": "ssot_bom",
+                        "allowWarn": False,
+                        "requiredItems": ["cad_vs_bom", "mass_rollup", "bom_vs_drawing", "source_artifacts"],
+                        "allowedSkipped": ["schematic_vs_bom", "assembly_torques", "fff_baseline_delta"],
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    mf_rkd = tmp_path / "manifest_rkd.json"
+    mf_rkd.write_text(
+        json.dumps(
+            {
+                "revision": "Rev 1",
+                "geometry": {"stepPath": str(step_path)},
+                "runs": [],
+                "gciStudies": [],
+                "rkdPackages": [{"packageId": "pkg1", "ssotPackagePath": str(pkg_json)}],
+                "artifacts": [],
+                "externalChecks": [
+                    {"checkId": "w2_ssot", "reportJsonPath": str(ssot_rep_json), "inputPath": str(pkg_json)}
+                ],
+                "workingClearances": [],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    r_e2e_rkd = _run_cli("audit", "--charter", str(ch_rkd), "--manifest", str(mf_rkd), "--json")
+    assert r_e2e_rkd.returncode == 0, r_e2e_rkd.stderr + r_e2e_rkd.stdout
+    d_e2e_rkd = json.loads(r_e2e_rkd.stdout)
+    assert d_e2e_rkd["verdict"] == "GO"
+    assert d_e2e_rkd["outcome"] == "PROVED"
+    assert d_e2e_rkd["kernel_verified"] is True
+
+    # 3. Mode-dependent scope (cots_envelope) with empty modes_checked=[] MUST STILL FAIL CLOSED!
+    cots_rep = tmp_path / "cots_empty_modes.json"
+    cots_rep.write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1",
+                    "tool": "mechdfx",
+                    "tool_version": "0.5.0",
+                    "check_type": "cots_envelope",
+                    "revision": "Rev 1",
+                    "cad_sha256": cad_sha,
+                    "input_sha256": sha256_file(pkg_json),
+                    "modes_checked": [],
+                    "checked_items": ["operating_envelope"],
+                    "skipped_checks": [],
+                    "open_limitations": [],
+                    "status": "PASS",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ch_cots = tmp_path / "charter_cots.json"
+    ch_cots.write_text(
+        json.dumps(
+            {
+                "projectName": "Mode-Dependent Empty Modes Must Fail",
+                "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+                "requiredModes": [{"name": "cryo_4K", "kind": "artifact"}],
+                "allowedDetachedParts": [],
+                "allowedCollisions": [],
+                "requirements": [
+                    {
+                        "reqId": "EXT-COTS",
+                        "type": "externalCheckPassed",
+                        "mode": "cryo_4K",
+                        "checkId": "cots1",
+                        "expectedOwner": "mechdfx",
+                        "expectedScope": "cots_envelope",
+                        "allowWarn": False,
+                        "requiredItems": ["operating_envelope"],
+                        "allowedSkipped": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mf_cots = tmp_path / "manifest_cots.json"
+    mf_cots.write_text(
+        json.dumps(
+            {
+                "revision": "Rev 1",
+                "geometry": {"stepPath": str(step_path)},
+                "runs": [],
+                "gciStudies": [],
+                "rkdPackages": [],
+                "artifacts": [],
+                "externalChecks": [
+                    {"checkId": "cots1", "reportJsonPath": str(cots_rep), "inputPath": str(pkg_json)}
+                ],
+                "workingClearances": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_cots = _run_cli("audit", "--charter", str(ch_cots), "--manifest", str(mf_cots), "--json")
+    assert r_cots.returncode == 2, r_cots.stdout + r_cots.stderr
+    assert json.loads(r_cots.stdout)["outcome"] == "REFUTED"
