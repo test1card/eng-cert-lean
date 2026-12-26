@@ -244,6 +244,7 @@ structure WorkingClearanceCad where
   clearanceId   : String
   cadSha256     : String
   reportSha256  : String
+  revision      : String := ""
   gCadMinUm     : Int
   dgMfgUm       : Int
   dgAsmUm       : Int
@@ -259,6 +260,7 @@ structure WorkingClearanceFem where
   cadSha256       : String
   solverSha256    : String
   reportSha256    : String
+  revision        : String := ""
   mode            : String
   dgThermalUm     : Int
   dgMechUm        : Int
@@ -313,11 +315,13 @@ def WorkingClearanceIntegrity (liveCadHash : String) (wc : WorkingClearanceRecor
   wc.cad.envelopeValid = true ∧
   wc.fem.envelopeValid = true ∧
   wc.fem.femQualified = true ∧
+  (wc.cad.revision ≠ "" → wc.fem.revision ≠ "" → wc.cad.revision = wc.fem.revision) ∧
   wc.cad.dgMfgUm ≥ 0 ∧
   wc.cad.dgAsmUm ≥ 0 ∧
   wc.fem.dgThermalUm ≥ 0 ∧
   wc.fem.dgMechUm ≥ 0 ∧
   wc.fem.uNumUm ≥ 0 ∧
+  (wc.fem.uncertaintyKind = .gciBound → wc.fem.uNumUm > 0) ∧
   wc.cad.provGCad.isQualified = true ∧
   wc.cad.provDgMfg.isQualified = true ∧
   wc.cad.provDgAsm.isQualified = true ∧
@@ -381,7 +385,7 @@ theorem working_clearance_proved_sound (liveCadHash : String) (wc : WorkingClear
     wc.fem.uncertaintyKind.isDeterministicBound = true ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
   rcases h with ⟨hInt, _, _, hAllDet, hKind, hEval⟩
-  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
+  rcases hInt with ⟨_, _, _, hCadSha, hFemSha, _, _, _, _, _, _, _, _, _, _, _, _, _, hP1, hP2, hP3, hP4, hP5, hP6⟩
   have hNe : ∀ p : ProvenanceKind, p.isQualified = true → p ≠ .agentAssumption := by
     intro p hp heq; subst heq; cases hp
   refine ⟨hCadSha.trans hFemSha.symm, hCadSha,
@@ -401,7 +405,7 @@ theorem working_clearance_refuted_sound (liveCadHash : String) (wc : WorkingClea
     (hRef : evalWorkingClearance wc gReqUm = .refuted) :
     wc.minUm ≤ wc.maxUm ∧
     (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → ¬ (gTrue ≥ gReqUm)) := by
-  have hUNonNeg : wc.fem.uNumUm ≥ 0 := hInt.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have hUNonNeg : wc.fem.uNumUm ≥ 0 := hInt.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
   refine ⟨?_, ?_⟩
   · unfold WorkingClearanceRecord.minUm WorkingClearanceRecord.maxUm; omega
   · intro gTrue ⟨_, hHi⟩

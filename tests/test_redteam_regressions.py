@@ -1116,8 +1116,8 @@ def test_rt29_astra_p0_1_to_p0_7_boundary_exploits_all_blocked(tmp_path):
                     "solver": "CalculiX",
                     "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
                     "quantities": [
-                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 65.0, "unit": "K", "mode": "cryo", "step": 1, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
-                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 90.0, "unit": "K", "mode": "cryo", "step": 2, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": None, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 65.0, "unit": "K", "mode": "cryo", "step": 1, "time": 1.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 90.0, "unit": "K", "mode": "cryo", "step": 2, "time": 2.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": None, "provenance": "computed_solver", "status": "QUALIFIED"},
                     ],
                 },
             }
@@ -1145,7 +1145,7 @@ def test_rt29_astra_p0_1_to_p0_7_boundary_exploits_all_blocked(tmp_path):
                         "solver": "CalculiX",
                         "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
                         "quantities": [
-                            {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": val_k, "unit": "K", "mode": "cryo", "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
+                            {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": val_k, "unit": "K", "mode": "cryo", "step": 1, "time": 1.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
                         ],
                     },
                 }
@@ -1182,7 +1182,7 @@ def test_rt29_astra_p0_1_to_p0_7_boundary_exploits_all_blocked(tmp_path):
                     "solver": "Ansys MAPDL",
                     "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
                     "quantities": [
-                        {"schema": "femis.quantity.v1", "quantity_id": "buckling_factor_1", "value": -2.0, "unit": "dimensionless", "mode": "buck", "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "buckling_factor_1", "value": -2.0, "unit": "dimensionless", "mode": "buck", "step": 1, "time": 1.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "provenance": "computed_solver", "status": "QUALIFIED"},
                     ],
                     "results": {"buckling_factors": [{"mode": 2, "buckling_factor": 3.0, "line": 10}]},
                 },
@@ -1332,8 +1332,8 @@ def test_rt30_astra_pass2_remaining_exploits_all_blocked(tmp_path):
                     "solver": "CalculiX",
                     "diagnostics": {"run_completed": True, "errors": 0, "journal_conflict": False},
                     "quantities": [
-                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 90.0, "unit": "K", "mode": "cryo", "step": 2, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": None, "provenance": "computed_solver", "status": "QUALIFIED"},
-                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 65.0, "unit": "K", "mode": "cryo", "step": 1, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 90.0, "unit": "K", "mode": "cryo", "step": 2, "time": 2.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": None, "provenance": "computed_solver", "status": "QUALIFIED"},
+                        {"schema": "femis.quantity.v1", "quantity_id": "temp_max_K", "value": 65.0, "unit": "K", "mode": "cryo", "step": 1, "time": 1.0, "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": step_sha, "uncertainty": {"kind": "gci_bound", "half_width": 2.0, "unit": "K"}, "provenance": "computed_solver", "status": "QUALIFIED"},
                     ],
                 },
             }
@@ -1352,7 +1352,7 @@ def test_rt30_astra_pass2_remaining_exploits_all_blocked(tmp_path):
         '"modes_checked":["cryo"],"checked_items":["temp"],"skipped_checks":[],"open_limitations":[],"status":"QUALIFIED"},'
         '"evidence":{"solver":"CalculiX","diagnostics":{"run_completed":true,"errors":0,"journal_conflict":false},'
         '"quantities":[{"schema":"femis.quantity.v1","quantity_id":"temp_max_K","value":68.000000000000001,"unit":"K",'
-        '"mode":"cryo","purpose":"absolute_accuracy","source_sha256":"' + src_sha + '","cad_sha256":"' + step_sha + '",'
+        '"mode":"cryo","step":1,"time":1.0,"purpose":"absolute_accuracy","source_sha256":"' + src_sha + '","cad_sha256":"' + step_sha + '",'
         '"uncertainty":{"kind":"gci_bound","half_width":2.0,"unit":"K"},"provenance":"computed_solver","status":"QUALIFIED"}]}}',
         encoding="utf-8",
     )
@@ -1399,8 +1399,8 @@ def test_rt30_astra_pass2_remaining_exploits_all_blocked(tmp_path):
             [{"reqId": "T1", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "max_temp_mK", "target": 70000, "absTol": 5000, "relTolPermille": 0}],
         )
     exp_bracket = export_charter_to_triad_requirements(
-        {"projectName": "Br", "requirements": [{"reqId": "T]1", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "x", "maxVal": 10}]},
-        report={"outcome": "REFUTED", "kernel_verified": True, "open_obligations": ["[REQ/T]1] runUpperBound(r.x <= 10, mode=m): mode=m, val=some 99"]},
+        {"projectName": "Br", "requirements": [{"reqId": "T]1", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "max_temp_mK", "maxVal": 70000}]},
+        report={"outcome": "REFUTED", "kernel_verified": True, "open_obligations": ["[REQ/T]1] runUpperBound(r.max_temp_mK <= 70000, mode=m): mode=m, val=some 99000"]},
     )
     assert exp_bracket[0]["analysis_status"] == "REFUTED"
 
@@ -1506,3 +1506,352 @@ def test_rt30_astra_pass2_remaining_exploits_all_blocked(tmp_path):
         cwd=ROOT, capture_output=True, text=True, check=False,
     )
     assert res_bad_pin.returncode != 0 and "Evidence SHA-256 mismatch" in res_bad_pin.stderr
+
+
+def test_rt31_astra_final_signoff_e1_to_e7_x1_to_x5_r1_to_r3(tmp_path):
+    """Comprehensive regression suite covering ALL 12 P0 (E1-E7, X1-X5) and 3 P1 (R1-R3) from Astra Final Sign-Off."""
+    from engcert.fem_extractor import UNIT_SCALES, _extract_qoi_scaled
+    from engcert.invalidation import compute_invalidation_impact
+    from engcert.pipeline import (
+        _extract_external_check_record,
+        _validate_working_clearance_envelope,
+        verify_package,
+    )
+    from engcert.requirements import (
+        export_charter_to_triad_requirements,
+        map_triad_requirement_to_charter_req,
+        validate_triad_charter_alignment,
+        validate_triad_requirement,
+    )
+
+    demo_dir = ROOT / "cases/working_clearance_demo"
+    step_p = demo_dir / "shield_s1_vessel.step"
+    cad_sha = _sha256(step_p)
+    src_sha = "1" * 64
+
+    # --- E1: ssot_bom MUST bind inputSha256 to checked RKD packageSha256; missing inputPath, stale old.json, and multi-RKD ambiguity all REFUTED ---
+    old_ssot = tmp_path / "old_ssot.json"
+    old_ssot.write_text('{"old": true}\n', encoding="utf-8")
+    old_sha = _sha256(old_ssot)
+    new_ssot = tmp_path / "new_ssot.json"
+    new_ssot.write_text('{"new": true}\n', encoding="utf-8")
+    new_sha = _sha256(new_ssot)
+    ssot_rep = tmp_path / "ssot_rep.json"
+    ssot_rep.write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "triad_envelope": {
+                    "schema": "triad_envelope.v1",
+                    "tool": "mechdfx",
+                    "tool_version": "0.5.0",
+                    "check_type": "ssot_bom",
+                    "revision": "Rev 1",
+                    "cad_sha256": cad_sha,
+                    "input_sha256": old_sha,
+                    "modes_checked": [],
+                    "checked_items": ["cad_vs_bom"],
+                    "skipped_checks": [],
+                    "open_limitations": [],
+                    "status": "PASS",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ec_no_in, _ = _extract_external_check_record({"checkId": "s1", "reportJsonPath": str(ssot_rep)}, base_dir=tmp_path)
+    assert ec_no_in["envelopeStatusOk"] is False and ec_no_in["inputSha256"] == ""
+    ec_old, _ = _extract_external_check_record({"checkId": "s1", "reportJsonPath": str(ssot_rep), "inputPath": str(old_ssot)}, base_dir=tmp_path)
+    ch_e1 = {
+        "projectName": "E1",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+        "requiredModes": [{"name": "rkd", "kind": "rkd"}, {"name": "art", "kind": "artifact"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [
+            {"reqId": "R_RKD", "type": "rkdPackage", "mode": "rkd", "packageId": "p1", "rkdCharter": {"massRollupTolPermille": 0, "requireMaterialOnDraws": False, "requireE4Schematic": False, "allowedStandards": []}},
+            {"reqId": "R_EXT", "type": "externalCheckPassed", "mode": "art", "checkId": "s1", "expectedOwner": "mechdfx", "expectedScope": "ssot_bom", "allowWarn": False, "requiredItems": ["cad_vs_bom"], "allowedSkipped": []},
+        ],
+    }
+    rkd_ok = {
+        "packageId": "p1", "packageSha256": new_sha, "embeddedCadStepSha": cad_sha, "revision": "Rev 1",
+        "declaredTotalMassMg": 1000,
+        "sourceDigests": [{"artifactKey": "cad_step", "expectedSha256": cad_sha, "actualSha256": cad_sha}],
+        "cadParts": [{"partNumber": "P1", "qty": 1, "massEachMg": 1000, "material": "SS"}],
+        "bomItems": [{"partNumber": "P1", "balloon": "1", "qty": 1, "qtyKind": "discrete", "arJustification": "", "massEachMg": 1000, "material": "SS", "cadStatus": "modeled"}],
+        "drawingCallouts": [{"balloon": "1", "partNumber": "P1", "qty": 1, "qtyKind": "discrete", "material": "SS"}],
+        "schematicDesigs": [], "bomDesigs": [], "citedStandards": [],
+    }
+    ev_e1 = {
+        "revision": "Rev 1",
+        "cad": {"cadHash": cad_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+        "runs": [], "gci": [], "rkdPackages": [rkd_ok], "artifacts": [], "externalChecks": [ec_old], "workingClearances": [],
+    }
+    assert verify_package(ch_e1, ev_e1)["outcome"] == "REFUTED"
+    rkd_same_sha = dict(rkd_ok, packageSha256=old_sha)
+    ec_rev_old = dict(ec_old, revision="Rev OLD")
+    assert verify_package(ch_e1, dict(ev_e1, rkdPackages=[rkd_same_sha], externalChecks=[ec_rev_old]))["outcome"] == "REFUTED"
+    rkd_p2 = dict(rkd_same_sha, packageId="p2")
+    assert verify_package(ch_e1, dict(ev_e1, rkdPackages=[rkd_same_sha, rkd_p2], externalChecks=[ec_old]))["outcome"] == "REFUTED"
+    assert verify_package(ch_e1, dict(ev_e1, rkdPackages=[rkd_same_sha], externalChecks=[ec_old]))["outcome"] == "PROVED"
+
+    # --- E2 & E3: raw CalculiX mode-2-only, NET port vs global net, duplicate port, missing port, time-key ---
+    inp_p = tmp_path / "b.inp"
+    inp_p.write_text("*HEADING\nAudit\n", encoding="utf-8")
+    (tmp_path / "b.sta").write_text("SUMMARY OF JOB INFORMATION\n", encoding="utf-8")
+    (tmp_path / "b.log").write_text(" Job finished\n", encoding="utf-8")
+
+    dat_m2 = tmp_path / "b.dat"
+    dat_m2.write_text(
+        "     E I G E N V A L U E   O U T P U T\n"
+        "      2   0.1579137E+07   0.1256637E+04   0.2000000E+03   0.0000000E+00\n",
+        encoding="utf-8",
+    )
+    mm_p = tmp_path / "mesh.json"
+    mm_p.write_text(json.dumps({"inp_sha256": _sha256(inp_p), "dat_sha256": _sha256(dat_m2), "step_sha256": cad_sha}), encoding="utf-8")
+    rec_m2, _ = extract_solver_run({"runId": "m2", "mode": "modal", "unitSystem": "SI-m", "path": str(dat_m2), "meshManifestPath": str(mm_p)}, base_dir=tmp_path)
+    assert "mode_1_mHz" not in {m["key"] for m in rec_m2["metrics"]}
+    femis_scripts = Path("/home/vladimir/projects/femis-skill/repo/scripts")
+    if (femis_scripts / "extract_solver.py").is_file():
+        if str(femis_scripts) not in sys.path:
+            sys.path.insert(0, str(femis_scripts))
+        import extract_solver as femis_es  # type: ignore
+
+        ev_m2 = femis_es.extract_solver_evidence(dat_m2, unit_system="SI-m")
+        with pytest.raises(ValueError, match="Mode 1"):
+            _extract_qoi_scaled(ev_m2, "mode_1_mHz", dat_m2, UNIT_SCALES["SI_m_kg_s"])
+
+        dat_net = tmp_path / "b.dat"
+        dat_net.write_text(
+            " total heat generation for set A and time 1\n  90.0\n"
+            " total heat generation for set NET and time 1\n  -10.0\n",
+            encoding="utf-8",
+        )
+        mm_p.write_text(json.dumps({"inp_sha256": _sha256(inp_p), "dat_sha256": _sha256(dat_net), "step_sha256": cad_sha}), encoding="utf-8")
+        rec_net, _ = extract_solver_run({"runId": "th", "mode": "cryo", "unitSystem": "SI-m", "path": str(dat_net), "meshManifestPath": str(mm_p)}, base_dir=tmp_path)
+        assert {m["key"]: m["value"] for m in rec_net["metrics"]}["heat_net_mW"] == 80000
+        ev_net = femis_es.extract_solver_evidence(dat_net, unit_system="SI-m")
+        assert _extract_qoi_scaled(ev_net, "heat_net_mW", dat_net, UNIT_SCALES["SI_m_kg_s"])[0] == 80000.0
+
+        for bad_txt in (
+            " total heat generation for set A and time 1\n  -9.0\n total heat generation for set A and time 1\n  -8.0\n",
+            " total heat generation for set A and time 1\n  -9.0\n total heat generation for set B and time 2\n  -8.0\n",
+            " total heat generation for set A and time 1.00000000000000001\n  -9.0\n total heat generation for set B and time 1\n  -8.0\n",
+        ):
+            dat_bad = tmp_path / "b.dat"
+            dat_bad.write_text(bad_txt, encoding="utf-8")
+            mm_p.write_text(json.dumps({"inp_sha256": _sha256(inp_p), "dat_sha256": _sha256(dat_bad), "step_sha256": cad_sha}), encoding="utf-8")
+            rec_b, _ = extract_solver_run({"runId": "th", "mode": "cryo", "unitSystem": "SI-m", "path": str(dat_bad), "meshManifestPath": str(mm_p)}, base_dir=tmp_path)
+            assert rec_b["runCompleted"] is False and rec_b["solverErrors"] > 0
+            ev_b = femis_es.extract_solver_evidence(dat_bad, unit_system="SI-m")
+            with pytest.raises(ValueError):
+                _extract_qoi_scaled(ev_b, "heat_net_mW", dat_bad, UNIT_SCALES["SI_m_kg_s"])
+
+    # --- E4, E5, E6: Exact Fraction time & 1e-27 K interval, conflicting duplicates, strict schema/QUALIFIED/source_sha/buckling unit ---
+    def _mk_q_json(qs_raw: str, *, checked_items: list[str] | None = None) -> dict:
+        jp = tmp_path / "q_probe.json"
+        ci = checked_items if checked_items is not None else ["temp_max"]
+        jp.write_text(
+            '{"status":"PASS","audit":{"overall":"PASS"},"triad_envelope":{"schema":"triad_envelope.v1","tool":"femis",'
+            '"tool_version":"1.3.0","check_type":"solver_evidence","revision":"Rev 1","cad_sha256":"' + cad_sha + '",'
+            '"input_sha256":"' + src_sha + '","modes_checked":["cryo"],"checked_items":' + json.dumps(ci) + ','
+            '"skipped_checks":[],"open_limitations":[],"status":"PASS"},"evidence":{"solver":"CalculiX",'
+            '"primary_artifact":{"sha256":"' + src_sha + '"},"diagnostics":{"run_completed":true,"errors":0},'
+            '"quantities":' + qs_raw + '}}',
+            encoding="utf-8",
+        )
+        rec, _ = extract_solver_run({"runId": "r", "mode": "cryo", "unitSystem": "SI-m", "path": str(jp)}, base_dir=tmp_path)
+        return rec
+
+    q_base = {
+        "schema": "femis.quantity.v1", "quantity_id": "temp_max", "value": 65, "unit": "K",
+        "step": 1, "increment": 1, "time": 1, "mode": "cryo", "location": "set:F",
+        "purpose": "absolute_accuracy", "source_sha256": src_sha, "cad_sha256": cad_sha,
+        "provenance": "computed_solver", "status": "QUALIFIED",
+        "uncertainty": {"kind": "gci_bound", "unit": "K", "half_width": 2},
+    }
+    rec_e5 = _mk_q_json(json.dumps([dict(q_base, value="VAL")]).replace('"VAL"', "68.000000000000000000000000001"))
+    assert rec_e5["runCompleted"] is True
+    assert rec_e5["intervals"][0]["nominal"] + rec_e5["intervals"][0]["halfWidth"] == 70001
+
+    rec_e4_order = _mk_q_json(json.dumps([dict(q_base, value=74, time="T2"), q_base]).replace('"T2"', "1.00000000000000001"))
+    assert {m["key"]: m["value"] for m in rec_e4_order["metrics"]}["max_temp_mK"] == 74000
+    assert _mk_q_json(json.dumps([dict(q_base, value=74), q_base]))["runCompleted"] is False
+    for bad_t in ("null", "1e400", '"bad"'):
+        assert _mk_q_json(json.dumps([dict(q_base, time="T2")]).replace('"T2"', bad_t))["runCompleted"] is False
+    q_h1 = dict(q_base, quantity_id="heat_flow_SINK", location="set:SINK", unit="W", value=-17, time=1)
+    q_h2 = dict(q_base, quantity_id="heat_flow_SRC", location="set:SRC", unit="W", value=17, time="T2")
+    assert _mk_q_json(json.dumps([q_h1, q_h2]).replace('"T2"', "1.00000000000000001"))["runCompleted"] is False
+
+    assert _mk_q_json(json.dumps([dict(q_base, status="PASS")]))["runCompleted"] is False
+    assert _mk_q_json(json.dumps([dict(q_base, source_sha256="2" * 64)]))["runCompleted"] is False
+    assert _mk_q_json(json.dumps([{k: v for k, v in q_base.items() if k != "schema"}]))["runCompleted"] is False
+    assert _mk_q_json(json.dumps([q_base]), checked_items=[])["runCompleted"] is False
+    assert _mk_q_json(json.dumps([dict(q_base, quantity_id="buckling_factor_1", unit="K", value=20)]))["runCompleted"] is False
+
+    # --- E7: Unicode whitespace U+00A0 & U+2003 in arJustification -> REFUTED ---
+    for uni_ws in ("\u00a0", "\u2003", "\ufeff"):
+        ev_u = copy.deepcopy(ev_e1)
+        ev_u["externalChecks"] = []
+        ev_u["rkdPackages"][0]["bomItems"].append(
+            {"partNumber": "P2", "balloon": "2", "qty": 0, "qtyKind": "asRequired", "arJustification": uni_ws, "massEachMg": 0, "material": "G", "cadStatus": "consumable"}
+        )
+        ev_u["rkdPackages"][0]["drawingCallouts"].append(
+            {"balloon": "2", "partNumber": "P2", "qty": 0, "qtyKind": "asRequired", "material": "G"}
+        )
+        ch_u = dict(ch_e1, requiredModes=[{"name": "rkd", "kind": "rkd"}], requirements=[ch_e1["requirements"][0]])
+        assert verify_package(ch_u, ev_u)["outcome"] == "REFUTED"
+
+    # --- X1 & R1: working_clearance_fem 7 checks, tool_version, open_limitations blocker, u_num_um=0 for gci_bound, revision mismatch ---
+    fem_ok = json.loads((demo_dir / "fem_clearance_proved.json").read_text(encoding="utf-8"))
+    for bad_fem in (
+        dict(fem_ok, u_num_um=0),
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], checked_items=[])),
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], tool_version=None)),
+        dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], open_limitations=["load_drift blocks QUALIFIED"])),
+    ):
+        ok_v, _ = _validate_working_clearance_envelope(
+            bad_fem, expected_schema="working_clearance_fem.v1", expected_tool="femis",
+            expected_check_type="working_clearance_fem", expected_input_sha256=bad_fem["solver_sha256"],
+            expected_mode=bad_fem["mode"],
+        )
+        assert ok_v is False
+    ch_wc = json.loads((demo_dir / "charter.json").read_text(encoding="utf-8"))
+    fem_rev999 = tmp_path / "fem_rev999.json"
+    fem_rev999.write_text(json.dumps(dict(fem_ok, triad_envelope=dict(fem_ok["triad_envelope"], revision="Rev 999"))), encoding="utf-8")
+    mf_r1 = tmp_path / "mf_r1.json"
+    mf_r1.write_text(
+        json.dumps(
+            {
+                "revision": "Rev 1",
+                "geometry": {"stepPath": str(step_p)},
+                "workingClearances": [{"clearanceId": "shield_s1_to_vessel_radial", "cadReportPath": str(demo_dir / "cad_clearance_ok.json"), "femReportPath": str(fem_rev999)}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert audit_project(demo_dir / "charter.json", mf_r1)["outcome"] == "REFUTED"
+
+    # --- X2, X3, X4: provenance preservation & blocking, dimensional check + ceil, §9.2 enums + MechDfX round-trip ---
+    ch_x2 = copy.deepcopy(ch_wc)
+    ch_x2["triadRequirements"][0]["provenance"] = "agent_assumption"
+    ch_x2_p = tmp_path / "ch_x2.json"
+    ch_x2_p.write_text(json.dumps(ch_x2), encoding="utf-8")
+    with pytest.raises(ValueError, match="agent_assumption"):
+        audit_project(ch_x2_p, demo_dir / "manifest_proved.json")
+    exp_x2 = export_charter_to_triad_requirements(ch_x2, report={"outcome": "PROVED", "kernel_verified": True, "open_obligations": []})
+    assert exp_x2[0]["provenance"] == "agent_assumption" and exp_x2[0]["analysis_status"] != "PROVED"
+
+    for bad_u in ("m", "kg"):
+        ch_x3 = copy.deepcopy(ch_wc)
+        ch_x3["triadRequirements"][0]["criterion"]["unit"] = bad_u
+        with pytest.raises(ValueError):
+            validate_triad_charter_alignment(
+                [validate_triad_requirement(ch_x3["triadRequirements"][0])],
+                ch_x3["requirements"],
+            )
+    t_mm = validate_triad_requirement(dict(ch_wc["triadRequirements"][0], criterion={"metric": "g_work_min_um", "op": ">=", "limit": 1.0001, "unit": "mm"}))
+    mapped_mm = map_triad_requirement_to_charter_req(t_mm, binding={"clearanceId": "c1"})
+    assert mapped_mm is not None and mapped_mm["gReqUm"] == 1001
+
+    t_x4 = validate_triad_requirement(
+        dict(
+            ch_wc["triadRequirements"][0],
+            verification_method="inspection+analysis",
+            analysis_status="NOT_APPLICABLE",
+            experimental_status="INCONCLUSIVE",
+        )
+    )
+    assert t_x4["verification_method"] == "inspection+analysis"
+    exp_x4 = export_charter_to_triad_requirements(
+        {
+            "projectName": "X4",
+            "requirements": [
+                {"reqId": "T", "type": "intervalUpperBound", "mode": "cryo", "runId": "r", "metric": "max_temp_mK", "limit": 70000, "allowedUncertaintyKinds": ["gci_bound"]},
+                {"reqId": "H", "type": "runParity", "mode": "cryo", "runId": "r", "metric": "heat_net_mW", "target": 0, "absTol": 10, "relTolPermille": 0},
+            ],
+        }
+    )
+    assert exp_x4[0]["criterion"] == {"metric": "max_temp_mK", "op": "<=", "limit": 70.0, "unit": "K"}
+    assert exp_x4[1]["criterion"] == {"metric": "heat_net_mW", "op": "within", "limit": 0.0, "unit": "mW", "abs_tol": 10.0}
+    with pytest.raises(ValueError, match="Unrepresentable"):
+        export_charter_to_triad_requirements(
+            {"projectName": "Bad", "requirements": [{"reqId": "X", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "mystery_unitless", "maxVal": 5}]}
+        )
+    mechdfx_scripts = Path("/home/vladimir/projects/mechdfx-skill/scripts")
+    if (mechdfx_scripts / "triad_contract.py").is_file():
+        if str(mechdfx_scripts) not in sys.path:
+            sys.path.insert(0, str(mechdfx_scripts))
+        import triad_contract as mech_tc  # type: ignore
+
+        for item in exp_x4:
+            mech_tc.validate_triad_requirement(item)
+
+    # --- X5: exact Fraction ROUND_HALF_UP (1.0005 -> 1001, 0.0005 -> 1, 0.0004 -> ValueError) ---
+    dummy_s = tmp_path / "x5.step"
+    dummy_s.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    ds_sha = _sha256(dummy_s)
+    for qty_v, exp_milli in ((1.0005, 1001), (0.0005, 1)):
+        p_x5 = tmp_path / f"x5_{qty_v}.json"
+        p_x5.write_text(
+            json.dumps({
+                "document_header": {"designation": "X5-1", "revision": "Rev 1"},
+                "declared_total_mass_kg": qty_v * 0.05,
+                "source_artifacts": {"cad_step": {"path": "x5.step", "sha256": ds_sha}},
+                "cad_parts": [],
+                "bom_items": [{"balloon": "1", "part_number": "MLI", "qty": qty_v, "uom": "m2", "mass_each_kg": 0.05, "material": "Al", "cad_status": "bulk_consumable"}],
+                "drawing_callouts": [{"balloon": "1", "part_number": "MLI", "qty": qty_v, "material": "Al"}],
+            }),
+            encoding="utf-8",
+        )
+        rec_x5, _ = extract_rkd_package({"packageId": "x5", "ssotPackagePath": str(p_x5)}, base_dir=tmp_path)
+        assert rec_x5["bomItems"][0]["qty"] == exp_milli and rec_x5["drawingCallouts"][0]["qty"] == exp_milli
+    p_x5_zero = tmp_path / "x5_zero.json"
+    p_x5_zero.write_text(
+        json.dumps({
+            "document_header": {"designation": "X5-0", "revision": "Rev 1"},
+            "declared_total_mass_kg": 0.0,
+            "source_artifacts": {"cad_step": {"path": "x5.step", "sha256": ds_sha}},
+            "cad_parts": [],
+            "bom_items": [{"balloon": "1", "part_number": "MLI", "qty": 0.0004, "uom": "m2", "mass_each_kg": 0.05, "material": "Al", "cad_status": "bulk_consumable"}],
+            "drawing_callouts": [{"balloon": "1", "part_number": "MLI", "qty": 0.0004, "material": "Al"}],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="rounds to 0 milli"):
+        extract_rkd_package({"packageId": "x5z", "ssotPackagePath": str(p_x5_zero)}, base_dir=tmp_path)
+
+    # --- R2: impact resolves relative vs absolute aliases + singleLayerAuditJson + GCI manifests ---
+    sh_f = tmp_path / "shared_r2.json"
+    sh_f.write_text("{}\n", encoding="utf-8")
+    ch_r2 = {
+        "requirements": [
+            {"reqId": "R_RUN", "type": "runUpperBound", "mode": "m", "runId": "r1", "metric": "max_mises_kPa", "maxVal": 100, "dependsOn": ["material:S1"]},
+            {"reqId": "R_EXT", "type": "externalCheckPassed", "mode": "m", "checkId": "ext1", "expectedOwner": "femis", "expectedScope": "solver_evidence", "allowWarn": False},
+        ]
+    }
+    for ext_path, run_prop in ((str(sh_f), "path"), ("shared_r2.json", "singleLayerAuditJson")):
+        mf_r2 = {
+            "runs": [{"runId": "r1", "path": "a.dat", run_prop: "shared_r2.json"}],
+            "externalChecks": [{"checkId": "ext1", "reportJsonPath": ext_path}],
+        }
+        imp_r2 = compute_invalidation_impact(ch_r2, ["material:S1"], manifest=mf_r2, manifest_dir=tmp_path)
+        assert imp_r2["unaffected_requirements"] == []
+        assert "ext1" in imp_r2["rerun_checks"]["external_checks"]
+
+    # --- R3: `eng-cert verify` rejects raw unbundled evidence without --expected-evidence-sha256 unless --allow-unpinned-raw ---
+    ch_r3_p = tmp_path / "ch_r3.json"
+    ev_r3_p = tmp_path / "ev_r3.json"
+    ch_r3_p.write_text(json.dumps(ch_e1), encoding="utf-8")
+    ev_r3_ok = dict(ev_e1, rkdPackages=[rkd_same_sha], externalChecks=[ec_old])
+    ev_r3_p.write_text(json.dumps(ev_r3_ok), encoding="utf-8")
+    res_unpinned = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "eng-cert"), "verify", "--charter", str(ch_r3_p), "--evidence", str(ev_r3_p), "--json"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    assert res_unpinned.returncode != 0 and "expected-evidence-sha256" in res_unpinned.stderr
+    res_allow = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "eng-cert"), "verify", "--charter", str(ch_r3_p), "--evidence", str(ev_r3_p), "--allow-unpinned-raw", "--json"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    assert res_allow.returncode == 0 and json.loads(res_allow.stdout)["outcome"] == "PROVED"

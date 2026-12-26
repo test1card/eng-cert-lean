@@ -17,6 +17,7 @@ import json
 import math
 import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,21 @@ def _strict_optional_text(raw: Any, *, field: str) -> str:
     return raw.strip()
 
 
+def _qty_to_milli_half_up(dec: Decimal, *, raw: Any, part: str, kind: str) -> int:
+    """Exact Fraction ROUND_HALF_UP conversion to milli-units (Addendum 1.0.1 §9.3, X5).
+
+    `1.0005 -> 1001`, `0.0005 -> 1`; strictly positive `0 < qty < 0.0005` that would round
+    to `0 milli` fails closed with ValueError!
+    """
+    if abs(dec.adjusted()) > 100:
+        raise ValueError(f"Out-of-range fractional {kind} qty {raw!r} for part {part!r}")
+    scaled = Fraction(dec) * 1000
+    milli = (2 * scaled.numerator + scaled.denominator) // (2 * scaled.denominator)
+    if milli <= 0:
+        raise ValueError(f"Fractional {kind} qty {raw!r} rounds to 0 milli-units for part {part!r}")
+    return milli
+
+
 def _parse_bom_qty(
     raw: Any,
     *,
@@ -148,7 +164,7 @@ def _parse_bom_qty(
     uom: Any = None,
     notes: Any = None,
 ) -> tuple[int, str, str]:
-    """Return `(qty_nat, qty_kind, ar_justification)` enforcing Triad 1.0 §4.2."""
+    """Return `(qty_nat, qty_kind, ar_justification)` enforcing Triad 1.0 §4.2 & Addendum 1.0.1 §9.3."""
     allow_flex = raw_cad_status in _FLEXIBLE_QTY_RAW_STATUSES
     if isinstance(raw, bool):
         raise ValueError(f"Boolean qty forbidden for part {part!r}: {raw!r}")
@@ -182,16 +198,14 @@ def _parse_bom_qty(
             return int(dec), "discrete", ""
         if not allow_flex:
             raise ValueError(f"Fractional qty {raw!r} forbidden for cad_status={raw_cad_status!r} part {part!r}")
-        milli = int((dec * Decimal(1000)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        if milli <= 0:
-            raise ValueError(f"Fractional qty {raw!r} rounds to 0 milli-units for part {part!r}")
+        milli = _qty_to_milli_half_up(dec, raw=raw, part=part, kind="BOM")
         return milli, "continuousMilli", ""
 
     raise ValueError(f"Unsupported qty {raw!r} for part {part!r}")
 
 
 def _parse_callout_qty(raw: Any, *, part: str) -> tuple[int, str]:
-    """Parse drawing callout qty into `(qty_nat, qty_kind)` with exact Decimal parsing."""
+    """Parse drawing callout qty into `(qty_nat, qty_kind)` with exact Fraction ROUND_HALF_UP (X5)."""
     if isinstance(raw, bool):
         raise ValueError(f"Boolean callout qty forbidden for part {part!r}: {raw!r}")
     if isinstance(raw, str):
@@ -208,9 +222,7 @@ def _parse_callout_qty(raw: Any, *, part: str) -> tuple[int, str]:
             raise ValueError(f"Invalid non-positive callout qty {raw!r} for part {part!r}")
         if dec == dec.to_integral_value():
             return int(dec), "discrete"
-        milli = int((dec * Decimal(1000)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        if milli <= 0:
-            raise ValueError(f"Fractional callout qty {raw!r} rounds to 0 milli-units for part {part!r}")
+        milli = _qty_to_milli_half_up(dec, raw=raw, part=part, kind="callout")
         return milli, "continuousMilli"
     raise ValueError(f"Unsupported callout qty {raw!r} for part {part!r}")
 
@@ -263,7 +275,11 @@ def extract_rkd_package(
         parse_float=_parse_dec,
     )
 
-    doc_designation = _resolve_document_designation(data.get("document_header") or {})
+    doc_hdr = data.get("document_header") or {}
+    doc_designation = _resolve_document_designation(doc_hdr)
+    doc_revision = ""
+    if isinstance(doc_hdr, dict) and isinstance(doc_hdr.get("revision"), str):
+        doc_revision = doc_hdr["revision"].strip()
     has_unqualified_prov = _contains_unqualified_provenance(data)
     bad_pkg_status = False
     for st_val in (
@@ -375,6 +391,7 @@ def extract_rkd_package(
         "packageId": str(spec["packageId"]),
         "packageSha256": pkg_sha,
         "embeddedCadStepSha": embedded_cad_sha,
+        "revision": doc_revision,
         "declaredTotalMassMg": _to_mg(data["declared_total_mass_kg"], field="declared_total_mass_kg"),
         "sourceDigests": source_digests,
         "cadParts": [

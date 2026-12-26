@@ -102,6 +102,7 @@ inductive Requirement where
   | artifactBound       (reqId mode artifactId metric : String) (minVal maxVal : Int)
   | externalCheckPassed (reqId mode checkId expectedOwner expectedScope : String) (allowWarn : Bool)
       (requiredItems : List String) (allowedSkipped : List String)
+      (boundRkdPackageId : String := "")
   deriving Repr, DecidableEq
 
 def Requirement.id : Requirement → String
@@ -367,6 +368,37 @@ instance (parts : List PartMaterial) : Decidable (SubmodelDomainValid parts) := 
 def isModeAgnosticScope (scope : String) : Bool :=
   scope == "ssot_bom" || scope == "dfm_inspection" || scope == "tolerance_bearing"
 
+/-- E1 + R1: Bind every `ssot_bom` external check's `inputSha256` (and declared technical `revision`)
+    to the exact `RkdEvidence.packageSha256` being qualified. Fails closed on ambiguity (>1 RKD packages
+    without explicit frozen Charter `boundRkdPackageId`), stale SSOT reports, or revision conflict! -/
+def SsotInputBoundToRkd (rkds : List RkdEvidence) (boundPkgId : String) (ec : ExternalCheckRecord) : Prop :=
+  if ec.scope ≠ "ssot_bom" then True
+  else if boundPkgId ≠ "" then
+    match lookupRkd rkds boundPkgId with
+    | none     => False
+    | some rkd =>
+        ec.inputSha256 = rkd.packageSha256 ∧
+        (ec.revision ≠ "" → rkd.revision ≠ "" → ec.revision = rkd.revision)
+  else
+    match rkds with
+    | [rkd] =>
+        ec.inputSha256 = rkd.packageSha256 ∧
+        (ec.revision ≠ "" → rkd.revision ≠ "" → ec.revision = rkd.revision)
+    | []    => True
+    | _     => False
+
+instance (rkds : List RkdEvidence) (bid : String) (ec : ExternalCheckRecord) :
+    Decidable (SsotInputBoundToRkd rkds bid ec) := by
+  unfold SsotInputBoundToRkd
+  split
+  · infer_instance
+  · split
+    · cases lookupRkd rkds bid <;> (dsimp only; infer_instance)
+    · cases rkds with
+      | nil => dsimp only; infer_instance
+      | cons a rest =>
+        cases rest <;> (dsimp only; infer_instance)
+
 /-- Evaluate one frozen Charter requirement against raw EvidencePackage (`PROVED` check). -/
 def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
   | .runParity _ mode runId metric target absTol relTol =>
@@ -476,7 +508,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           match lookupMetric a.metrics metric with
           | none     => False
           | some val => minVal ≤ val ∧ val ≤ maxVal
-  | .externalCheckPassed _ mode checkId expectedOwner expectedScope allowWarn reqItems allowedSkipped =>
+  | .externalCheckPassed _ mode checkId expectedOwner expectedScope allowWarn reqItems allowedSkipped boundRkdId =>
       match lookupExternalCheck p.externalChecks checkId with
       | none    => False
       | some ec =>
@@ -486,7 +518,8 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           ec.hasAgentAssumption = false ∧
           (∀ s ∈ ec.skippedChecks, s ∈ allowedSkipped) ∧
           (∀ item ∈ reqItems, item ∈ ec.checkedItems ∧ item ∉ ec.skippedChecks) ∧
-          CheckStatusAllowed allowWarn ec.status
+          CheckStatusAllowed allowWarn ec.status ∧
+          SsotInputBoundToRkd p.rkdPackages boundRkdId ec
 
 instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatisfied p req) := by
   cases req with
@@ -560,7 +593,7 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       cases lookupArtifact p.artifacts artId with
       | none => dsimp only; infer_instance
       | some a => dsimp only; cases lookupMetric a.metrics metric <;> (dsimp only; infer_instance)
-  | externalCheckPassed _ _ checkId _ _ _ _ _ =>
+  | externalCheckPassed _ _ checkId _ _ _ _ _ _ =>
       dsimp only [RequirementSatisfied]
       cases lookupExternalCheck p.externalChecks checkId <;> (dsimp only; infer_instance)
 
@@ -767,11 +800,11 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
         | none => "artifact_missing"
         | some a => s!"mode={a.mode}, val={lookupMetric a.metrics metric}"
       s!"[REQ/{id}] artifactBound({artId}.{metric} in [{lo},{hi}], mode={mode}): {found}"
-  | .externalCheckPassed id mode checkId expOwner expScope allowWarn reqItems allowedSkipped =>
+  | .externalCheckPassed id mode checkId expOwner expScope allowWarn reqItems allowedSkipped boundRkdId =>
       let found := match lookupExternalCheck p.externalChecks checkId with
         | none => "external_check_missing"
         | some ec =>
-            s!"owner={ec.ownerTool}/{expOwner}, scope={ec.scope}/{expScope}, modes={ec.modesChecked}, ver={ec.toolVersion}, status={repr ec.status}, agentAssumption={ec.hasAgentAssumption}, skipped={ec.skippedChecks}, allowedSkipped={allowedSkipped}, reqItems={reqItems}"
+            s!"owner={ec.ownerTool}/{expOwner}, scope={ec.scope}/{expScope}, modes={ec.modesChecked}, ver={ec.toolVersion}, rev={ec.revision}, status={repr ec.status}, agentAssumption={ec.hasAgentAssumption}, skipped={ec.skippedChecks}, allowedSkipped={allowedSkipped}, reqItems={reqItems}, boundRkd={boundRkdId}"
       s!"[REQ/{id}] externalCheckPassed({checkId}, allowWarn={allowWarn}, mode={mode}): {found}"
 
 def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
@@ -928,8 +961,8 @@ theorem qualified_working_clearance_guaranteed (c : Charter) (p : EvidencePackag
 theorem qualified_external_check_content_verified (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p)
     (reqId mode checkId expOwner expScope : String) (allowWarn : Bool)
-    (reqItems allowedSkipped : List String)
-    (hreq : Requirement.externalCheckPassed reqId mode checkId expOwner expScope allowWarn reqItems allowedSkipped ∈ c.requirements) :
+    (reqItems allowedSkipped : List String) (boundRkdId : String)
+    (hreq : Requirement.externalCheckPassed reqId mode checkId expOwner expScope allowWarn reqItems allowedSkipped boundRkdId ∈ c.requirements) :
     ∃ ec,
       lookupExternalCheck p.externalChecks checkId = some ec ∧
       ec.ownerTool = expOwner ∧
@@ -938,7 +971,8 @@ theorem qualified_external_check_content_verified (c : Charter) (p : EvidencePac
       ec.hasAgentAssumption = false ∧
       (∀ s ∈ ec.skippedChecks, s ∈ allowedSkipped) ∧
       (∀ item ∈ reqItems, item ∈ ec.checkedItems ∧ item ∉ ec.skippedChecks) ∧
-      CheckStatusAllowed allowWarn ec.status := by
+      CheckStatusAllowed allowWarn ec.status ∧
+      SsotInputBoundToRkd p.rkdPackages boundRkdId ec := by
   have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hec : lookupExternalCheck p.externalChecks checkId with

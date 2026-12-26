@@ -258,6 +258,7 @@ structure RkdEvidence where
   packageId           : String
   packageSha256       : String
   embeddedCadStepSha  : String          -- extracted from `source_artifacts.cad_step.sha256` inside the RKD file
+  revision            : String := ""    -- R1: technical revision from `document_header.revision`
   declaredTotalMassMg : Nat
   sourceDigests       : List SourceDigestRow
   cadParts            : List CadPartRow
@@ -276,8 +277,17 @@ def bomRowMassMicroG (r : BomRow) : Nat :=
   | .continuousMilli => r.qty * r.massEachMg
   | .asRequired      => r.massEachMg * 1000
 
+/-- E7: Exact Unicode whitespace check matching Python `str.isspace()` + BOM (`U+FEFF`). -/
+def isUnicodeWhitespace (c : Char) : Bool :=
+  let n := c.toNat
+  n == 0x0009 || n == 0x000A || n == 0x000B || n == 0x000C || n == 0x000D ||
+  n == 0x001C || n == 0x001D || n == 0x001E || n == 0x001F ||
+  n == 0x0020 || n == 0x0085 || n == 0x00A0 || n == 0x1680 ||
+  (0x2000 ≤ n && n ≤ 0x200A) ||
+  n == 0x2028 || n == 0x2029 || n == 0x202F || n == 0x205F || n == 0x3000 || n == 0xFEFF
+
 def hasNonBlankChar (s : String) : Bool :=
-  s.toList.any (fun c => c != ' ' && c != '\t' && c != '\n' && c != '\r')
+  s.toList.any (fun c => !isUnicodeWhitespace c)
 
 def bomRowQtyValid (r : BomRow) : Bool :=
   match r.cadStatus, r.qtyKind with

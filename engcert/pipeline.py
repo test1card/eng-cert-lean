@@ -36,6 +36,7 @@ from engcert.fem_extractor import (
     normalize_unit_system,
 )
 from engcert.requirements import (
+    assert_no_unconfirmed_requirement_provenance,
     build_engineering_summary,
     compute_completeness_warnings,
     validate_triad_charter_alignment,
@@ -299,10 +300,11 @@ def _lean_requirement(req: dict[str, Any]) -> str:
         aw = _strict_bool(req.get("allowWarn", False), f"requirements[{req['reqId']}].allowWarn")
         req_items = list(req.get("requiredItems", []))
         allowed_skipped = list(req.get("allowedSkipped", []))
+        bound_rkd = str(req.get("boundRkdPackageId") or "").strip()
         return (
             f".externalCheckPassed {rid} {_lean_str(req['mode'])} {_lean_str(req['checkId'])} "
             f"{_lean_str(req['expectedOwner'])} {_lean_str(req['expectedScope'])} {_lean_bool(aw)} "
-            f"{_lean_str_list(req_items)} {_lean_str_list(allowed_skipped)}"
+            f"{_lean_str_list(req_items)} {_lean_str_list(allowed_skipped)} {_lean_str(bound_rkd)}"
         )
     raise ValueError(f"Unsupported requirement type: {t!r}")
 
@@ -327,7 +329,8 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
         ar_raw = b.get("arJustification", "")
         if not isinstance(ar_raw, str):
             raise ValueError(f"bomItems[{b['partNumber']}].arJustification must be a string, got {ar_raw!r}")
-        ar_just = ar_raw
+        # E7: strip Unicode whitespace (incl. U+00A0, U+2003) & BOM before Lean serialization
+        ar_just = ar_raw.strip().strip("\ufeff").strip()
         boms.append(
             f"{{ partNumber := {_lean_str(b['partNumber'])}, balloon := {_lean_str(b['balloon'])}, "
             f"qty := {_lean_nat(b['qty'])}, qtyKind := .{qk}, arJustification := {_lean_str(ar_just)}, "
@@ -358,6 +361,7 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
         f"      packageId := {_lean_str(r['packageId'])},\n"
         f"      packageSha256 := {_lean_str(r['packageSha256'])},\n"
         f"      embeddedCadStepSha := {_lean_str(r['embeddedCadStepSha'])},\n"
+        f"      revision := {_lean_str(str(r.get('revision', '')).strip())},\n"
         f"      declaredTotalMassMg := {_lean_nat(r['declaredTotalMassMg'])},\n"
         f"      sourceDigests := [{srcs}],\n"
         f"      cadParts := [{cads}],\n"
@@ -380,6 +384,7 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
         f"        clearanceId := {_lean_str(c['clearanceId'])},\n"
         f"        cadSha256 := {_lean_str(c['cadSha256'])},\n"
         f"        reportSha256 := {_lean_str(c['reportSha256'])},\n"
+        f"        revision := {_lean_str(str(c.get('revision', '')).strip())},\n"
         f"        gCadMinUm := {_lean_int(c['gCadMinUm'])},\n"
         f"        dgMfgUm := {_lean_int(c['dgMfgUm'])},\n"
         f"        dgAsmUm := {_lean_int(c['dgAsmUm'])},\n"
@@ -393,6 +398,7 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
         f"        cadSha256 := {_lean_str(f['cadSha256'])},\n"
         f"        solverSha256 := {_lean_str(f['solverSha256'])},\n"
         f"        reportSha256 := {_lean_str(f['reportSha256'])},\n"
+        f"        revision := {_lean_str(str(f.get('revision', '')).strip())},\n"
         f"        mode := {_lean_str(f['mode'])},\n"
         f"        dgThermalUm := {_lean_int(f['dgThermalUm'])},\n"
         f"        dgMechUm := {_lean_int(f['dgMechUm'])},\n"
@@ -663,6 +669,7 @@ def verify_package(
     if charter.get("triadRequirements"):
         vtreqs = [validate_triad_requirement(r, idx=i) for i, r in enumerate(charter["triadRequirements"])]
         validate_triad_charter_alignment(vtreqs, list(charter.get("requirements", [])))
+    assert_no_unconfirmed_requirement_provenance(charter)
 
     env = _env_with_elan()
     if shutil.which("lake", path=env.get("PATH")) is None:
@@ -1050,9 +1057,11 @@ def _extract_external_check_record(
     top_status_raw = payload.get("status")
     if has_valid_envelope:
         owner_tool = str(env_obj.get("tool") or "").strip().lower()
-        tool_version = str(env_obj.get("tool_version") or "").strip()
+        tv_raw = env_obj.get("tool_version")
+        tool_version = tv_raw.strip() if isinstance(tv_raw, str) else ""
         scope = str(env_obj.get("check_type") or "").strip()
-        revision = str(env_obj.get("revision") or "").strip()
+        rev_raw = env_obj.get("revision")
+        revision = rev_raw.strip() if isinstance(rev_raw, str) else ""
         env_cad_sha = str(env_obj.get("cad_sha256") or "").strip()
         env_input_sha = str(env_obj.get("input_sha256") or "").strip()
         ok_m, modes_checked = _strict_str_list_field(env_obj, "modes_checked")
@@ -1064,6 +1073,7 @@ def _extract_external_check_record(
         env_norm = str(env_status_raw or "").strip().upper()
         envelope_status_ok = bool(
             top_norm and env_norm and top_norm == env_norm
+            and bool(tool_version)
             and ok_m and ok_c and ok_s and ok_l
             and _is_hex64(env_input_sha)
         )
@@ -1082,7 +1092,8 @@ def _extract_external_check_record(
         envelope_status_ok = False
         status = _map_external_status(top_status_raw)
 
-    # P0-4 fix: Input SHA-256 MUST be valid 64-hex in triad_envelope AND match live inputPath!
+    # P0-4 & E1 fix: Input SHA-256 MUST be valid 64-hex in triad_envelope AND match live inputPath!
+    # For `ssot_bom`, omitting `inputPath` fails closed so stale SSOT reports cannot bypass live RKD verification.
     in_sha = ""
     ipath_str = ""
     if spec.get("inputPath"):
@@ -1096,6 +1107,9 @@ def _extract_external_check_record(
             envelope_status_ok = False
         else:
             in_sha = live_in_sha
+    elif scope == "ssot_bom":
+        in_sha = ""
+        envelope_status_ok = False
     elif _is_hex64(env_input_sha):
         in_sha = env_input_sha
 
@@ -1138,6 +1152,17 @@ def _extract_external_check_record(
     return rec, prov
 
 
+_REQUIRED_WC_FEM_QUALIFIED_CHECKS = (
+    "clearance_penalties_nonnegative",
+    "uncertainty_kind_valid",
+    "provenance_non_agent_assumption",
+    "hash_binding",
+    "load_drift_not_contaminated",
+    "gci_positive_bound",
+    "vv_qualification_declared",
+)
+
+
 def _validate_working_clearance_envelope(
     payload: dict[str, Any],
     *,
@@ -1148,7 +1173,7 @@ def _validate_working_clearance_envelope(
     expected_input_sha256: str | None = None,
     expected_mode: str | None = None,
 ) -> tuple[bool, str]:
-    """P0-4 hardened validator for `triad_envelope.v1` inside `working_clearance_{cad,fem}.v1` reports."""
+    """Hardened validator (P0-4 + Addendum 1.0.1 X1) for `triad_envelope.v1` inside `working_clearance_{cad,fem}.v1`."""
     if payload.get("schema") != expected_schema:
         return False, ""
     if _contains_agent_assumption(payload):
@@ -1157,6 +1182,9 @@ def _validate_working_clearance_envelope(
     if not isinstance(env_obj, dict) or env_obj.get("schema") != "triad_envelope.v1":
         return False, ""
     if str(env_obj.get("tool") or "").strip().lower() != expected_tool:
+        return False, ""
+    tv = env_obj.get("tool_version")
+    if not isinstance(tv, str) or not tv.strip():
         return False, ""
     if str(env_obj.get("check_type") or "").strip() != expected_check_type:
         return False, ""
@@ -1167,11 +1195,24 @@ def _validate_working_clearance_envelope(
     if require_pass and top_st != "PASS":
         return False, top_st
     ok_m, modes_checked = _strict_str_list_field(env_obj, "modes_checked")
-    ok_c, _ = _strict_str_list_field(env_obj, "checked_items")
+    ok_c, checked_items = _strict_str_list_field(env_obj, "checked_items")
     ok_s, skipped = _strict_str_list_field(env_obj, "skipped_checks")
-    ok_l, _ = _strict_str_list_field(env_obj, "open_limitations")
+    ok_l, open_limitations = _strict_str_list_field(env_obj, "open_limitations")
     if not (ok_m and ok_c and ok_s and ok_l) or len(skipped) > 0:
         return False, top_st
+    if not checked_items:
+        return False, top_st
+    if expected_check_type == "working_clearance_fem" and top_st == "QUALIFIED":
+        checked_set = set(checked_items)
+        if any(req_chk not in checked_set for req_chk in _REQUIRED_WC_FEM_QUALIFIED_CHECKS):
+            return False, top_st
+        # Addendum 1.0.1 §9.1 (X1): ANY non-empty blocker / open_limitations blocks QUALIFIED!
+        if len(open_limitations) > 0:
+            return False, top_st
+        u_kind = str(payload.get("uncertainty_kind") or "").strip()
+        u_val = payload.get("u_num_um")
+        if u_kind == "gci_bound" and (isinstance(u_val, bool) or not isinstance(u_val, int) or u_val <= 0):
+            return False, top_st
     env_in_sha = str(env_obj.get("input_sha256") or "").strip()
     if not _is_hex64(env_in_sha):
         return False, top_st
@@ -1246,10 +1287,18 @@ def _extract_working_clearance_record(
             f"Invalid uncertainty_kind {u_kind_raw!r} in working clearance FEM report {fem_path}"
         )
 
+    cad_env = cad_raw.get("triad_envelope") if isinstance(cad_raw.get("triad_envelope"), dict) else {}
+    fem_env = fem_raw.get("triad_envelope") if isinstance(fem_raw.get("triad_envelope"), dict) else {}
+    cad_rev_raw = cad_env.get("revision") if isinstance(cad_env.get("revision"), str) else cad_raw.get("revision")
+    fem_rev_raw = fem_env.get("revision") if isinstance(fem_env.get("revision"), str) else fem_raw.get("revision")
+    cad_rev = cad_rev_raw.strip() if isinstance(cad_rev_raw, str) else ""
+    fem_rev = fem_rev_raw.strip() if isinstance(fem_rev_raw, str) else ""
+
     cad_rec = {
         "clearanceId": str(cad_raw.get("clearance_id") or ""),
         "cadSha256": str(cad_raw.get("cad_sha256") or "").strip(),
         "reportSha256": cad_rep_sha,
+        "revision": cad_rev,
         "gCadMinUm": _strict_int(cad_raw["g_cad_min_um"], f"{cad_path.name}.g_cad_min_um"),
         "dgMfgUm": _strict_int(cad_raw["dg_mfg_um"], f"{cad_path.name}.dg_mfg_um"),
         "dgAsmUm": _strict_int(cad_raw["dg_asm_um"], f"{cad_path.name}.dg_asm_um"),
@@ -1263,6 +1312,7 @@ def _extract_working_clearance_record(
         "cadSha256": str(fem_raw.get("cad_sha256") or "").strip(),
         "solverSha256": str(fem_raw.get("solver_sha256") or "").strip(),
         "reportSha256": fem_rep_sha,
+        "revision": fem_rev,
         "mode": str(fem_raw.get("mode") or ""),
         "dgThermalUm": _strict_int(fem_raw["dg_thermal_um"], f"{fem_path.name}.dg_thermal_um"),
         "dgMechUm": _strict_int(fem_raw["dg_mech_um"], f"{fem_path.name}.dg_mech_um"),
@@ -1350,6 +1400,7 @@ def audit_project(
         for i, r in enumerate(raw_charter.get("triadRequirements", []))
     ]
     validate_triad_charter_alignment(validated_triad_reqs, list(raw_charter.get("requirements", [])))
+    assert_no_unconfirmed_requirement_provenance(raw_charter)
 
     geom_policy = raw_charter.get("geometryPolicy") or {"volTolMm3": 0.001, "contactTolMm": 0.20}
     vol_tol_mm3 = float(geom_policy.get("volTolMm3", 0.001))

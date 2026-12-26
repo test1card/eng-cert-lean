@@ -29,6 +29,7 @@ import os
 import re
 import sys
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -566,41 +567,132 @@ def _load_strict_json_local(path: Path) -> Any:
     )
 
 
-def _extract_heat_value_w(ev: dict[str, Any], heat_mode: str, heat_set: str | None) -> tuple[float | None, int | None]:
+def _to_exact_fraction(v: Any, *, field: str = "value") -> Fraction:
+    """Parse finite bounded number into exact arbitrary-precision `Fraction` (E4/E5).
+
+    Rejects bool, None, non-numeric strings, NaN/Inf, and overflow exponents (> 1e100).
+    """
+    if isinstance(v, bool) or v is None:
+        raise ValueError(f"Invalid numeric {field}: {v!r}")
+    if isinstance(v, Fraction):
+        if abs(v) > Fraction(10**100):
+            raise ValueError(f"Overflow {field}: {v!r}")
+        return v
+    if isinstance(v, Decimal):
+        if not v.is_finite():
+            raise ValueError(f"Non-finite {field}: {v!r}")
+        if v != 0 and abs(v.adjusted()) > 100:
+            raise ValueError(f"Overflow exponent in {field}: {v!r}")
+        return Fraction(v)
+    if isinstance(v, int):
+        if abs(v) > 10**100:
+            raise ValueError(f"Overflow int in {field}: {v!r}")
+        return Fraction(v)
+    if isinstance(v, float):
+        if not math.isfinite(v) or abs(v) > 1e100:
+            raise ValueError(f"Non-finite or overflow float in {field}: {v!r}")
+        return Fraction(Decimal(str(v)))
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            raise ValueError(f"Empty numeric string in {field}")
+        try:
+            d = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid numeric string in {field}: {v!r}") from exc
+        if not d.is_finite() or (d != 0 and abs(d.adjusted()) > 100):
+            raise ValueError(f"Non-finite or overflow {field}: {v!r}")
+        return Fraction(d)
+    raise ValueError(f"Unsupported numeric type for {field}: {type(v).__name__}")
+
+
+def _extract_record_time_exact(item: dict[str, Any], *, require_time: bool = False) -> Fraction | None:
+    """Extract exact rational time from a solver record (`time_key` preferred over `time`, E4)."""
+    tk = item.get("time_key")
+    if tk is not None:
+        return _to_exact_fraction(tk, field="time_key")
+    tm = item.get("time")
+    if tm is None:
+        if require_time:
+            raise ValueError("Missing mandatory `time` field on quantity record")
+        return None
+    return _to_exact_fraction(tm, field="time")
+
+
+def _extract_verified_heat_slice(ev: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, tuple[Fraction, int]]]:
+    """E3/E4 shared verified final heat-flow slice for BOTH run extraction and GCI QoIs.
+
+    Enforces:
+      - Blocks `diagnostics.heat_time_mismatch == True`.
+      - Exact `(step, increment, Fraction(time))` grouping (never `float(time)`!).
+      - Rejects mixed metadata, duplicate ports in the final slice, or missing ports vs earlier slices.
+    """
+    diag = ev.get("diagnostics") or {}
+    if diag.get("heat_time_mismatch"):
+        raise ValueError(
+            "Refusing heat-flow evaluation: diagnostics.heat_time_mismatch=True "
+            f"({diag.get('heat_time_diagnostics') or []})"
+        )
     hfs = ev.get("results", {}).get("heat_flows", [])
     if not hfs:
-        return None, None
-    # Triad 1.0 §5: NEVER mix or pull heat flows from different (step, increment, time) tuples!
-    last_step = hfs[-1].get("step")
-    last_inc = hfs[-1].get("increment")
-    last_time = hfs[-1].get("time")
-    final_hfs = [
-        item for item in hfs
-        if item.get("step") == last_step
-        and item.get("increment") == last_inc
-        and item.get("time") == last_time
+        return [], {}
+
+    has_meta_flags = [
+        (item.get("step") is not None or item.get("increment") is not None or item.get("time_key") is not None or item.get("time") is not None)
+        for item in hfs
     ]
+    if any(has_meta_flags) and not all(has_meta_flags):
+        raise ValueError("Mixed heat_flows records with and without (step, increment, time) metadata")
+
+    by_slice: dict[tuple[int, int, Fraction], list[dict[str, Any]]] = {}
+    all_sets: set[str] = set()
+    for item in hfs:
+        st_raw = item.get("step")
+        inc_raw = item.get("increment")
+        st_i = int(st_raw) if isinstance(st_raw, int) and not isinstance(st_raw, bool) else 0
+        inc_i = int(inc_raw) if isinstance(inc_raw, int) and not isinstance(inc_raw, bool) else 0
+        t_exact = _extract_record_time_exact(item, require_time=False)
+        t_key = t_exact if t_exact is not None else Fraction(0)
+        skey = (st_i, inc_i, t_key)
+        by_slice.setdefault(skey, []).append(item)
+        all_sets.add(str(item.get("set", "")))
+
+    final_key = max(by_slice.keys())
+    final_hfs = by_slice[final_key]
+    by_set: dict[str, tuple[Fraction, int]] = {}
+    for item in final_hfs:
+        sname = str(item.get("set", ""))
+        if sname in by_set:
+            raise ValueError(f"Duplicate heat-flow port {sname!r} in final slice {final_key}")
+        q_val = _to_exact_fraction(item["heat_flow"], field=f"heat_flow[{sname}]")
+        by_set[sname] = (q_val, int(item.get("line", 0)))
+
+    if len(by_slice) > 1 and set(by_set.keys()) != all_sets:
+        missing = sorted(all_sets - set(by_set.keys()))
+        raise ValueError(f"Incomplete heat-flow port set in final slice {final_key}: missing {missing}")
+    return final_hfs, by_set
+
+
+def _extract_heat_value_w(ev: dict[str, Any], heat_mode: str, heat_set: str | None) -> tuple[float | None, int | None]:
+    final_hfs, by_set = _extract_verified_heat_slice(ev)
     if not final_hfs:
         return None, None
     if heat_mode == "net_sum":
-        by_set: dict[str, tuple[float, int]] = {}
-        for item in final_hfs:
-            by_set[str(item.get("set", ""))] = (float(item["heat_flow"]), int(item.get("line", 0)))
         if not by_set:
             return None, None
-        total = sum(v for v, _ in by_set.values())
+        total = sum((v for v, _ in by_set.values()), Fraction(0))
         last_line = max((ln for _, ln in by_set.values()), default=0)
-        return total, last_line
+        return float(total), last_line
     if heat_mode in ("set", "set_abs"):
         if not heat_set:
             raise ValueError(f"heatMode='{heat_mode}' requires 'heatSet'")
-        matches = [item for item in final_hfs if str(item.get("set", "")) == heat_set]
-        if not matches:
+        if heat_set not in by_set:
             return None, None
-        val = float(matches[-1]["heat_flow"])
-        return (abs(val) if heat_mode == "set_abs" else val), int(matches[-1].get("line", 0))
-    val = abs(float(final_hfs[-1]["heat_flow"]))
-    return val, int(final_hfs[-1].get("line", 0))
+        val_f, ln = by_set[heat_set]
+        val = float(val_f)
+        return (abs(val) if heat_mode == "set_abs" else val), ln
+    last_val = abs(float(_to_exact_fraction(final_hfs[-1]["heat_flow"], field="heat_flow")))
+    return last_val, int(final_hfs[-1].get("line", 0))
 
 
 def _scale_explicit_unit(val: float, unit: str | None, category: str, scales: dict[str, float]) -> float:
@@ -692,106 +784,123 @@ def _to_dec_num(v: Any) -> Decimal:
     return Decimal(str(v))
 
 
-def _scale_explicit_unit_dec(val: Decimal, unit: str | None, category: str, scales: dict[str, float]) -> Decimal:
-    """Exact Decimal unit scaling (prevents binary float truncation on 68.000000000000001 ± 2 K)."""
+def _scale_explicit_unit_frac(val: Fraction, unit: str | None, category: str, scales: dict[str, float]) -> Fraction:
+    """Exact rational `Fraction` unit scaling (E5/E6: zero precision loss even at 1e-27 K!)."""
     u = (unit or "").strip()
     is_native = u in ("", "solver_native")
+    if category == "dimensionless":
+        if is_native or u == "dimensionless":
+            return val
+        raise ValueError(f"Incompatible dimensionless unit {u!r}")
     if category == "force_mN":
         if is_native:
-            return val * Decimal(str(scales["force_to_mN"]))
+            return val * Fraction(Decimal(str(scales["force_to_mN"])))
         if u == "N":
-            return val * Decimal(1000)
+            return val * 1000
         if u == "mN":
             return val
         if u == "kN":
-            return val * Decimal(1_000_000)
+            return val * 1_000_000
         raise ValueError(f"Incompatible force unit {u!r}")
     if category == "heat_mW":
         if is_native:
-            return val * Decimal(str(scales["heat_to_mW"]))
+            return val * Fraction(Decimal(str(scales["heat_to_mW"])))
         if u == "W":
-            return val * Decimal(1000)
+            return val * 1000
         if u == "mW":
             return val
         if u == "kW":
-            return val * Decimal(1_000_000)
+            return val * 1_000_000
         raise ValueError(f"Incompatible heat/power unit {u!r}")
     if category == "length_um":
         if is_native:
-            return val * Decimal(str(scales["length_to_um"]))
+            return val * Fraction(Decimal(str(scales["length_to_um"])))
         if u == "m":
-            return val * Decimal(1_000_000)
+            return val * 1_000_000
         if u == "mm":
-            return val * Decimal(1000)
+            return val * 1000
         if u == "um":
             return val
         raise ValueError(f"Incompatible length unit {u!r}")
     if category == "stress_kPa":
         if is_native:
-            return val * Decimal(str(scales["stress_to_kPa"]))
+            return val * Fraction(Decimal(str(scales["stress_to_kPa"])))
         if u == "Pa":
-            return val * Decimal("0.001")
+            return val * Fraction(1, 1000)
         if u == "kPa":
             return val
         if u == "MPa":
-            return val * Decimal(1000)
+            return val * 1000
         if u == "GPa":
-            return val * Decimal(1_000_000)
+            return val * 1_000_000
         raise ValueError(f"Incompatible stress unit {u!r}")
     if category == "freq_mHz":
         if is_native:
-            return val * Decimal(str(scales["freq_to_mHz"]))
+            return val * Fraction(Decimal(str(scales["freq_to_mHz"])))
         if u == "Hz":
-            return val * Decimal(1000)
+            return val * 1000
         if u == "mHz":
             return val
         if u == "kHz":
-            return val * Decimal(1_000_000)
+            return val * 1_000_000
         raise ValueError(f"Incompatible frequency unit {u!r}")
     if category == "mass_g":
         if is_native:
-            return val * Decimal(str(scales["mass_to_g"]))
+            return val * Fraction(Decimal(str(scales["mass_to_g"])))
         if u == "kg":
-            return val * Decimal(1000)
+            return val * 1000
         if u == "g":
             return val
         if u in ("t", "tonne"):
-            return val * Decimal(1_000_000)
+            return val * 1_000_000
         raise ValueError(f"Incompatible mass unit {u!r}")
     if category == "temp_mK":
         if is_native or u == "K":
-            return val * Decimal(1000)
+            return val * 1000
         if u == "degC":
-            return (val + Decimal("273.15")) * Decimal(1000)
+            return (val + Fraction(27315, 100)) * 1000
         if u == "mK":
             return val
         raise ValueError(f"Incompatible temperature unit {u!r}")
     return val
 
 
-def _conservative_interval_ints_dec(scaled_nom: Decimal, scaled_hw: Decimal) -> tuple[int, int]:
-    """Exact Decimal outward-rounded integer enclosure `[nom - hw, nom + hw] ⊇ [v - u, v + u]`.
+def _conservative_interval_ints_frac(scaled_nom: Fraction, scaled_hw: Fraction) -> tuple[int, int]:
+    """E5: Exact arbitrary-precision `Fraction` outward-rounded integer enclosure `[nom - hw, nom + hw] ⊇ [v - u, v + u]`.
 
-    Catches even `68.000000000000001 ± 2 K <= 70 K` -> `INDETERMINATE`!
+    Catches `68 + 1e-27 ± 2 K <= 70 K` -> `INDETERMINATE` with ZERO intermediate decimal/float rounding!
     """
     if scaled_hw < 0:
-        return int(scaled_nom.to_integral_value()), int(scaled_hw.to_integral_value(rounding=ROUND_FLOOR))
-    lo_int = int((scaled_nom - scaled_hw).to_integral_value(rounding=ROUND_FLOOR))
-    hi_int = int((scaled_nom + scaled_hw).to_integral_value(rounding=ROUND_CEILING))
+        return int(round(float(scaled_nom))), math.floor(scaled_hw)
+    lo_int = math.floor(scaled_nom - scaled_hw)
+    hi_int = math.ceil(scaled_nom + scaled_hw)
     nom_int = (lo_int + hi_int) // 2
     hw_int = max(hi_int - nom_int, nom_int - lo_int)
     return nom_int, hw_int
 
 
-def _quantity_chrono_key(q: dict[str, Any]) -> tuple[int, int, float]:
-    """Chronological `(step, increment, time)` ordering key so permuted quantities never overwrite a newer step!"""
+def _quantity_chrono_key_exact(q: dict[str, Any], *, strict_time: bool) -> tuple[int, int, Fraction]:
+    """E4: Exact chronological `(step, increment, Fraction(time))` key (NEVER `float(time)` or silent `0`)."""
     st = q.get("step")
     inc = q.get("increment")
-    tm = q.get("time")
-    st_i = int(st) if isinstance(st, int) and not isinstance(st, bool) else 0
-    inc_i = int(inc) if isinstance(inc, int) and not isinstance(inc, bool) else 0
-    tm_f = float(tm) if isinstance(tm, (int, float, Decimal)) and not isinstance(tm, bool) and math.isfinite(float(tm)) else 0.0
-    return (st_i, inc_i, tm_f)
+    if isinstance(st, bool) or (st is not None and not isinstance(st, int)):
+        raise ValueError(f"Invalid step on quantity {q.get('quantity_id')}: {st!r}")
+    if isinstance(inc, bool) or (inc is not None and not isinstance(inc, int)):
+        raise ValueError(f"Invalid increment on quantity {q.get('quantity_id')}: {inc!r}")
+    st_i = int(st) if st is not None else 0
+    inc_i = int(inc) if inc is not None else 0
+    t_exact = _extract_record_time_exact(q, require_time=strict_time)
+    t_frac = t_exact if t_exact is not None else Fraction(0)
+    return (st_i, inc_i, t_frac)
+
+
+def _is_global_net_heat_quantity(q: dict[str, Any]) -> bool:
+    """E3: Distinguish global net heat balance from a physical port named `NET` (`location='set:NET'`)."""
+    loc = str(q.get("location") or "").strip()
+    if loc.startswith("set:"):
+        return False
+    qid = str(q.get("quantity_id") or "").strip()
+    return qid == "heat_flow_net" or qid.startswith("heat_net")
 
 
 def _consume_femis_quantities(
@@ -802,6 +911,7 @@ def _consume_femis_quantities(
     strict_json_report: bool = False,
     expected_mode: str | None = None,
     expected_cad_sha: str | None = None,
+    expected_source_sha: str | None = None,
 ) -> tuple[dict[str, int], list[dict[str, Any]], list[float], dict[str, Any]]:
     """Consume standardized `femis.quantity.v1` records from `ev["quantities"]` as primary SSOT."""
     raw_qs = ev.get("quantities")
@@ -817,7 +927,7 @@ def _consume_femis_quantities(
         }
 
     metrics: dict[str, int] = {}
-    metric_chrono: dict[str, tuple[int, int, float]] = {}
+    metric_chrono: dict[str, tuple[tuple[int, int, Fraction], Fraction, bool]] = {}
     intervals_by_key: dict[str, dict[str, Any]] = {}
     has_agent_assumption = False
     non_finite_errors = 0
@@ -827,16 +937,34 @@ def _consume_femis_quantities(
     heat_items: list[dict[str, Any]] = []
     buckling_vals: list[float] = []
 
-    def _should_apply(metric_key: str, q: dict[str, Any]) -> bool:
-        # P0-3 Pass-2 fix: reject out-of-order older steps overwriting a newer step!
-        ck = _quantity_chrono_key(q)
+    def _should_apply(metric_key: str, q: dict[str, Any], scaled_val: Fraction, *, is_aggregate_override: bool = False) -> bool:
+        """E4: Reject older steps overwriting newer AND reject conflicting duplicates at identical timestamp!"""
+        nonlocal integrity_errors
+        ck = _quantity_chrono_key_exact(q, strict_time=strict_json_report)
         prev = metric_chrono.get(metric_key)
-        if prev is not None and ck < prev:
-            return False
-        metric_chrono[metric_key] = ck
+        if prev is not None:
+            prev_ck, prev_val, prev_is_agg = prev
+            if ck < prev_ck:
+                return False
+            if ck == prev_ck:
+                # For multi-set reactions, FEMis appends `reaction_*_total_net` after per-set records.
+                if is_aggregate_override and not prev_is_agg:
+                    metric_chrono[metric_key] = (ck, scaled_val, True)
+                    return True
+                if not is_aggregate_override and prev_is_agg:
+                    return False
+                if metric_key.startswith("reaction_") and not is_aggregate_override and not prev_is_agg:
+                    metric_chrono[metric_key] = (ck, scaled_val, False)
+                    return True
+                # Same scalar metric duplicated at identical (step, inc, time) with conflicting value -> FAIL CLOSED!
+                if scaled_val != prev_val:
+                    integrity_errors += 1
+                    integrity_reasons.append(f"conflicting_duplicate_metric:{metric_key}@{ck}")
+                return False
+        metric_chrono[metric_key] = (ck, scaled_val, is_aggregate_override)
         return True
 
-    def _update_interval(metric_key: str, scaled_nom_dec: Decimal, q: dict[str, Any], category: str) -> None:
+    def _update_interval(metric_key: str, scaled_nom_frac: Fraction, q: dict[str, Any], category: str) -> None:
         intervals_by_key.pop(metric_key, None)
         unc = q.get("uncertainty")
         if not isinstance(unc, dict):
@@ -844,11 +972,7 @@ def _consume_femis_quantities(
         hw_raw = unc.get("half_width")
         if hw_raw is None or isinstance(hw_raw, bool):
             return
-        if not isinstance(hw_raw, (int, float, Decimal)):
-            return
-        hw_dec = _to_dec_num(hw_raw)
-        if not hw_dec.is_finite():
-            return
+        hw_frac = _to_exact_fraction(hw_raw, field="uncertainty.half_width")
         u_kind_raw = str(unc.get("kind") or "").strip()
         u_kind = UNCERTAINTY_KIND_MAP.get(u_kind_raw)
         if u_kind is None:
@@ -857,10 +981,10 @@ def _consume_femis_quantities(
         prov = PROVENANCE_KIND_MAP.get(prov_raw, "agentAssumption")
         hw_unit = unc.get("unit") or q.get("unit")
         if category == "temp_mK" and (hw_unit or "").strip() == "degC":
-            scaled_hw_dec = hw_dec * Decimal(1000)
+            scaled_hw_frac = hw_frac * 1000
         else:
-            scaled_hw_dec = _scale_explicit_unit_dec(hw_dec, hw_unit, category, scales)
-        nom_int, hw_int = _conservative_interval_ints_dec(scaled_nom_dec, scaled_hw_dec)
+            scaled_hw_frac = _scale_explicit_unit_frac(hw_frac, hw_unit, category, scales)
+        nom_int, hw_int = _conservative_interval_ints_frac(scaled_nom_frac, scaled_hw_frac)
         intervals_by_key[metric_key] = {
             "metric": metric_key,
             "nominal": nom_int,
@@ -873,7 +997,13 @@ def _consume_femis_quantities(
         if not isinstance(q, dict):
             integrity_errors += 1
             continue
-        if q.get("schema") not in (None, "femis.quantity.v1"):
+        # E6: Require exact schema == "femis.quantity.v1" on strict JSON reports!
+        if strict_json_report:
+            if q.get("schema") != "femis.quantity.v1":
+                integrity_errors += 1
+                integrity_reasons.append(f"missing_or_invalid_quantity_schema:{q.get('schema')!r}")
+                continue
+        elif q.get("schema") not in (None, "femis.quantity.v1"):
             integrity_errors += 1
             integrity_reasons.append(f"invalid_quantity_schema:{q.get('schema')}")
             continue
@@ -885,8 +1015,9 @@ def _consume_femis_quantities(
             integrity_reasons.append(f"unqualified_provenance:{q.get('quantity_id')}={prov_raw!r}")
 
         if strict_json_report:
+            # E6: Individual imported QoIs MUST carry status == "QUALIFIED" (reject "PASS" / "DIAGNOSTIC")!
             q_st = str(q.get("status") or "").strip().upper()
-            if q_st not in ("PASS", "QUALIFIED"):
+            if q_st != "QUALIFIED":
                 integrity_errors += 1
                 integrity_reasons.append(f"unqualified_quantity_status:{q.get('quantity_id')}={q_st}")
             q_purpose = q.get("purpose")
@@ -912,80 +1043,85 @@ def _consume_femis_quantities(
             if not isinstance(q_src_sha, str) or not _HEX64_RE.match(q_src_sha.strip()):
                 integrity_errors += 1
                 integrity_reasons.append(f"missing_or_invalid_source_sha256:{q.get('quantity_id')}")
+            elif expected_source_sha and q_src_sha.strip().lower() != expected_source_sha.lower():
+                integrity_errors += 1
+                integrity_reasons.append(f"quantity_source_sha_mismatch:{q.get('quantity_id')}")
 
         val_raw = q.get("value")
-        if isinstance(val_raw, bool) or not isinstance(val_raw, (int, float, Decimal)):
-            integrity_errors += 1
-            continue
-        val_dec = _to_dec_num(val_raw)
-        if not val_dec.is_finite():
+        try:
+            val_frac = _to_exact_fraction(val_raw, field=f"quantity[{q.get('quantity_id')}].value")
+        except ValueError as exc:
             non_finite_errors += 1
+            integrity_reasons.append(str(exc))
             continue
-        val = float(val_dec)
 
         qid = str(q.get("quantity_id") or "").strip()
         qid_l = qid.lower()
         unit = q.get("unit")
+        is_total_net_rx = qid_l.endswith("_total_net")
 
         try:
             if qid_l.startswith("reaction_mag"):
-                if _should_apply("reaction_mag_mN", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "force_mN", scales)
+                sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
+                if _should_apply("reaction_mag_mN", q, sc, is_aggregate_override=is_total_net_rx):
                     metrics["reaction_mag_mN"] = int(round(float(sc)))
                     _update_interval("reaction_mag_mN", sc, q, "force_mN")
             elif qid_l.startswith("reaction_fx"):
-                if _should_apply("reaction_fx_mN", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "force_mN", scales)
+                sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
+                if _should_apply("reaction_fx_mN", q, sc, is_aggregate_override=is_total_net_rx):
                     metrics["reaction_fx_mN"] = int(round(float(sc)))
                     _update_interval("reaction_fx_mN", sc, q, "force_mN")
             elif qid_l.startswith("reaction_fy"):
-                if _should_apply("reaction_fy_mN", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "force_mN", scales)
+                sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
+                if _should_apply("reaction_fy_mN", q, sc, is_aggregate_override=is_total_net_rx):
                     metrics["reaction_fy_mN"] = int(round(float(sc)))
                     _update_interval("reaction_fy_mN", sc, q, "force_mN")
             elif qid_l.startswith("reaction_fz"):
-                if _should_apply("reaction_fz_mN", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "force_mN", scales)
+                sc = _scale_explicit_unit_frac(val_frac, unit, "force_mN", scales)
+                if _should_apply("reaction_fz_mN", q, sc, is_aggregate_override=is_total_net_rx):
                     metrics["reaction_fz_mN"] = int(round(float(sc)))
                     _update_interval("reaction_fz_mN", sc, q, "force_mN")
             elif qid_l in ("mesh_mass", "total_mass", "model_mass") or qid_l.startswith("total_mass_"):
-                if str(q.get("method") or "") != "anisotropic_effective_modal_mass" and _should_apply("mesh_mass_g", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "mass_g", scales)
-                    if sc >= 0:
+                if str(q.get("method") or "") != "anisotropic_effective_modal_mass":
+                    sc = _scale_explicit_unit_frac(val_frac, unit, "mass_g", scales)
+                    if sc >= 0 and _should_apply("mesh_mass_g", q, sc):
                         metrics["mesh_mass_g"] = int(round(float(sc)))
                         _update_interval("mesh_mass_g", sc, q, "mass_g")
-            elif qid_l in ("mode_1", "mode_1_freq", "modal_freq_1", "freq_mode_1") or qid_l.startswith("mode_1_"):
-                if _should_apply("mode_1_mHz", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "freq_mHz", scales)
-                    metrics["mode_1_mHz"] = int(max(Decimal(0), sc).to_integral_value(rounding=ROUND_FLOOR))
+            elif qid_l in ("mode_1", "mode_1_hz", "mode_1_mhz", "mode_1_khz", "mode_1_freq", "modal_freq_1", "freq_mode_1"):
+                sc = _scale_explicit_unit_frac(val_frac, unit, "freq_mHz", scales)
+                if _should_apply("mode_1_mHz", q, sc):
+                    metrics["mode_1_mHz"] = math.floor(max(Fraction(0), sc))
                     _update_interval("mode_1_mHz", sc, q, "freq_mHz")
             elif qid_l.startswith("buckling_factor") or qid_l.startswith("buckling_sf") or qid_l.startswith("buckling_mode"):
-                buckling_vals.append(val)
+                # E6: Buckling factor MUST be dimensionless (reject K, N, etc.!)
+                sc = _scale_explicit_unit_frac(val_frac, unit, "dimensionless", scales)
+                _quantity_chrono_key_exact(q, strict_time=strict_json_report)
+                buckling_vals.append(float(sc))
             elif qid_l in ("temp_max", "temp_max_k", "temperature_max", "max_temp", "max_temp_k", "max_temp_mk"):
-                if _should_apply("max_temp_mK", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "temp_mK", scales)
-                    metrics["max_temp_mK"] = int(sc.to_integral_value(rounding=ROUND_CEILING))
+                sc = _scale_explicit_unit_frac(val_frac, unit, "temp_mK", scales)
+                if _should_apply("max_temp_mK", q, sc):
+                    metrics["max_temp_mK"] = math.ceil(sc)
                     _update_interval("max_temp_mK", sc, q, "temp_mK")
             elif qid_l in ("temp_min", "temp_min_k", "temperature_min", "min_temp", "min_temp_k", "min_temp_mk"):
-                if _should_apply("min_temp_mK", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "temp_mK", scales)
-                    metrics["min_temp_mK"] = int(sc.to_integral_value(rounding=ROUND_FLOOR))
+                sc = _scale_explicit_unit_frac(val_frac, unit, "temp_mK", scales)
+                if _should_apply("min_temp_mK", q, sc):
+                    metrics["min_temp_mK"] = math.floor(sc)
                     _update_interval("min_temp_mK", sc, q, "temp_mK")
             elif qid_l in ("max_disp", "max_disp_um", "disp_max", "displacement_max"):
-                if _should_apply("max_disp_um", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "length_um", scales)
-                    metrics["max_disp_um"] = int(sc.to_integral_value(rounding=ROUND_CEILING))
+                sc = _scale_explicit_unit_frac(val_frac, unit, "length_um", scales)
+                if _should_apply("max_disp_um", q, sc):
+                    metrics["max_disp_um"] = math.ceil(sc)
                     _update_interval("max_disp_um", sc, q, "length_um")
             elif qid_l in ("max_mises", "max_mises_kpa", "mises_max", "stress_mises_max"):
-                if _should_apply("max_mises_kPa", q):
-                    sc = _scale_explicit_unit_dec(val_dec, unit, "stress_kPa", scales)
-                    metrics["max_mises_kPa"] = int(sc.to_integral_value(rounding=ROUND_CEILING))
+                sc = _scale_explicit_unit_frac(val_frac, unit, "stress_kPa", scales)
+                if _should_apply("max_mises_kPa", q, sc):
+                    metrics["max_mises_kPa"] = math.ceil(sc)
                     _update_interval("max_mises_kPa", sc, q, "stress_kPa")
             elif qid_l.startswith("heat_flow") or qid_l.startswith("heat_net") or qid_l.startswith("heat_abs"):
                 heat_items.append(q)
             else:
-                if _should_apply(qid, q):
-                    _update_interval(qid, val_dec, q, "raw")
+                if _should_apply(qid, q, val_frac):
+                    _update_interval(qid, val_frac, q, "raw")
         except ValueError as exc:
             integrity_errors += 1
             integrity_reasons.append(str(exc))
@@ -999,49 +1135,66 @@ def _consume_femis_quantities(
             metrics["buckling_sf_milli"] = int(math.floor(min(pos_vals) * 1000.0))
 
     if heat_items:
-        by_tuple: dict[tuple[int, int, float], list[dict[str, Any]]] = {}
-        for q in heat_items:
-            tkey = _quantity_chrono_key(q)
-            by_tuple.setdefault(tkey, []).append(q)
-        final_key = max(by_tuple.keys())
-        final_group = by_tuple[final_key]
-
-        def _is_net_heat_qid(qid_str: str) -> bool:
-            ql = qid_str.lower()
-            return ql == "heat_flow_net" or ql.startswith("heat_flow_net_") or ql.startswith("heat_net")
-
-        explicit_net = [q for q in final_group if _is_net_heat_qid(str(q.get("quantity_id", "")))]
-        per_set_items = [q for q in final_group if not _is_net_heat_qid(str(q.get("quantity_id", "")))]
-        try:
-            if explicit_net:
-                q_net = explicit_net[-1]
-                net_mw = _scale_explicit_unit_dec(_to_dec_num(q_net["value"]), q_net.get("unit"), "heat_mW", scales)
-                metrics["heat_net_mW"] = int(round(float(net_mw)))
-                _update_interval("heat_net_mW", net_mw, q_net, "heat_mW")
-                if not per_set_items:
-                    metrics["heat_abs_mW"] = int(round(float(abs(net_mw))))
-            if per_set_items:
-                last_q = per_set_items[-1]
-                abs_mw = abs(_scale_explicit_unit_dec(_to_dec_num(last_q["value"]), last_q.get("unit"), "heat_mW", scales))
-                metrics["heat_abs_mW"] = int(round(float(abs_mw)))
-                if "heat_net_mW" not in metrics:
-                    by_loc: dict[str, Decimal] = {}
-                    for q in per_set_items:
-                        loc = str(q.get("location") or q.get("quantity_id") or "")
-                        by_loc[loc] = _scale_explicit_unit_dec(_to_dec_num(q["value"]), q.get("unit"), "heat_mW", scales)
-                    metrics["heat_net_mW"] = int(round(float(sum(by_loc.values()))))
-                if heat_set:
-                    set_matches = [
-                        q for q in per_set_items
-                        if str(q.get("location") or "") in (heat_set, f"set:{heat_set}")
-                        or str(q.get("quantity_id") or "").endswith(f"_{heat_set}")
-                    ]
-                    if set_matches:
-                        sm_mw = abs(_scale_explicit_unit_dec(_to_dec_num(set_matches[-1]["value"]), set_matches[-1].get("unit"), "heat_mW", scales))
-                        metrics[f"heat_set_abs_{heat_set}_mW"] = int(round(float(sm_mw)))
-        except ValueError as exc:
+        diag = ev.get("diagnostics") or {}
+        if diag.get("heat_time_mismatch"):
             integrity_errors += 1
-            integrity_reasons.append(str(exc))
+            integrity_reasons.append("diagnostics_heat_time_mismatch")
+        else:
+            try:
+                by_tuple: dict[tuple[int, int, Fraction], list[dict[str, Any]]] = {}
+                all_port_locs: set[str] = set()
+                for q in heat_items:
+                    tkey = _quantity_chrono_key_exact(q, strict_time=strict_json_report)
+                    by_tuple.setdefault(tkey, []).append(q)
+                    if not _is_global_net_heat_quantity(q):
+                        loc = str(q.get("location") or q.get("quantity_id") or "")
+                        all_port_locs.add(loc)
+                final_key = max(by_tuple.keys())
+                final_group = by_tuple[final_key]
+
+                explicit_net = [q for q in final_group if _is_global_net_heat_quantity(q)]
+                per_set_items = [q for q in final_group if not _is_global_net_heat_quantity(q)]
+
+                if len(explicit_net) > 1:
+                    raise ValueError(f"Duplicate global heat_flow_net records in final slice {final_key}")
+
+                by_loc: dict[str, tuple[Fraction, dict[str, Any]]] = {}
+                for q in per_set_items:
+                    loc = str(q.get("location") or q.get("quantity_id") or "")
+                    if loc in by_loc:
+                        raise ValueError(f"Duplicate heat-flow port {loc!r} in final slice {final_key}")
+                    v_mw = _scale_explicit_unit_frac(_to_exact_fraction(q["value"], field=f"heat[{loc}]"), q.get("unit"), "heat_mW", scales)
+                    by_loc[loc] = (v_mw, q)
+
+                if len(by_tuple) > 1 and all_port_locs and set(by_loc.keys()) != all_port_locs:
+                    missing = sorted(all_port_locs - set(by_loc.keys()))
+                    raise ValueError(f"Incomplete heat-flow port set in final slice {final_key}: missing {missing}")
+
+                if explicit_net:
+                    q_net = explicit_net[0]
+                    net_mw = _scale_explicit_unit_frac(_to_exact_fraction(q_net["value"], field="heat_flow_net"), q_net.get("unit"), "heat_mW", scales)
+                    metrics["heat_net_mW"] = int(round(float(net_mw)))
+                    _update_interval("heat_net_mW", net_mw, q_net, "heat_mW")
+                    if not per_set_items:
+                        metrics["heat_abs_mW"] = int(round(float(abs(net_mw))))
+                if per_set_items:
+                    last_q = per_set_items[-1]
+                    abs_mw = abs(_scale_explicit_unit_frac(_to_exact_fraction(last_q["value"], field="heat_abs"), last_q.get("unit"), "heat_mW", scales))
+                    metrics["heat_abs_mW"] = int(round(float(abs_mw)))
+                    if "heat_net_mW" not in metrics:
+                        net_sum = sum((v for v, _ in by_loc.values()), Fraction(0))
+                        metrics["heat_net_mW"] = int(round(float(net_sum)))
+                    if heat_set:
+                        set_matches = [
+                            (v_mw, q_item) for loc, (v_mw, q_item) in by_loc.items()
+                            if loc in (heat_set, f"set:{heat_set}")
+                            or str(q_item.get("quantity_id") or "") == f"heat_flow_{heat_set}"
+                        ]
+                        if set_matches:
+                            metrics[f"heat_set_abs_{heat_set}_mW"] = int(round(float(abs(set_matches[-1][0]))))
+            except ValueError as exc:
+                integrity_errors += 1
+                integrity_reasons.append(str(exc))
 
     intervals = [intervals_by_key[k] for k in sorted(intervals_by_key)]
     meta = {
@@ -1164,9 +1317,9 @@ def _extract_qoi_scaled(
         val = float(rx[-1]["magnitude"]) * scales["force_to_mN"]
         return val, int(round(val * 1000.0)), int(rx[-1].get("line", 0))
     if qoi == "mode_1_mHz":
-        modes = ev.get("results", {}).get("modes_hz", [])
+        modes = [m for m in ev.get("results", {}).get("modes_hz", []) if m.get("mode") == 1]
         if not modes:
-            raise ValueError(f"No modal frequencies found in {solver_path}")
+            raise ValueError(f"Mode 1 frequency not found in {solver_path}")
         val = float(modes[0]["freq_hz"]) * scales["freq_to_mHz"]
         return val, int(round(val * 1000.0)), int(modes[0].get("line", 0))
     if qoi.startswith("heat_set_abs:"):
@@ -1220,8 +1373,9 @@ def _inspect_single_solver_bundle(
 
     ccx_all_siblings = (len(missing_ccx_roles) == 0) if solver == "CalculiX" else True
     journal_conflict = bool(ev["diagnostics"].get("journal_conflict", False))
-    run_completed = bool(ev["diagnostics"]["run_completed"]) and ccx_all_siblings and (not journal_conflict)
-    solver_errors = int(ev["diagnostics"]["errors"]) + (1 if journal_conflict else 0)
+    heat_time_mismatch = bool(ev["diagnostics"].get("heat_time_mismatch", False))
+    run_completed = bool(ev["diagnostics"]["run_completed"]) and ccx_all_siblings and (not journal_conflict) and (not heat_time_mismatch)
+    solver_errors = int(ev["diagnostics"]["errors"]) + (1 if journal_conflict else 0) + (1 if heat_time_mismatch else 0)
     return {
         "ev": ev,
         "solver": solver,
@@ -1261,6 +1415,7 @@ def extract_solver_run(
     is_json_report = solver_path.suffix.lower() == ".json"
     json_envelope_ok = False
     json_env_cad_sha = ""
+    json_env_input_sha = ""
     json_integrity_reasons: list[str] = []
 
     if is_json_report:
@@ -1302,9 +1457,13 @@ def extract_solver_run(
                 json_integrity_reasons.append(f"mode_missing_from_modes_checked({spec['mode']})")
             ci = env_obj.get("checked_items")
             ol = env_obj.get("open_limitations")
-            if not isinstance(ci, list) or not all(isinstance(x, str) and x.strip() for x in ci):
+            tv = env_obj.get("tool_version")
+            if not isinstance(tv, str) or not tv.strip():
                 env_valid = False
-                json_integrity_reasons.append("invalid_checked_items")
+                json_integrity_reasons.append("missing_or_invalid_tool_version")
+            if not isinstance(ci, list) or len(ci) == 0 or not all(isinstance(x, str) and x.strip() for x in ci):
+                env_valid = False
+                json_integrity_reasons.append("empty_or_invalid_checked_items")
             if not isinstance(ol, list) or not all(isinstance(x, str) and x.strip() for x in ol):
                 env_valid = False
                 json_integrity_reasons.append("invalid_open_limitations")
@@ -1312,6 +1471,14 @@ def extract_solver_run(
             if not _HEX64_RE.match(in_sha_env):
                 env_valid = False
                 json_integrity_reasons.append("invalid_or_missing_envelope_input_sha256")
+            else:
+                json_env_input_sha = in_sha_env
+                prim = ev.get("primary_artifact")
+                if isinstance(prim, dict) and prim.get("sha256") is not None:
+                    prim_sha = str(prim["sha256"]).strip()
+                    if not _HEX64_RE.match(prim_sha) or prim_sha.lower() != in_sha_env.lower():
+                        env_valid = False
+                        json_integrity_reasons.append("primary_artifact_sha256_mismatch")
             cad_sha_env = str(env_obj.get("cad_sha256") or "").strip()
             if cad_sha_env:
                 if _HEX64_RE.match(cad_sha_env):
@@ -1395,6 +1562,7 @@ def extract_solver_run(
         strict_json_report=is_json_report,
         expected_mode=str(spec["mode"]),
         expected_cad_sha=cad_hash or json_env_cad_sha or None,
+        expected_source_sha=json_env_input_sha or None,
     )
     if q_meta.get("non_finite_errors", 0) > 0:
         solver_errors += int(q_meta["non_finite_errors"])
@@ -1436,20 +1604,24 @@ def extract_solver_run(
 
     hfs = [] if is_json_report else ev.get("results", {}).get("heat_flows", [])
     if hfs:
-        val_last, ln_last = _extract_heat_value_w(ev, "last_abs", None)
-        if val_last is not None and math.isfinite(val_last):
-            metrics.setdefault("heat_abs_mW", int(round(val_last * scales["heat_to_mW"])))
-            lines["heat_abs_mW"] = ln_last
-        val_net, ln_net = _extract_heat_value_w(ev, "net_sum", None)
-        if val_net is not None and math.isfinite(val_net):
-            metrics.setdefault("heat_net_mW", int(round(val_net * scales["heat_to_mW"])))
-            lines["heat_net_mW"] = ln_net
-        if spec.get("heatSet"):
-            hs = str(spec["heatSet"])
-            v_set, ln_set = _extract_heat_value_w(ev, "set_abs", hs)
-            if v_set is not None and math.isfinite(v_set):
-                metrics.setdefault(f"heat_set_abs_{hs}_mW", int(round(v_set * scales["heat_to_mW"])))
-                lines[f"heat_set_abs_{hs}_mW"] = ln_set
+        try:
+            val_last, ln_last = _extract_heat_value_w(ev, "last_abs", None)
+            if val_last is not None and math.isfinite(val_last):
+                metrics.setdefault("heat_abs_mW", int(round(val_last * scales["heat_to_mW"])))
+                lines["heat_abs_mW"] = ln_last
+            val_net, ln_net = _extract_heat_value_w(ev, "net_sum", None)
+            if val_net is not None and math.isfinite(val_net):
+                metrics.setdefault("heat_net_mW", int(round(val_net * scales["heat_to_mW"])))
+                lines["heat_net_mW"] = ln_net
+            if spec.get("heatSet"):
+                hs = str(spec["heatSet"])
+                v_set, ln_set = _extract_heat_value_w(ev, "set_abs", hs)
+                if v_set is not None and math.isfinite(v_set):
+                    metrics.setdefault(f"heat_set_abs_{hs}_mW", int(round(v_set * scales["heat_to_mW"])))
+                    lines[f"heat_set_abs_{hs}_mW"] = ln_set
+        except ValueError:
+            solver_errors += 1
+            run_completed = False
 
     bfs = [] if is_json_report else ev.get("results", {}).get("buckling_factors", [])
     legacy_buckling_vals = [float(b["buckling_factor"]) for b in bfs] if bfs else []
@@ -1465,14 +1637,15 @@ def extract_solver_run(
             lines["buckling_sf_milli"] = bfs[0].get("line")
 
     modes = [] if is_json_report else ev.get("results", {}).get("modes_hz", [])
-    if modes:
-        f1 = float(modes[0]["freq_hz"])
+    modes_1 = [m for m in modes if m.get("mode") == 1]
+    if modes_1:
+        f1 = float(modes_1[0]["freq_hz"])
         if not math.isfinite(f1):
             solver_errors += 1
             run_completed = False
         else:
             metrics.setdefault("mode_1_mHz", int(math.floor(max(0.0, f1) * scales["freq_to_mHz"])))
-            lines["mode_1_mHz"] = modes[0].get("line")
+            lines["mode_1_mHz"] = modes_1[0].get("line")
 
     tb = None if is_json_report else ev.get("results", {}).get("temperature_bounds")
     if tb:

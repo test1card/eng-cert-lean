@@ -17,7 +17,7 @@
   "triad_envelope": {
     "schema": "triad_envelope.v1",
     "tool": "femis",
-    "tool_version": "1.4.0",
+    "tool_version": "1.3.0",
     "check_type": "working_clearance_fem",
     "revision": "Rev 1",
     "cad_sha256": "f02709bb8988f639030adaa3f62ce5a8ecb28dd11693d11e00f417f47844b425",
@@ -26,9 +26,13 @@
       "cryo_4K_70K"
     ],
     "checked_items": [
-      "dg_thermal_um",
-      "dg_mech_um",
-      "u_num_um"
+      "clearance_penalties_nonnegative",
+      "uncertainty_kind_valid",
+      "hash_binding",
+      "provenance_non_agent_assumption",
+      "load_drift_not_contaminated",
+      "gci_positive_bound",
+      "vv_qualification_declared"
     ],
     "skipped_checks": [],
     "open_limitations": [],

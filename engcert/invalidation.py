@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 INVALIDATION_SCHEMA = "triad_invalidation.v1"
@@ -130,11 +131,24 @@ def _req_run_ids(req: dict[str, Any]) -> set[str]:
     return ids
 
 
-def _build_manifest_file_map(manifest: dict[str, Any] | None) -> dict[tuple[str, str], set[str]]:
-    """Map `(entity_kind, entity_id)` -> set of normalized file paths for shared-file transitive closure."""
+def _build_manifest_file_map(
+    manifest: dict[str, Any] | None,
+    *,
+    manifest_dir: Path | None = None,
+) -> dict[tuple[str, str], set[str]]:
+    """Map `(entity_kind, entity_id)` -> set of canonically resolved file paths for shared-file transitive closure (R2)."""
     out: dict[tuple[str, str], set[str]] = {}
     if not isinstance(manifest, dict):
         return out
+    base = Path(manifest_dir).resolve() if manifest_dir is not None else None
+
+    def _norm(raw_p: str) -> str:
+        p = Path(raw_p.strip())
+        if p.is_absolute():
+            return str(p.resolve())
+        if base is not None:
+            return str((base / p).resolve())
+        return os.path.normpath(raw_p.strip())
 
     def _add(kind: str, eid: Any, *paths: Any) -> None:
         if not eid:
@@ -142,12 +156,31 @@ def _build_manifest_file_map(manifest: dict[str, Any] | None) -> dict[tuple[str,
         bucket = out.setdefault((kind, str(eid)), set())
         for p in paths:
             if isinstance(p, str) and p.strip():
-                bucket.add(os.path.normpath(p.strip()))
+                bucket.add(_norm(p))
 
     for r in manifest.get("runs", []):
-        _add("run", r.get("runId"), r.get("path"), r.get("meshManifestPath"), r.get("provenanceManifestPath"))
+        _add(
+            "run",
+            r.get("runId"),
+            r.get("path"),
+            r.get("meshManifestPath"),
+            r.get("provenanceManifestPath"),
+            r.get("singleLayerAuditJson"),
+        )
     for g in manifest.get("gciStudies", []):
-        _add("gci", g.get("studyId"), g.get("finePath"), g.get("medPath"), g.get("coarsePath"))
+        _add(
+            "gci",
+            g.get("studyId"),
+            g.get("finePath"),
+            g.get("medPath"),
+            g.get("coarsePath"),
+            g.get("meshManifestPath"),
+            g.get("provenanceManifestPath"),
+            g.get("medMeshManifestPath"),
+            g.get("medProvenanceManifestPath"),
+            g.get("coarseMeshManifestPath"),
+            g.get("coarseProvenanceManifestPath"),
+        )
     for e in manifest.get("externalChecks", []):
         _add("ext", e.get("checkId"), e.get("reportJsonPath"), e.get("inputPath"), e.get("provenanceManifestPath"))
     for a in manifest.get("artifacts", []):
@@ -155,7 +188,7 @@ def _build_manifest_file_map(manifest: dict[str, Any] | None) -> dict[tuple[str,
     for w in manifest.get("workingClearances", []):
         _add("wc", w.get("clearanceId"), w.get("cadReportPath"), w.get("femReportPath"))
     for p in manifest.get("rkdPackages", []):
-        _add("rkd", p.get("packageId"), p.get("ssotPackagePath"))
+        _add("rkd", p.get("packageId"), p.get("ssotPackagePath"), p.get("provenanceManifestPath"))
     return out
 
 
@@ -298,6 +331,7 @@ def compute_invalidation_impact(
     changed: list[str],
     *,
     manifest: dict[str, Any] | None = None,
+    manifest_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Compute selective invalidation set for a list of changed design facets (fail-closed + transitive closure)."""
     if not changed:
@@ -367,7 +401,8 @@ def compute_invalidation_impact(
     # a physical artifact/report file in `manifest` (e.g. runs[r].path == externalChecks[ext].reportJsonPath)!
     if fail_closed_reason is None:
         req_by_id = {str(r["reqId"]): r for r in reqs}
-        file_map = _build_manifest_file_map(manifest)
+        mdir = Path(manifest_dir) if manifest_dir is not None else None
+        file_map = _build_manifest_file_map(manifest, manifest_dir=mdir)
         changed_iter = True
         while changed_iter:
             changed_iter = False

@@ -18,19 +18,42 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any
 
 TRIAD_REQUIREMENT_SCHEMA = "triad_requirement.v1"
 
+# Addendum 1.0.1 §9.2 exact shared canonical enums (1:1 with MechDfX triad_contract.py)
 VALID_OWNER_TOOLS = {"mechdfx", "femis", "engcert"}
-VALID_VERIFICATION_METHODS = {"analysis", "inspection", "test", "demonstration", "analysis+test", "inspection+test"}
-VALID_CRITERION_OPS = {"<=", ">=", "==", "within"}
+VALID_VERIFICATION_METHODS = {
+    "analysis", "inspection", "test", "analysis+test", "inspection+analysis", "demonstration",
+}
+VALID_CRITERION_OPS = {"<=", ">=", "<", ">", "==", "within"}
 VALID_ANALYSIS_STATUSES = {
-    "PENDING", "PASS", "DIAGNOSTIC", "QUALIFIED", "PROVED",
-    "INDETERMINATE", "REFUTED", "FAIL", "WARN", "INCONCLUSIVE",
+    "PENDING", "PASS", "FAIL", "WARN", "DIAGNOSTIC", "QUALIFIED",
+    "PROVED", "INDETERMINATE", "REFUTED", "INCONCLUSIVE", "NOT_APPLICABLE",
 }
 VALID_EXPERIMENTAL_STATUSES = {
-    "NOT_REQUIRED", "PENDING_HARDWARE", "IN_PROGRESS", "PASS", "FAIL", "CONFIRMED_ENGINEER",
+    "PENDING_HARDWARE", "PASS", "FAIL", "INCONCLUSIVE", "NOT_REQUIRED",
+}
+VALID_PROVENANCES = {
+    "measured_cad",
+    "extracted_drawing",
+    "catalog_datasheet",
+    "computed_solver",
+    "confirmed_engineer",
+    "agent_assumption",
+}
+CANONICAL_UNITS = {
+    "m", "mm", "um",
+    "N", "mN",
+    "Pa", "kPa", "MPa",
+    "W", "mW",
+    "K", "degC",
+    "Hz", "mHz",
+    "kg", "g",
+    "dimensionless",
 }
 
 _THERMAL_MODE_RE = re.compile(r"(?:^|[_\-\s])(cryo|thermal|hot)|^(cryo|thermal|hot)", re.IGNORECASE)
@@ -42,8 +65,24 @@ _TEMP_BOUND_REQ_TYPES = {
 }
 
 
+def _to_exact_frac(val: Any, *, field: str) -> Fraction:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{field} must be finite number, got {val!r}")
+    if isinstance(val, Decimal):
+        if not val.is_finite() or (val != 0 and abs(val.adjusted()) > 100):
+            raise ValueError(f"{field} non-finite or overflow: {val!r}")
+        return Fraction(val)
+    if isinstance(val, int):
+        return Fraction(val)
+    if isinstance(val, float):
+        if not math.isfinite(val) or abs(val) > 1e100:
+            raise ValueError(f"{field} non-finite or overflow: {val!r}")
+        return Fraction(Decimal(str(val)))
+    raise ValueError(f"{field} must be finite number, got {val!r}")
+
+
 def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
-    """Validate a single `triad_requirement.v1` entry fail-closed."""
+    """Validate a single `triad_requirement.v1` entry fail-closed (Addendum 1.0.1 §9.2 + X2/X3/X4)."""
     if not isinstance(req, dict):
         raise ValueError(f"triad_requirement[{idx}] must be a JSON object")
     if req.get("schema") != TRIAD_REQUIREMENT_SCHEMA:
@@ -66,13 +105,49 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
         raise ValueError(f"triad_requirement[{req['id']}] missing criterion object")
     if not isinstance(crit.get("metric"), str) or not crit["metric"].strip():
         raise ValueError(f"triad_requirement[{req['id']}] criterion.metric must be non-empty string")
-    if crit.get("op") not in VALID_CRITERION_OPS:
-        raise ValueError(f"triad_requirement[{req['id']}] invalid criterion.op {crit.get('op')!r}")
+    op = crit.get("op")
+    if op not in VALID_CRITERION_OPS:
+        raise ValueError(f"triad_requirement[{req['id']}] invalid criterion.op {op!r}")
     limit = crit.get("limit")
-    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(float(limit)):
-        raise ValueError(f"triad_requirement[{req['id']}] criterion.limit must be finite number")
-    if not isinstance(crit.get("unit"), str) or not crit["unit"].strip():
-        raise ValueError(f"triad_requirement[{req['id']}] criterion.unit must be non-empty string")
+    _to_exact_frac(limit, field=f"triad_requirement[{req['id']}].criterion.limit")
+    unit_raw = crit.get("unit")
+    if not isinstance(unit_raw, str) or unit_raw.strip() not in CANONICAL_UNITS:
+        raise ValueError(
+            f"triad_requirement[{req['id']}] invalid criterion.unit {unit_raw!r}; "
+            f"expected one of {sorted(CANONICAL_UNITS)}"
+        )
+    unit_clean = unit_raw.strip()
+
+    crit_out: dict[str, Any] = {
+        "metric": crit["metric"].strip(),
+        "op": op,
+        "limit": float(limit),
+        "unit": unit_clean,
+    }
+    if op == "within":
+        abs_tol = crit.get("abs_tol")
+        rel_tol = crit.get("rel_tol")
+        if abs_tol is None and rel_tol is None:
+            raise ValueError(
+                f"triad_requirement[{req['id']}] criterion.op='within' requires explicit abs_tol and/or rel_tol"
+            )
+        if abs_tol is not None:
+            af = _to_exact_frac(abs_tol, field=f"triad_requirement[{req['id']}].criterion.abs_tol")
+            if af < 0:
+                raise ValueError(f"triad_requirement[{req['id']}] negative abs_tol forbidden")
+            crit_out["abs_tol"] = float(abs_tol)
+        if rel_tol is not None:
+            rf = _to_exact_frac(rel_tol, field=f"triad_requirement[{req['id']}].criterion.rel_tol")
+            if rf < 0:
+                raise ValueError(f"triad_requirement[{req['id']}] negative rel_tol forbidden")
+            crit_out["rel_tol"] = float(rel_tol)
+    else:
+        for tol_k in ("abs_tol", "rel_tol"):
+            if crit.get(tol_k) is not None:
+                tf = _to_exact_frac(crit[tol_k], field=f"triad_requirement[{req['id']}].criterion.{tol_k}")
+                if tf < 0:
+                    raise ValueError(f"triad_requirement[{req['id']}] negative {tol_k} forbidden")
+                crit_out[tol_k] = float(crit[tol_k])
 
     deps = req.get("depends_on", [])
     if not isinstance(deps, list) or not all(isinstance(d, str) and d.strip() for d in deps):
@@ -85,7 +160,16 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
     if e_st not in VALID_EXPERIMENTAL_STATUSES:
         raise ValueError(f"triad_requirement[{req['id']}] invalid experimental_status {e_st!r}")
 
-    return {
+    prov_clean: str | None = None
+    if "provenance" in req and req["provenance"] is not None:
+        pr = req["provenance"]
+        if not isinstance(pr, str) or pr.strip() not in VALID_PROVENANCES:
+            raise ValueError(
+                f"triad_requirement[{req['id']}] invalid provenance {pr!r}; expected one of {sorted(VALID_PROVENANCES)}"
+            )
+        prov_clean = pr.strip()
+
+    out = {
         "schema": TRIAD_REQUIREMENT_SCHEMA,
         "id": req["id"].strip(),
         "statement": req["statement"].strip(),
@@ -95,44 +179,159 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
         "target_object": req["target_object"].strip(),
         "verification_method": vm,
         "owner_tool": owner,
-        "criterion": {
-            "metric": crit["metric"].strip(),
-            "op": crit["op"],
-            "limit": float(limit),
-            "unit": crit["unit"].strip(),
-        },
+        "criterion": crit_out,
         "depends_on": [d.strip() for d in deps],
         "analysis_status": a_st,
         "experimental_status": e_st,
     }
+    if prov_clean is not None:
+        out["provenance"] = prov_clean
+    return out
 
 
-def _unit_scale_for_charter_metric(metric: str, unit: str) -> tuple[str, float]:
-    """Map canonical triad_requirement (metric, unit) -> (EngCert integer metric key, scale)."""
-    u = unit.strip()
+def assert_no_unconfirmed_requirement_provenance(charter: dict[str, Any]) -> None:
+    """X2: Fail closed in `audit`/`verify` if any requirement carries `provenance == 'agent_assumption'`."""
+    for idx, raw in enumerate(charter.get("triadRequirements", [])):
+        if isinstance(raw, dict) and raw.get("provenance") is not None:
+            pr = str(raw["provenance"]).strip()
+            if pr not in VALID_PROVENANCES or pr == "agent_assumption":
+                raise ValueError(
+                    f"Requirement '{raw.get('id', idx)}' carries unconfirmed provenance={pr!r}; "
+                    "explicit engineer confirmation ('confirmed_engineer') is required before EngCert audit/verify."
+                )
+    for idx, raw in enumerate(charter.get("requirements", [])):
+        if isinstance(raw, dict) and raw.get("provenance") is not None:
+            pr = str(raw["provenance"]).strip()
+            if pr not in VALID_PROVENANCES or pr == "agent_assumption":
+                raise ValueError(
+                    f"Charter requirement '{raw.get('reqId', idx)}' carries unconfirmed provenance={pr!r}; "
+                    "explicit engineer confirmation ('confirmed_engineer') is required before EngCert audit/verify."
+                )
+
+
+def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tuple[str, Fraction]:
+    """X3: Strictly map `(metric, unit, value)` -> `(EngCert integer key, exact Fraction)` with dimensional checking!
+
+    NEVER falls back to scale=1.0 for incompatible units (e.g. `kg` on `g_work_min_um` raises ValueError!).
+    """
     m = metric.strip()
-    if m in ("temp_max_K", "max_temp_K", "max_temp_mK") and u == "K":
-        return "max_temp_mK", 1000.0
-    if m in ("temp_min_K", "min_temp_K", "min_temp_mK") and u == "K":
-        return "min_temp_mK", 1000.0
-    if m in ("heat_abs_W", "heat_abs_mW") and u == "W":
-        return "heat_abs_mW", 1000.0
-    if m in ("max_disp_mm", "max_disp_um") and u == "mm":
-        return "max_disp_um", 1000.0
-    if m in ("max_mises_MPa", "max_mises_kPa") and u == "MPa":
-        return "max_mises_kPa", 1000.0
-    if m in ("mode_1_Hz", "mode_1_mHz") and u == "Hz":
-        return "mode_1_mHz", 1000.0
-    if m in ("g_work_min_mm", "g_work_min_um") and u == "mm":
-        return "g_work_min_um", 1000.0
-    return m, 1.0
+    u = unit.strip()
+    if u not in CANONICAL_UNITS:
+        raise ValueError(f"Non-canonical unit {u!r} for metric {m!r}")
+    v = _to_exact_frac(value, field=f"criterion({m})")
+
+    # 1. Working clearance & length/displacement -> micrometers (`um`)
+    if m in ("g_work_min_um", "g_work_min_mm", "g_work_min_m", "working_clearance"):
+        scales = {"um": Fraction(1), "mm": Fraction(1000), "m": Fraction(1_000_000)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for clearance metric {m!r}; expected one of {sorted(scales)}")
+        return "g_work_min_um", v * scales[u]
+
+    if m in ("max_disp_um", "max_disp_mm", "max_disp_m", "disp_max", "displacement_max"):
+        scales = {"um": Fraction(1), "mm": Fraction(1000), "m": Fraction(1_000_000)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for displacement metric {m!r}; expected one of {sorted(scales)}")
+        return "max_disp_um", v * scales[u]
+
+    # 2. Temperature -> millikelvin (`mK`)
+    if m in ("temp_max_K", "max_temp_K", "max_temp_mK", "temp_max", "temperature_max"):
+        if u == "K":
+            return "max_temp_mK", v * 1000
+        if u == "degC":
+            return "max_temp_mK", (v + Fraction(27315, 100)) * 1000
+        raise ValueError(f"Incompatible unit {u!r} for temperature metric {m!r}; expected 'K' or 'degC'")
+
+    if m in ("temp_min_K", "min_temp_K", "min_temp_mK", "temp_min", "temperature_min"):
+        if u == "K":
+            return "min_temp_mK", v * 1000
+        if u == "degC":
+            return "min_temp_mK", (v + Fraction(27315, 100)) * 1000
+        raise ValueError(f"Incompatible unit {u!r} for temperature metric {m!r}; expected 'K' or 'degC'")
+
+    # 3. Heat / power -> milliwatts (`mW`)
+    if m in ("heat_abs_W", "heat_abs_mW", "heat_net_W", "heat_net_mW") or m.startswith("heat_set_abs_") or m.startswith("heat_flow"):
+        scales = {"mW": Fraction(1), "W": Fraction(1000)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for heat/power metric {m!r}; expected one of {sorted(scales)}")
+        if m in ("heat_abs_W", "heat_abs_mW"):
+            return "heat_abs_mW", v * scales[u]
+        if m in ("heat_net_W", "heat_net_mW", "heat_flow_net"):
+            return "heat_net_mW", v * scales[u]
+        return m, v * scales[u]
+
+    # 4. Stress / pressure -> kilopascals (`kPa`)
+    if m in ("max_mises_MPa", "max_mises_kPa", "max_mises_Pa", "mises_max", "stress_mises_max"):
+        scales = {"Pa": Fraction(1, 1000), "kPa": Fraction(1), "MPa": Fraction(1000)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for stress metric {m!r}; expected one of {sorted(scales)}")
+        return "max_mises_kPa", v * scales[u]
+
+    # 5. Force / reaction -> millinewtons (`mN`)
+    if m.startswith("reaction_"):
+        scales = {"mN": Fraction(1), "N": Fraction(1000)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for force metric {m!r}; expected one of {sorted(scales)}")
+        target = m[:-2] + "_mN" if m.endswith("_N") else (m if m.endswith("_mN") else m + "_mN")
+        return target, v * scales[u]
+
+    # 6. Frequency -> millihertz (`mHz`)
+    if m in ("mode_1_Hz", "mode_1_mHz", "mode_1", "modal_freq_1"):
+        scales = {"mHz": Fraction(1), "Hz": Fraction(1000)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for frequency metric {m!r}; expected one of {sorted(scales)}")
+        return "mode_1_mHz", v * scales[u]
+
+    # 7. Mass -> grams (`g`)
+    if m in ("mesh_mass_g", "mesh_mass_kg", "total_mass", "total_mass_kg", "mass_g", "mass_kg"):
+        scales = {"g": Fraction(1), "kg": Fraction(1000)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for mass metric {m!r}; expected one of {sorted(scales)}")
+        return "mesh_mass_g", v * scales[u]
+
+    # 8. Buckling / dimensionless -> milli-ratio
+    if m in ("buckling_sf_milli", "min_signed_buckling_sf_milli", "buckling_factor_1", "gci_fine_ratio"):
+        if u != "dimensionless":
+            raise ValueError(f"Incompatible unit {u!r} for dimensionless metric {m!r}; expected 'dimensionless'")
+        target = "buckling_sf_milli" if m == "buckling_factor_1" else m
+        return target, v * 1000
+
+    raise ValueError(
+        f"Unrecognized metric/unit pair ({m!r}, {u!r}); register explicit dimensional conversion before use."
+    )
+
+
+def _export_charter_metric_to_canonical(metric: str, value_int: int, *, abs_tol_int: int = 0) -> tuple[str, float, str, float | None]:
+    """X4: Map EngCert integer Charter metric -> `(exported_metric, float_value, §9.2 canonical unit, abs_tol_in_unit)`.
+
+    NEVER emits `"raw"` or `"permille"`! Raises `ValueError` for unrepresentable metrics.
+    """
+    m = metric.strip()
+    if m in ("max_temp_mK", "min_temp_mK"):
+        return m, float(Fraction(value_int, 1000)), "K", (float(Fraction(abs_tol_int, 1000)) if abs_tol_int > 0 else None)
+    if m in ("g_work_min_um", "max_disp_um"):
+        return m, float(value_int), "um", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m in ("heat_abs_mW", "heat_net_mW") or (m.startswith("heat_set_abs_") and m.endswith("_mW")):
+        return m, float(value_int), "mW", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m.startswith("reaction_") and m.endswith("_mN"):
+        return m, float(value_int), "mN", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m == "max_mises_kPa":
+        return m, float(value_int), "kPa", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m == "mode_1_mHz":
+        return m, float(value_int), "mHz", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m == "mesh_mass_g":
+        return m, float(value_int), "g", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m in ("buckling_sf_milli", "min_signed_buckling_sf_milli"):
+        return m, float(Fraction(value_int, 1000)), "dimensionless", (float(Fraction(abs_tol_int, 1000)) if abs_tol_int > 0 else None)
+    raise ValueError(
+        f"Unrepresentable Charter metric {m!r} for triad_requirement.v1 export (no canonical §9.2 physical unit; 'raw' is forbidden)."
+    )
 
 
 def validate_triad_charter_alignment(
     triad_reqs: list[dict[str, Any]],
     charter_reqs: list[dict[str, Any]],
 ) -> None:
-    """P0-8 (Pass-2 hardened): Fail closed if any `triadRequirement` contradicts Lean Charter on mode, metric, op, tolerance, or exact bound!"""
+    """P0-8 + X3: Fail closed if any `triadRequirement` contradicts Lean Charter on mode, metric, unit, op, tolerance, or exact bound!"""
     ch_by_id = {str(r["reqId"]): r for r in charter_reqs}
     for treq in triad_reqs:
         tid = treq["id"]
@@ -146,8 +345,7 @@ def validate_triad_charter_alignment(
             )
         crit = treq["criterion"]
         op = crit["op"]
-        m_key, scale = _unit_scale_for_charter_metric(crit["metric"], crit["unit"])
-        scaled = float(crit["limit"]) * scale
+        m_key, scaled_frac = _convert_criterion_to_charter_frac(crit["metric"], crit["unit"], crit["limit"])
         rtype = creq["type"]
 
         if rtype == "workingClearance":
@@ -156,9 +354,9 @@ def validate_triad_charter_alignment(
                     f"Semantic mismatch for '{tid}': triadRequirement metric={m_key!r} "
                     "!= Charter workingClearance ('g_work_min_um')"
                 )
-            if op != ">=" or not math.isclose(scaled, float(int(creq["gReqUm"])), rel_tol=0.0, abs_tol=1e-9):
+            if op != ">=" or scaled_frac != Fraction(int(creq["gReqUm"])):
                 raise ValueError(
-                    f"Semantic mismatch for '{tid}': triadRequirement ({op} {scaled} um) "
+                    f"Semantic mismatch for '{tid}': triadRequirement ({op} {float(scaled_frac)} um) "
                     f"!= Charter workingClearance (>= {creq['gReqUm']} um)"
                 )
         elif rtype in ("runUpperBound", "runLowerBound", "intervalUpperBound", "intervalLowerBound", "runParity"):
@@ -169,33 +367,33 @@ def validate_triad_charter_alignment(
                     f"!= Charter metric={ch_metric!r}"
                 )
             if rtype == "runUpperBound":
-                if op != "<=" or not math.isclose(scaled, float(int(creq["maxVal"])), rel_tol=0.0, abs_tol=1e-9):
+                if op != "<=" or scaled_frac != Fraction(int(creq["maxVal"])):
                     raise ValueError(
-                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {scaled}) "
+                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {float(scaled_frac)}) "
                         f"!= Charter runUpperBound (<= {creq['maxVal']})"
                     )
             elif rtype == "runLowerBound":
-                if op != ">=" or not math.isclose(scaled, float(int(creq["minVal"])), rel_tol=0.0, abs_tol=1e-9):
+                if op != ">=" or scaled_frac != Fraction(int(creq["minVal"])):
                     raise ValueError(
-                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {scaled}) "
+                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {float(scaled_frac)}) "
                         f"!= Charter runLowerBound (>= {creq['minVal']})"
                     )
             elif rtype == "intervalUpperBound":
-                if op != "<=" or not math.isclose(scaled, float(int(creq["limit"])), rel_tol=0.0, abs_tol=1e-9):
+                if op != "<=" or scaled_frac != Fraction(int(creq["limit"])):
                     raise ValueError(
-                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {scaled}) "
+                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {float(scaled_frac)}) "
                         f"!= Charter intervalUpperBound (<= {creq['limit']})"
                     )
             elif rtype == "intervalLowerBound":
-                if op != ">=" or not math.isclose(scaled, float(int(creq["limit"])), rel_tol=0.0, abs_tol=1e-9):
+                if op != ">=" or scaled_frac != Fraction(int(creq["limit"])):
                     raise ValueError(
-                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {scaled}) "
+                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {float(scaled_frac)}) "
                         f"!= Charter intervalLowerBound (>= {creq['limit']})"
                     )
             elif rtype == "runParity":
-                if op not in ("==", "within") or not math.isclose(scaled, float(int(creq["target"])), rel_tol=0.0, abs_tol=1e-9):
+                if op not in ("==", "within") or scaled_frac != Fraction(int(creq["target"])):
                     raise ValueError(
-                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {scaled}) "
+                        f"Semantic mismatch for '{tid}': triadRequirement ({op} {float(scaled_frac)}) "
                         f"!= Charter runParity (target={creq['target']})"
                     )
                 if op == "==" and (int(creq.get("absTol", 0)) != 0 or int(creq.get("relTolPermille", 0)) != 0):
@@ -210,75 +408,91 @@ def map_triad_requirement_to_charter_req(
     *,
     binding: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Convert a validated `triad_requirement.v1` + explicit binding into a Lean Charter requirement."""
+    """Convert a validated `triad_requirement.v1` + explicit binding into a Lean Charter requirement (X3 conservative rounding)."""
     b = binding or {}
     rid = treq["id"]
     mode = treq["mode"]
     crit = treq["criterion"]
     op = crit["op"]
-    m_key, scale = _unit_scale_for_charter_metric(crit["metric"], crit["unit"])
-    scaled_limit = float(crit["limit"]) * scale
+    m_key, scaled_frac = _convert_criterion_to_charter_frac(crit["metric"], crit["unit"], crit["limit"])
+
+    def _upper_int(f: Fraction, strict: bool) -> int:
+        return (math.ceil(f) - 1) if strict else math.floor(f)
+
+    def _lower_int(f: Fraction, strict: bool) -> int:
+        return (math.floor(f) + 1) if strict else math.ceil(f)
+
+    extra_prov = {"provenance": treq["provenance"]} if "provenance" in treq else {}
 
     if b.get("clearanceId"):
-        if op != ">=":
+        if op not in (">=", ">"):
             raise ValueError(
-                f"workingClearance mapping for '{rid}' requires criterion.op == '>=', got {op!r}"
+                f"workingClearance mapping for '{rid}' requires criterion.op in ('>=', '>'), got {op!r}"
+            )
+        if m_key != "g_work_min_um":
+            raise ValueError(
+                f"workingClearance mapping for '{rid}' requires clearance length metric, got {m_key!r}"
             )
         return {
             "reqId": rid,
             "type": "workingClearance",
             "mode": mode,
             "clearanceId": str(b["clearanceId"]),
-            "gReqUm": int(round(scaled_limit)),
+            "gReqUm": _lower_int(scaled_frac, op == ">"),
             "allowedUncertaintyKinds": list(b.get("allowedUncertaintyKinds") or ["gci_bound", "interval_bound"]),
             "dependsOn": list(treq["depends_on"]),
+            **extra_prov,
         }
 
     if b.get("runId"):
         run_id = str(b["runId"])
         if b.get("interval"):
             kinds = list(b.get("allowedUncertaintyKinds") or ["gci_bound", "interval_bound"])
-            if op == "<=":
+            if op in ("<=", "<"):
                 return {
                     "reqId": rid,
                     "type": "intervalUpperBound",
                     "mode": mode,
                     "runId": run_id,
                     "metric": m_key,
-                    "limit": int(math.floor(scaled_limit)),
+                    "limit": _upper_int(scaled_frac, op == "<"),
                     "allowedUncertaintyKinds": kinds,
                     "dependsOn": list(treq["depends_on"]),
+                    **extra_prov,
                 }
-            if op == ">=":
+            if op in (">=", ">"):
                 return {
                     "reqId": rid,
                     "type": "intervalLowerBound",
                     "mode": mode,
                     "runId": run_id,
                     "metric": m_key,
-                    "limit": int(math.ceil(scaled_limit)),
+                    "limit": _lower_int(scaled_frac, op == ">"),
                     "allowedUncertaintyKinds": kinds,
                     "dependsOn": list(treq["depends_on"]),
+                    **extra_prov,
                 }
-        if op == "<=":
+        if op in ("<=", "<"):
             return {
                 "reqId": rid,
                 "type": "runUpperBound",
                 "mode": mode,
                 "runId": run_id,
                 "metric": m_key,
-                "maxVal": int(math.floor(scaled_limit)),
+                "maxVal": _upper_int(scaled_frac, op == "<"),
                 "dependsOn": list(treq["depends_on"]),
+                **extra_prov,
             }
-        if op == ">=":
+        if op in (">=", ">"):
             return {
                 "reqId": rid,
                 "type": "runLowerBound",
                 "mode": mode,
                 "runId": run_id,
                 "metric": m_key,
-                "minVal": int(math.ceil(scaled_limit)),
+                "minVal": _lower_int(scaled_frac, op == ">"),
                 "dependsOn": list(treq["depends_on"]),
+                **extra_prov,
             }
         if op == "==":
             return {
@@ -287,38 +501,47 @@ def map_triad_requirement_to_charter_req(
                 "mode": mode,
                 "runId": run_id,
                 "metric": m_key,
-                "target": int(round(scaled_limit)),
+                "target": int(round(float(scaled_frac))),
                 "absTol": int(b.get("absTol", 0)),
                 "relTolPermille": int(b.get("relTolPermille", 0)),
                 "dependsOn": list(treq["depends_on"]),
+                **extra_prov,
             }
         if op == "within":
+            abs_tol = int(b.get("absTol", 0))
+            if "abs_tol" in crit and "absTol" not in b:
+                _, at_frac = _convert_criterion_to_charter_frac(crit["metric"], crit["unit"], crit["abs_tol"])
+                abs_tol = math.floor(at_frac)
+            rel_tol = int(b.get("relTolPermille", 0))
+            if "rel_tol" in crit and "relTolPermille" not in b:
+                rel_tol = math.floor(_to_exact_frac(crit["rel_tol"], field="rel_tol") * 1000)
             return {
                 "reqId": rid,
                 "type": "runParity",
                 "mode": mode,
                 "runId": run_id,
                 "metric": m_key,
-                "target": int(round(scaled_limit)),
-                "absTol": int(b.get("absTol", 0)),
-                "relTolPermille": int(b.get("relTolPermille", 10)),
+                "target": int(round(float(scaled_frac))),
+                "absTol": abs_tol,
+                "relTolPermille": rel_tol,
                 "dependsOn": list(treq["depends_on"]),
+                **extra_prov,
             }
 
     if b.get("artifactId"):
         art_id = str(b["artifactId"])
-        if op == "<=":
+        if op in ("<=", "<"):
             lo = int(b.get("minVal", -10**9))
-            hi = int(math.floor(scaled_limit))
-        elif op == ">=":
-            lo = int(math.ceil(scaled_limit))
+            hi = _upper_int(scaled_frac, op == "<")
+        elif op in (">=", ">"):
+            lo = _lower_int(scaled_frac, op == ">")
             hi = int(b.get("maxVal", 10**9))
         elif op == "==":
-            lo = hi = int(round(scaled_limit))
+            lo = hi = int(round(float(scaled_frac)))
         else:
             tol = int(b.get("absTol", 0))
-            lo = int(round(scaled_limit)) - tol
-            hi = int(round(scaled_limit)) + tol
+            lo = int(round(float(scaled_frac))) - tol
+            hi = int(round(float(scaled_frac))) + tol
         return {
             "reqId": rid,
             "type": "artifactBound",
@@ -328,6 +551,7 @@ def map_triad_requirement_to_charter_req(
             "minVal": lo,
             "maxVal": hi,
             "dependsOn": list(treq["depends_on"]),
+            **extra_prov,
         }
 
     if b.get("checkId") and b.get("expectedScope"):
@@ -413,7 +637,11 @@ def export_charter_to_triad_requirements(
 
         if rid in existing_by_id:
             entry = dict(existing_by_id[rid])
-            entry["analysis_status"] = a_status
+            # X2: Never promote an `agent_assumption` requirement to PROVED on export!
+            if entry.get("provenance") == "agent_assumption" and a_status == "PROVED":
+                entry["analysis_status"] = "INCONCLUSIVE"
+            else:
+                entry["analysis_status"] = a_status
             out.append(entry)
             continue
 
@@ -430,25 +658,6 @@ def export_charter_to_triad_requirements(
         else:
             owner = "femis"
 
-        metric = str(req.get("metric") or req.get("qoiKey") or rtype)
-        op = "<="
-        limit = 0.0
-        unit = "raw"
-        if rtype == "runUpperBound" or rtype == "cadUpperBound":
-            op, limit = "<=", float(req["maxVal"])
-        elif rtype == "runLowerBound" or rtype == "cadLowerBound":
-            op, limit = ">=", float(req["minVal"])
-        elif rtype == "intervalUpperBound":
-            op, limit = "<=", float(req["limit"])
-        elif rtype == "intervalLowerBound":
-            op, limit = ">=", float(req["limit"])
-        elif rtype == "workingClearance":
-            metric, op, limit, unit = "g_work_min_um", ">=", float(req["gReqUm"]), "um"
-        elif rtype == "runParity":
-            op, limit = "within", float(req["target"])
-        elif rtype == "gciConverged":
-            op, limit, unit = "<=", float(req["maxGciPermille"]), "permille"
-
         exp_status = str(req.get("experimentalStatus") or "NOT_REQUIRED").strip().upper()
         if exp_status not in VALID_EXPERIMENTAL_STATUSES:
             raise ValueError(
@@ -456,23 +665,75 @@ def export_charter_to_triad_requirements(
                 f"allowed: {sorted(VALID_EXPERIMENTAL_STATUSES)}"
             )
 
-        out.append(
-            {
-                "schema": TRIAD_REQUIREMENT_SCHEMA,
-                "id": rid,
-                "statement": str(req.get("statement") or f"{rtype} on {metric} ({mode})"),
-                "source_ref": str(req.get("sourceRef") or "charter.json"),
-                "mode": mode,
-                "load_spec": str(req.get("loadSpec") or mode),
-                "target_object": str(req.get("runId") or req.get("clearanceId") or req.get("packageId") or req.get("checkId") or charter.get("projectName", "")),
-                "verification_method": str(req.get("verificationMethod") or ("inspection" if owner == "mechdfx" else "analysis")),
-                "owner_tool": owner,
-                "criterion": {"metric": metric, "op": op, "limit": limit, "unit": unit},
-                "depends_on": list(req.get("dependsOn") or []),
-                "analysis_status": a_status,
-                "experimental_status": exp_status,
+        raw_metric = str(req.get("metric") or req.get("qoiKey") or "")
+        crit_obj: dict[str, Any]
+        if rtype in ("runUpperBound", "cadUpperBound"):
+            em, lim, unit, _ = _export_charter_metric_to_canonical(raw_metric, int(req["maxVal"]))
+            crit_obj = {"metric": em, "op": "<=", "limit": lim, "unit": unit}
+        elif rtype in ("runLowerBound", "cadLowerBound"):
+            em, lim, unit, _ = _export_charter_metric_to_canonical(raw_metric, int(req["minVal"]))
+            crit_obj = {"metric": em, "op": ">=", "limit": lim, "unit": unit}
+        elif rtype == "intervalUpperBound":
+            em, lim, unit, _ = _export_charter_metric_to_canonical(raw_metric, int(req["limit"]))
+            crit_obj = {"metric": em, "op": "<=", "limit": lim, "unit": unit}
+        elif rtype == "intervalLowerBound":
+            em, lim, unit, _ = _export_charter_metric_to_canonical(raw_metric, int(req["limit"]))
+            crit_obj = {"metric": em, "op": ">=", "limit": lim, "unit": unit}
+        elif rtype == "workingClearance":
+            crit_obj = {"metric": "g_work_min_um", "op": ">=", "limit": float(int(req["gReqUm"])), "unit": "um"}
+        elif rtype == "runParity":
+            abs_t = int(req.get("absTol", 0))
+            rel_t = int(req.get("relTolPermille", 0))
+            em, lim, unit, abs_tol_u = _export_charter_metric_to_canonical(raw_metric, int(req["target"]), abs_tol_int=abs_t)
+            if abs_t == 0 and rel_t == 0:
+                crit_obj = {"metric": em, "op": "==", "limit": lim, "unit": unit}
+            else:
+                crit_obj = {"metric": em, "op": "within", "limit": lim, "unit": unit}
+                if abs_tol_u is not None:
+                    crit_obj["abs_tol"] = abs_tol_u
+                if rel_t > 0:
+                    crit_obj["rel_tol"] = float(Fraction(rel_t, 1000))
+        elif rtype == "gciConverged":
+            crit_obj = {
+                "metric": "gci_fine_ratio",
+                "op": "<=",
+                "limit": float(Fraction(int(req["maxGciPermille"]), 1000)),
+                "unit": "dimensionless",
             }
-        )
+        else:
+            raise ValueError(
+                f"Requirement '{rid}' of type {rtype!r} cannot be losslessly represented as a numeric "
+                "triad_requirement.v1 criterion without an explicit triadRequirements entry."
+            )
+
+        req_prov = req.get("provenance")
+        if req_prov is not None:
+            pr_clean = str(req_prov).strip()
+            if pr_clean not in VALID_PROVENANCES:
+                raise ValueError(f"Invalid provenance {req_prov!r} on requirement {rid!r}")
+            if pr_clean == "agent_assumption" and a_status == "PROVED":
+                a_status = "INCONCLUSIVE"
+        else:
+            pr_clean = None
+
+        entry_out: dict[str, Any] = {
+            "schema": TRIAD_REQUIREMENT_SCHEMA,
+            "id": rid,
+            "statement": str(req.get("statement") or f"{rtype} on {crit_obj['metric']} ({mode})"),
+            "source_ref": str(req.get("sourceRef") or "charter.json"),
+            "mode": mode,
+            "load_spec": str(req.get("loadSpec") or mode),
+            "target_object": str(req.get("runId") or req.get("clearanceId") or req.get("packageId") or req.get("checkId") or charter.get("projectName", "")),
+            "verification_method": str(req.get("verificationMethod") or ("inspection" if owner == "mechdfx" else "analysis")),
+            "owner_tool": owner,
+            "criterion": crit_obj,
+            "depends_on": list(req.get("dependsOn") or []),
+            "analysis_status": a_status,
+            "experimental_status": exp_status,
+        }
+        if pr_clean is not None:
+            entry_out["provenance"] = pr_clean
+        out.append(validate_triad_requirement(entry_out))
 
     for tid, entry in existing_by_id.items():
         if tid not in seen:

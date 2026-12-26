@@ -212,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--charter", required=True, help="Path to frozen charter.json.")
     p_ver.add_argument("--evidence", required=True, help="Path to raw evidence JSON or `--out-evidence` bundle.")
     p_ver.add_argument("--expected-charter-sha256", default=None, help="Optional CI lock: fail if charter SHA-256 differs.")
-    p_ver.add_argument("--expected-evidence-sha256", default=None, help="Optional CI lock: fail if canonical evidence SHA-256 differs.")
+    p_ver.add_argument("--expected-evidence-sha256", default=None, help="CI lock (mandatory for raw unbundled evidence unless --allow-unpinned-raw is set).")
+    p_ver.add_argument("--allow-unpinned-raw", action="store_true", help="Explicit opt-in for local debug runs of raw unbundled evidence without --expected-evidence-sha256.")
     p_ver.add_argument("--out-cert", default=None)
     p_ver.add_argument("--lean-timeout", type=int, default=120)
     p_ver.add_argument("--json", action="store_true")
@@ -299,6 +300,12 @@ def main(argv: list[str] | None = None) -> int:
                     f"!= computed {actual_ev_sha}."
                 )
         else:
+            # R3: Raw unbundled evidence MUST be pinned via --expected-evidence-sha256 unless --allow-unpinned-raw is explicitly passed!
+            if not args.expected_evidence_sha256 and not args.allow_unpinned_raw:
+                raise ValueError(
+                    "Raw unbundled evidence requires --expected-evidence-sha256 <64-hex> "
+                    "(or pass --allow-unpinned-raw explicitly for local debug runs)."
+                )
             evidence = ev_raw
             actual_ev_sha = canonical_evidence_sha256(evidence)
         if args.expected_evidence_sha256 and actual_ev_sha.lower() != args.expected_evidence_sha256.strip().lower():
@@ -323,8 +330,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "impact":
         cpath = Path(args.charter).resolve()
         charter = load_strict_json(cpath)
-        manifest = load_strict_json(Path(args.manifest).resolve()) if args.manifest else None
-        result = compute_invalidation_impact(charter, list(args.changed), manifest=manifest)
+        mpath = Path(args.manifest).resolve() if args.manifest else None
+        manifest = load_strict_json(mpath) if mpath is not None else None
+        result = compute_invalidation_impact(
+            charter,
+            list(args.changed),
+            manifest=manifest,
+            manifest_dir=(mpath.parent if mpath is not None else None),
+        )
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:

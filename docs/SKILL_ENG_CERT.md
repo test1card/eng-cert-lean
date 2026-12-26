@@ -86,7 +86,7 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
   --out-evidence evidence_bundle.json \
   --json
 
-# Re-verify an extracted evidence bundle directly against a frozen charter (optionally pin evidence hash):
+# Re-verify an extracted evidence bundle directly against a frozen charter (raw unbundled JSON requires --expected-evidence-sha256, or explicit --allow-unpinned-raw for local debug):
 "$ENGCERT_ROOT/bin/eng-cert" verify --charter charter.json --evidence evidence_bundle.json --expected-evidence-sha256 <64-hex> --json
 
 # Selective invalidation before re-running expensive solvers (fail-closed on unknown facets):

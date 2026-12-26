@@ -155,7 +155,7 @@ def _bom_row_qty_valid(b: dict[str, Any]) -> bool:
         return b["qty"] > 0
     if qk == "asRequired":
         ar_j = b.get("arJustification", "")
-        has_non_blank = isinstance(ar_j, str) and bool(ar_j.strip())
+        has_non_blank = isinstance(ar_j, str) and bool(ar_j.strip().strip("\ufeff").strip())
         return b["qty"] == 0 and (has_non_blank or b["massEachMg"] > 0)
     return False
 
@@ -244,11 +244,17 @@ def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
         and c["envelopeValid"] is True
         and f["envelopeValid"] is True
         and f["femQualified"] is True
+        and (
+            not str(c.get("revision") or "").strip()
+            or not str(f.get("revision") or "").strip()
+            or str(c.get("revision")).strip() == str(f.get("revision")).strip()
+        )
         and c["dgMfgUm"] >= 0
         and c["dgAsmUm"] >= 0
         and f["dgThermalUm"] >= 0
         and f["dgMechUm"] >= 0
         and f["uNumUm"] >= 0
+        and (_norm_uk(f["uncertaintyKind"]) != "gciBound" or f["uNumUm"] > 0)
         and all(p != "agentAssumption" for p in provs)
     )
 
@@ -400,12 +406,35 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
             checked = list(ec.get("checkedItems", []))
             st = ec["status"]
             st_ok = st in ("pass", "qualified") or (st == "warn" and bool(req.get("allowWarn", False)))
+            bound_rkd_id = str(req.get("boundRkdPackageId") or "").strip()
+            ssot_ok = True
+            if ec["scope"] == "ssot_bom":
+                if bound_rkd_id:
+                    rkd_b = _lookup_by_id(rkds, "packageId", bound_rkd_id)
+                    if rkd_b is None:
+                        ssot_ok = False
+                    else:
+                        ec_rev = str(ec.get("revision") or "").strip()
+                        rkd_rev = str(rkd_b.get("revision") or "").strip()
+                        ssot_ok = (ec["inputSha256"] == rkd_b["packageSha256"]) and (
+                            not ec_rev or not rkd_rev or ec_rev == rkd_rev
+                        )
+                elif len(rkds) == 1:
+                    rkd_b = rkds[0]
+                    ec_rev = str(ec.get("revision") or "").strip()
+                    rkd_rev = str(rkd_b.get("revision") or "").strip()
+                    ssot_ok = (ec["inputSha256"] == rkd_b["packageSha256"]) and (
+                        not ec_rev or not rkd_rev or ec_rev == rkd_rev
+                    )
+                elif len(rkds) > 1:
+                    ssot_ok = False
             if (
                 mode_ok
                 and ec.get("hasAgentAssumption") is False
                 and all(s in allowed_skipped for s in skipped)
                 and all((it in checked and it not in skipped) for it in req_items)
                 and st_ok
+                and ssot_ok
             ):
                 return "proved"
     return "refuted"

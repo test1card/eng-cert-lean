@@ -113,6 +113,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "packageId": f"rkd_{seed}",
         "packageSha256": _hex64(f"psha_{seed}"),
         "embeddedCadStepSha": cad_hash,
+        "revision": "Rev 1",
         "declaredTotalMassMg": 1_255_000,
         "sourceDigests": [
             {"artifactKey": "cad_step", "expectedSha256": cad_hash, "actualSha256": cad_hash},
@@ -151,7 +152,7 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "toolVersion": "0.5.0",
         "scope": "ssot_bom",
         "revision": "Rev 1",
-        "inputSha256": _hex64(f"in_{seed}"),
+        "inputSha256": rkd_pkg["packageSha256"],
         "reportSha256": _hex64(f"rep_{seed}"),
         "cadHash": cad_hash,
         "modesChecked": ["mode_rkd"],
