@@ -143,11 +143,10 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
             crit_out["rel_tol"] = float(rel_tol)
     else:
         for tol_k in ("abs_tol", "rel_tol"):
-            if crit.get(tol_k) is not None:
-                tf = _to_exact_frac(crit[tol_k], field=f"triad_requirement[{req['id']}].criterion.{tol_k}")
-                if tf < 0:
-                    raise ValueError(f"triad_requirement[{req['id']}] negative {tol_k} forbidden")
-                crit_out[tol_k] = float(crit[tol_k])
+            if tol_k in crit and crit.get(tol_k) is not None:
+                raise ValueError(
+                    f"triad_requirement[{req['id']}] {tol_k} is only allowed when criterion.op == 'within' (got {op!r})"
+                )
 
     deps = req.get("depends_on", [])
     if not isinstance(deps, list) or not all(isinstance(d, str) and d.strip() for d in deps):

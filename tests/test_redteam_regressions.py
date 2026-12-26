@@ -1763,6 +1763,10 @@ def test_rt31_astra_final_signoff_e1_to_e7_x1_to_x5_r1_to_r3(tmp_path):
         )
     )
     assert t_x4["verification_method"] == "inspection+analysis"
+    with pytest.raises(ValueError, match="only allowed when criterion.op == 'within'"):
+        validate_triad_requirement(
+            dict(ch_wc["triadRequirements"][0], criterion={"metric": "g_work_min_um", "op": ">=", "limit": 1000.0, "unit": "um", "abs_tol": 5.0})
+        )
     exp_x4 = export_charter_to_triad_requirements(
         {
             "projectName": "X4",
