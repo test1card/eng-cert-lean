@@ -86,7 +86,9 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
   --out-evidence evidence_bundle.json \
   --json
 
-# Re-verify an extracted evidence bundle directly against a frozen charter (raw unbundled JSON requires --expected-evidence-sha256, or explicit --allow-unpinned-raw for local debug):
+# Re-verify an extracted evidence bundle directly against a frozen charter (raw unbundled JSON requires --expected-evidence-sha256, or explicit --allow-unpinned-raw for local debug).
+# Upgrade note (<= v4.2 -> v4.3): STEP cache schema is now `v4.3` and MetricValue carries exact `[value, hiVal]` & `*_milli_mm3` bounds —
+# re-extract pre-v4.3 evidence packages from source files via `audit --out-evidence` and pin the new `evidence_sha256` before calling `verify`:
 "$ENGCERT_ROOT/bin/eng-cert" verify --charter charter.json --evidence evidence_bundle.json --expected-evidence-sha256 <64-hex> --json
 
 # Selective invalidation before re-running expensive solvers (fail-closed on unknown facets):
@@ -106,7 +108,7 @@ Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as
 - `runUnitSystem` (covers NO mode): `{"reqId", "type": "runUnitSystem", "mode", "runId", "expectedUnits": "SI_m_kg_s"|"MM_N_tonne_s"|"MM_N_kg_ms"}`
 - `runParity` (covers `.physics`): `{"reqId", "type": "runParity", "mode", "runId", "metric", "target", "absTol", "relTolPermille"}`
 - `runLowerBound` / `runUpperBound` (covers `.physics`): `{"reqId", "type", "mode", "runId", "metric", "minVal"|"maxVal"}`
-- `submodelMassParity` (covers `.physics`): `{"reqId", "type": "submodelMassParity", "mode", "runId", "parts": [{"partName": "*"|"<STEP Label>", "densityKgM3": 7850}], "tolPermille": 15}`
+- `submodelMassParity` (covers `.physics`): `{"reqId", "type": "submodelMassParity", "mode", "runId", "parts": [{"partName": "*"|"<STEP Label>", "densityKgM3": 7850}], "tolPermille": 15}` (resolves exact `[lo, hi]` `part_vol_milli_mm3:<part>` / `total_volume_milli_mm3` first, cross-checked against `part_vol_mm3` / `total_volume_mm3`, verifying all 4 extreme endpoint combinations)
 - `crossSolver` (covers `.physics`): `{"reqId", "type": "crossSolver", "mode", "runA", "runB", "metric", "absTol", "relTolPermille"}`
 - `gciConverged` (covers `.physics`): `{"reqId", "type": "gciConverged", "mode", "studyId", "targetRunId", "qoiKey", "formalOrderMilli", "maxGciPermille", "allowMarginal": false}`
 - `intervalUpperBound` / `intervalLowerBound` (covers `.physics`, 3-valued `PROVED | INDETERMINATE | REFUTED`):

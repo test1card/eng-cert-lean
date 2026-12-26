@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardened OpenCASCADE STEP geometry extractor powered by isolated `freecadcmd` (v4.1).
+"""Hardened OpenCASCADE STEP geometry extractor powered by isolated `freecadcmd` (v4.3).
 
 Closes all Red-Team STEP TCB findings:
   - Isolates `FREECAD_USER_HOME` / `XDG_*` in a fresh temp dir.
@@ -527,7 +527,7 @@ def extract_step_evidence(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Hardened OpenCASCADE STEP geometry extractor (v4.1).")
+    parser = argparse.ArgumentParser(description="Hardened OpenCASCADE STEP geometry extractor (v4.3).")
     parser.add_argument("step_file", help="Path to .step / .stp file.")
     parser.add_argument("--vol-tol", type=float, default=1e-3, help="Collision volume threshold in mm^3.")
     parser.add_argument("--contact-tol", type=float, default=0.20, help="Strict contact gap threshold in mm.")

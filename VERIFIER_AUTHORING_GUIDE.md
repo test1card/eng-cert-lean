@@ -50,7 +50,8 @@ Every hole found during our v3.1 Red-Team audit violated one of these four laws:
 ### Law 4: Exact Live Coupling (No Shadowing, No Ghost Modes)
 - `allDistinctList` on `reqId`, `runId`, `studyId`, `packageId`, `artifactId`, and metric keys prevents duplicate-key shadowing.
 - Static CAD bounds (`cadLowerBound` / `cadUpperBound`) return `coveredMode = none` and **cannot** satisfy `Charter.requiredModes`.
-- Multi-material `submodelMassParity` resolves live OCCT part volumes (`part_vol_mm3:<partName>` or `*` → `cad.totalVolumeMm3`) against frozen Charter densities `ρ_i`, catching thin/wrong STEP swaps even if a mesh manifest were forged.
+- Multi-material `submodelMassParity` resolves live OCCT part volumes with exact `[lo, hi]` milli-mm³ enclosures (`part_vol_milli_mm3:<partName>` / `total_volume_milli_mm3` first, cross-checked against `part_vol_mm3:<partName>` / `total_volume_mm3`, with `cad.totalVolumeMm3` used only as legacy fallback when neither key is present in `cad.measurements`) against frozen Charter densities `ρ_i` across all 4 conservative endpoint combinations, catching thin/wrong STEP swaps even if a mesh manifest were forged.
+- **Upgrade note (`≤ v4.2 → v4.3 / Triad 1.0`):** STEP cache schema bumped to `engcert.step_evidence.v4.3` (invalidating old `v4.1` caches) and `MetricValue` now carries exact `[value, hiVal]` enclosures plus `*_milli_mm3` volume bounds. Before running `eng-cert verify`, re-extract any pre-`v4.3` saved `evidence.json` from the original source artifacts via `eng-cert audit --out-evidence ...` and pin the new `evidence_sha256`.
 
 ---
 
