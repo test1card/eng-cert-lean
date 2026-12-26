@@ -1652,16 +1652,42 @@ def audit_project(
         cache_dir=cache_dir,
     )
 
-    cad_metrics_map: dict[str, int] = {
-        str(k): int(v) for k, v in step_report.get("occt_metrics", {}).items()
-    }
+    # W1 + W2: Populate exact `[lo, hi]` integer enclosures for ALL OCCT CAD metrics & submodel part volumes!
+    cad_bounds_map: dict[str, tuple[int, int]] = {}
+    raw_occt_bounds = step_report.get("occt_metric_bounds")
+    if isinstance(raw_occt_bounds, dict) and raw_occt_bounds:
+        for k, pair in raw_occt_bounds.items():
+            cad_bounds_map[str(k)] = (int(pair[0]), int(pair[1]))
+    else:
+        for k, v in step_report.get("occt_metrics", {}).items():
+            iv = int(v)
+            cad_bounds_map[str(k)] = (iv, iv)
+
     part_vols = step_report.get("part_volumes_mm3", {})
+    part_vol_mm3_bounds = step_report.get("part_volumes_mm3_bounds") or {}
+    part_vol_milli_bounds = step_report.get("part_volumes_milli_mm3_bounds") or {}
     for req in charter["requirements"]:
         if req.get("type") == "submodelMassParity":
             for pm in req.get("parts", []):
                 pname = str(pm["partName"])
-                if pname != "*" and pname in part_vols:
-                    cad_metrics_map[f"part_vol_mm3:{pname}"] = int(round(float(part_vols[pname])))
+                if pname == "*":
+                    continue
+                if pname in part_vol_mm3_bounds:
+                    lo_v, hi_v = part_vol_mm3_bounds[pname]
+                    cad_bounds_map[f"part_vol_mm3:{pname}"] = (int(lo_v), int(hi_v))
+                elif pname in part_vols:
+                    iv = int(round(float(part_vols[pname])))
+                    cad_bounds_map[f"part_vol_mm3:{pname}"] = (iv, iv)
+                if pname in part_vol_milli_bounds:
+                    lo_m, hi_m = part_vol_milli_bounds[pname]
+                    cad_bounds_map[f"part_vol_milli_mm3:{pname}"] = (int(lo_m), int(hi_m))
+
+    cad_measurements_list: list[dict[str, Any]] = []
+    for k, (lo_i, hi_i) in sorted(cad_bounds_map.items()):
+        if lo_i != hi_i:
+            cad_measurements_list.append({"key": k, "value": lo_i, "hiVal": hi_i})
+        else:
+            cad_measurements_list.append({"key": k, "value": lo_i})
 
     raw_collisions = step_report.get("collisions", [])
     cad_evidence = {
@@ -1682,10 +1708,7 @@ def audit_project(
         ],
         "detachedParts": [str(x) for x in step_report["detached_part_names"]],
         "totalVolumeMm3": int(round(float(step_report["total_volume_mm3"]))),
-        "measurements": [
-            {"key": str(k), "value": int(v)}
-            for k, v in sorted(cad_metrics_map.items())
-        ],
+        "measurements": cad_measurements_list,
     }
 
     runs, run_prov = [], []

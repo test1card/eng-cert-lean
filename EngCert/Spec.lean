@@ -347,21 +347,44 @@ def CheckStatusAllowed (allowWarn : Bool) (st : CheckStatus) : Prop :=
 instance (aw : Bool) (st : CheckStatus) : Decidable (CheckStatusAllowed aw st) := by
   cases st <;> (unfold CheckStatusAllowed; infer_instance)
 
+private def hasMetricKey (ms : List MetricValue) (k : String) : Bool :=
+  (ms.find? (fun m => m.key == k)).isSome
+
+/-- W2: Resolve exact conservative `[lo, hi]` volume bounds in milli-mm^3 for a named part or `"*"`.
+    Fails closed (`none`) if any present volume measurement has inverted bounds (`lo > hi`) or
+    if `milli_mm3` and `mm3` bounds disagree! -/
+private def resolveSingleVolMilli (cad : CadEvidence) (partName : String) : Option (Nat × Nat) :=
+  let milliKey := if partName == "*" then "total_volume_milli_mm3" else "part_vol_milli_mm3:" ++ partName
+  let mm3Key   := if partName == "*" then "total_volume_mm3"       else "part_vol_mm3:" ++ partName
+  let hasMilli := hasMetricKey cad.measurements milliKey
+  let hasMm3   := hasMetricKey cad.measurements mm3Key
+  let milliOpt := lookupMetricBounds cad.measurements milliKey
+  let mm3Opt   := lookupMetricBounds cad.measurements mm3Key
+  if (hasMilli && milliOpt.isNone) || (hasMm3 && mm3Opt.isNone) then none
+  else
+    match milliOpt, mm3Opt with
+    | some (mLo, mHi), some (vLo, vHi) =>
+        if mLo ≥ 0 && vLo ≥ 0 && vLo * 1000 ≤ mLo && mHi ≤ vHi * 1000 then
+          some (mLo.toNat, mHi.toNat)
+        else none
+    | some (mLo, mHi), none =>
+        if mLo ≥ 0 then some (mLo.toNat, mHi.toNat) else none
+    | none, some (vLo, vHi) =>
+        if vLo ≥ 0 then some ((vLo * 1000).toNat, (vHi * 1000).toNat) else none
+    | none, none =>
+        if partName == "*" then some (cad.totalVolumeMm3 * 1000, cad.totalVolumeMm3 * 1000)
+        else none
+
 def resolvePartVolumes (cad : CadEvidence) : List PartMaterial → Option (List MaterialVolume)
   | [] => some []
   | pm :: rest =>
       match resolvePartVolumes cad rest with
       | none => none
       | some tail =>
-          if pm.partName == "*" then
-            some ({ partName := "*", volumeMm3 := cad.totalVolumeMm3, densityKgM3 := pm.densityKgM3 } :: tail)
-          else
-            match lookupMetric cad.measurements ("part_vol_mm3:" ++ pm.partName) with
-            | some v =>
-                if v ≥ 0 then
-                  some ({ partName := pm.partName, volumeMm3 := v.toNat, densityKgM3 := pm.densityKgM3 } :: tail)
-                else none
-            | none => none
+          match resolveSingleVolMilli cad pm.partName with
+          | some (vLo, vHi) =>
+              some ({ partName := pm.partName, volumeMilliMm3Lo := vLo, volumeMilliMm3Hi := vHi, densityKgM3 := pm.densityKgM3 } :: tail)
+          | none => none
 
 /-- Non-overlapping part-material domain invariant (no duplicate parts, positive densities, no `*` + named mix). -/
 def SubmodelDomainValid (parts : List PartMaterial) : Prop :=
@@ -450,9 +473,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           r.mode = mode ∧
           match lookupMetricBounds r.metrics "mesh_mass_g" with
           | none          => False
-          | some (lo, hi) =>
-              multiMaterialMassParity lo resolved tol ∧
-              multiMaterialMassParity hi resolved tol
+          | some (lo, hi) => multiMaterialMassParityBounds lo hi resolved tol
       | _, _ => False
   | .crossSolver _ mode runA runB metric absTol relTol =>
       runA ≠ runB ∧
@@ -756,11 +777,11 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
       s!"[REQ/{id}] runUnitSystem({runId} == {expectedUnits.label}, mode={mode}): {found}"
   | .submodelMassParity id mode runId parts tol =>
       let expStr := match resolvePartVolumes p.cad parts with
-        | none => "missing_step_part_volume"
-        | some res => s!"expected_ug={totalMassMicroG res}"
+        | none => "missing_or_invalid_step_part_volume"
+        | some res => s!"expected_ng=[{totalMassNanoGLo res},{totalMassNanoGHi res}]"
       let found := match lookupRun p.runs runId with
         | none => "run_missing"
-        | some r => s!"mode={r.mode}, mesh_mass_g={lookupMetric r.metrics "mesh_mass_g"}, {expStr}"
+        | some r => s!"mode={r.mode}, mesh_mass_g={fmtMetricBounds r.metrics "mesh_mass_g"}, {expStr}"
       s!"[REQ/{id}] submodelMassParity({runId} ±{tol}‰, mode={mode}): {found}"
   | .crossSolver id mode runA runB metric absTol relTol =>
       let sA := match lookupRun p.runs runA with

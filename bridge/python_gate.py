@@ -94,6 +94,36 @@ def _lookup_metric_bounds(ms: list[dict[str, Any]], key: str) -> tuple[int, int]
     return None
 
 
+def _has_metric_key(ms: list[dict[str, Any]], key: str) -> bool:
+    return any(m["key"] == key for m in ms)
+
+
+def _resolve_single_vol_milli(cad: dict[str, Any], part_name: str) -> tuple[int, int] | None:
+    ms = cad.get("measurements", [])
+    milli_key = "total_volume_milli_mm3" if part_name == "*" else f"part_vol_milli_mm3:{part_name}"
+    mm3_key = "total_volume_mm3" if part_name == "*" else f"part_vol_mm3:{part_name}"
+    has_milli = _has_metric_key(ms, milli_key)
+    has_mm3 = _has_metric_key(ms, mm3_key)
+    milli_b = _lookup_metric_bounds(ms, milli_key)
+    mm3_b = _lookup_metric_bounds(ms, mm3_key)
+    if (has_milli and milli_b is None) or (has_mm3 and mm3_b is None):
+        return None
+    if milli_b is not None and mm3_b is not None:
+        m_lo, m_hi = milli_b
+        v_lo, v_hi = mm3_b
+        if m_lo >= 0 and v_lo >= 0 and v_lo * 1000 <= m_lo and m_hi <= v_hi * 1000:
+            return (m_lo, m_hi)
+        return None
+    if milli_b is not None:
+        return milli_b if milli_b[0] >= 0 else None
+    if mm3_b is not None:
+        return (mm3_b[0] * 1000, mm3_b[1] * 1000) if mm3_b[0] >= 0 else None
+    if part_name == "*":
+        tv = int(cad["totalVolumeMm3"])
+        return (tv * 1000, tv * 1000) if tv >= 0 else None
+    return None
+
+
 def _lookup_interval(ims: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
     for m in ims:
         if m["metric"] == key:
@@ -324,25 +354,27 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
         r = _lookup_by_id(runs, "runId", req["runId"])
         if dom_ok and r and r["mode"] == req["mode"]:
             b = _lookup_metric_bounds(r["metrics"], "mesh_mass_g")
-            exp_ug = 0
+            exp_lo = 0
+            exp_hi = 0
             vols_ok = True
             for pm in parts:
-                pname = pm["partName"]
-                if pname == "*":
-                    pvol = int(cad["totalVolumeMm3"])
-                else:
-                    pv = _lookup_metric(cad.get("measurements", []), f"part_vol_mm3:{pname}")
-                    if pv is None or pv < 0:
-                        vols_ok = False
-                        break
-                    pvol = pv
-                exp_ug += pvol * int(pm["densityKgM3"])
+                vb = _resolve_single_vol_milli(cad, pm["partName"])
+                if vb is None or vb[0] > vb[1]:
+                    vols_ok = False
+                    break
+                dens = int(pm["densityKgM3"])
+                exp_lo += vb[0] * dens
+                exp_hi += vb[1] * dens
             if (
                 vols_ok
                 and b is not None
-                and exp_ug > 0
-                and rel_within_permille(b[0] * 1_000_000, exp_ug, req["tolPermille"])
-                and rel_within_permille(b[1] * 1_000_000, exp_ug, req["tolPermille"])
+                and exp_lo > 0
+                and exp_lo <= exp_hi
+                and all(
+                    rel_within_permille(mg * 1_000_000_000, exp_ng, req["tolPermille"])
+                    for mg in b
+                    for exp_ng in (exp_lo, exp_hi)
+                )
             ):
                 return "proved"
     elif t == "crossSolver":

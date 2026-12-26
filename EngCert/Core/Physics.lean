@@ -40,25 +40,38 @@ structure PartMaterial where
   densityKgM3 : Nat
   deriving Repr, DecidableEq
 
-/-- Resolved homogeneous volume component in a multi-material STEP submodel (volume in mm^3, density in kg/m^3). -/
+/-- Resolved homogeneous volume component in a multi-material STEP submodel
+    with exact conservative integer bounds in milli-mm^3 (`0.001 mm^3`, `volumeMilliMm3Lo ≤ volumeMilliMm3Hi`). -/
 structure MaterialVolume where
-  partName    : String
-  volumeMm3   : Nat
-  densityKgM3 : Nat
+  partName         : String
+  volumeMilliMm3Lo : Nat
+  volumeMilliMm3Hi : Nat := volumeMilliMm3Lo
+  densityKgM3      : Nat
   deriving Repr, DecidableEq
 
-/-- Exact integer total mass in micro-grams: 1 mm^3 * 1 kg/m^3 = 1e-9 m^3 * 1e3 g/m^3 = 1e-6 g = 1 ug. -/
-def totalMassMicroG (parts : List MaterialVolume) : Nat :=
-  parts.foldl (fun acc mv => acc + mv.volumeMm3 * mv.densityKgM3) 0
+/-- Exact lower/upper total mass in nano-grams:
+    1 milli-mm^3 * 1 kg/m^3 = 1e-12 m^3 * 1e3 g/m^3 = 1e-9 g = 1 ng. -/
+def totalMassNanoGLo (parts : List MaterialVolume) : Nat :=
+  parts.foldl (fun acc mv => acc + mv.volumeMilliMm3Lo * mv.densityKgM3) 0
 
-/-- Multi-material submodel mass parity: solver `meshMassG` vs `∑ V_i * rho_i` within `tolPermille`. -/
-def multiMaterialMassParity (meshMassG : Int) (parts : List MaterialVolume) (tolPermille : Nat) : Prop :=
-  let expectedMicroG : Nat := totalMassMicroG parts
-  expectedMicroG > 0 ∧
-  relWithinPermille (meshMassG * 1000000) (Int.ofNat expectedMicroG) tolPermille
+def totalMassNanoGHi (parts : List MaterialVolume) : Nat :=
+  parts.foldl (fun acc mv => acc + mv.volumeMilliMm3Hi * mv.densityKgM3) 0
 
-instance (m : Int) (ps : List MaterialVolume) (tol : Nat) : Decidable (multiMaterialMassParity m ps tol) := by
-  unfold multiMaterialMassParity; infer_instance
+/-- Multi-material submodel mass parity across ALL 4 conservative extreme combinations
+    `[meshLoG, meshHiG] × [totalMassNanoGLo, totalMassNanoGHi]` within `tolPermille` (W2). -/
+def multiMaterialMassParityBounds (meshLoG meshHiG : Int) (parts : List MaterialVolume) (tolPermille : Nat) : Prop :=
+  let expLo : Nat := totalMassNanoGLo parts
+  let expHi : Nat := totalMassNanoGHi parts
+  (∀ mv ∈ parts, mv.volumeMilliMm3Lo ≤ mv.volumeMilliMm3Hi) ∧
+  expLo > 0 ∧ expLo ≤ expHi ∧
+  relWithinPermille (meshLoG * 1000000000) (Int.ofNat expLo) tolPermille ∧
+  relWithinPermille (meshLoG * 1000000000) (Int.ofNat expHi) tolPermille ∧
+  relWithinPermille (meshHiG * 1000000000) (Int.ofNat expLo) tolPermille ∧
+  relWithinPermille (meshHiG * 1000000000) (Int.ofNat expHi) tolPermille
+
+instance (mlo mhi : Int) (ps : List MaterialVolume) (tol : Nat) :
+    Decidable (multiMaterialMassParityBounds mlo mhi ps tol) := by
+  unfold multiMaterialMassParityBounds; infer_instance
 
 /-- GCI status emitted by Celik order-of-accuracy solver (`FEMis/scripts/gci.py`). -/
 inductive GciStatus where

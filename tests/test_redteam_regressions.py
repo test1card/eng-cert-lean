@@ -2912,3 +2912,134 @@ def test_rt36_astra_round6_v1_to_v5(tmp_path: Path) -> None:
             if mechdfx_tc is not None:
                 for row in rows:
                     assert mechdfx_tc.validate_triad_requirement_doc(row)["status"] == expected_mech[row["id"]]
+
+
+def test_rt37_astra_round7_w1_w2_cad_exact_bounds(tmp_path: Path) -> None:
+    """Astra Round 7 regressions:
+    - W1: Exact `[lo, hi]` bounds for OCCT CAD metrics (`bbox_x_um`, `total_volume_mm3`, `min_solid_volume_mm3`)
+          plus bumped STEP cache schema (`v4.3`): 5.0004x5x5.016 mm MUST REFUTE `<= 5000 um` and `<= 125 mm^3`
+          (while exact 5x5x5 mm PROVES `<= 5000 um`).
+    - W2: Exact milli-mm^3 volume bounds (`part_vol_milli_mm3`, `total_volume_milli_mm3`) + 4-corner parity in
+          Lean `multiMaterialMassParityBounds` and Python `python_gate`: 5.0004x5x5.016 mm (125.410032 mm^3, 3.27‰ > 1‰)
+          MUST REFUTE `submodelMassParity` for both named part AND `"*"`; explicit `[125,126]`, `[126,126]`, and
+          inverted `[125,124]` MUST ALL REFUTE identically in Lean and Python!
+    """
+    import copy
+    import os
+    import shutil
+    from bridge.python_gate import check_package_outcome
+    from engcert.pipeline import audit_project, sha256_file, verify_package
+    from engcert.step_extractor import SCHEMA_VERSION, extract_step_evidence
+
+    assert SCHEMA_VERSION == "engcert.step_evidence.v4.3"
+    freecad = shutil.which("freecadcmd") or shutil.which("FreeCADCmd")
+    assert freecad, "freecadcmd is required for live OCCT STEP regression test"
+
+    def _make_box_step(name: str, dx: float, dy: float, dz: float) -> Path:
+        step_out = tmp_path / f"{name}.step"
+        maker = tmp_path / f"mk_{name}.py"
+        maker.write_text(
+            f"import Part\nPart.makeBox({dx!r}, {dy!r}, {dz!r}).exportStep({str(step_out)!r})\n",
+            encoding="utf-8",
+        )
+        iso = tmp_path / f"fc_{name}"
+        iso.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, FREECAD_USER_HOME=str(iso), XDG_CONFIG_HOME=str(iso), XDG_DATA_HOME=str(iso), XDG_CACHE_HOME=str(iso))
+        proc = subprocess.run([freecad, str(maker)], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0 and step_out.is_file(), proc.stderr
+        return step_out
+
+    def _make_1g_run(sub: Path, step_sha: str) -> tuple[Path, Path]:
+        sub.mkdir(parents=True, exist_ok=True)
+        inp = sub / "t.inp"
+        inp.write_text("*HEADING\nMass proof\n", encoding="utf-8")
+        (sub / "t.sta").write_text("SUMMARY OF JOB INFORMATION\n  STEP INC ATT ITRS TOT STEP INC\n", encoding="utf-8")
+        (sub / "t.log").write_text(" Job finished\n", encoding="utf-8")
+        dat = sub / "t.dat"
+        dat.write_text(" T O T A L   E F F E C T I V E   M A S S\n  0.001 0.001 0.001 0 0 0\n", encoding="utf-8")
+        mesh = sub / "mesh.json"
+        mesh.write_text(
+            json.dumps({"inp_sha256": sha256_file(inp), "dat_sha256": sha256_file(dat), "step_sha256": step_sha}),
+            encoding="utf-8",
+        )
+        return dat, mesh
+
+    def _run_case(tag: str, step_p: Path, reqs: list[dict], dat: Path, mesh: Path) -> tuple[dict, dict, dict, dict]:
+        ch_d = {
+            "projectName": f"W_{tag}",
+            "requiredModes": [{"name": "m", "kind": "physics"}],
+            "allowedDetachedParts": [],
+            "allowedCollisions": [],
+            "requirements": reqs,
+        }
+        cp = tmp_path / f"ch_{tag}.json"
+        cp.write_text(json.dumps(ch_d), encoding="utf-8")
+        mp = tmp_path / f"mf_{tag}.json"
+        mp.write_text(
+            json.dumps(
+                {
+                    "revision": "R",
+                    "geometry": {"stepPath": str(step_p)},
+                    "runs": [{"runId": "r", "mode": "m", "unitSystem": "SI-m", "path": str(dat), "meshManifestPath": str(mesh)}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        ep = tmp_path / f"ev_{tag}.json"
+        rep_a = audit_project(cp, mp, out_evidence=ep, cache_dir=tmp_path / "cache")
+        pkg = json.loads(ep.read_text(encoding="utf-8"))["evidence"]
+        rep_v = verify_package(ch_d, pkg, charter_sha256=sha256_file(cp))
+        py_out = check_package_outcome(ch_d, pkg)[0]
+        assert rep_a["outcome"] == rep_v["outcome"] == py_out, (tag, rep_a["outcome"], rep_v["outcome"], py_out)
+        return rep_a, rep_v, ch_d, pkg
+
+    # Exact cube 5x5x5 mm (control)
+    step_5 = _make_box_step("box5", 5.0, 5.0, 5.0)
+    info_5 = extract_step_evidence(step_5, cache_dir=tmp_path / "cache")
+    part_5 = next(iter(info_5["part_volumes_mm3"]))
+    dat_5, mesh_5 = _make_1g_run(tmp_path / "run5", info_5["sha256"])
+
+    # Slightly oversized box 5.0004 x 5 x 5.016 mm (5000.4 um, 125.410032 mm^3, 3.27 permille mass error vs 1 g)
+    step_over = _make_box_step("box_over", 5.0004, 5.0, 5.016)
+    info_over = extract_step_evidence(step_over, cache_dir=tmp_path / "cache")
+    part_over = next(iter(info_over["part_volumes_mm3"]))
+    dat_over, mesh_over = _make_1g_run(tmp_path / "run_over", info_over["sha256"])
+
+    phys_ok = {"reqId": "P", "type": "runUpperBound", "mode": "m", "runId": "r", "metric": "mesh_mass_g", "maxVal": 1}
+
+    # --- W1: CAD upper/lower bounds with exact `[lo, hi]` ---
+    assert _run_case("w1_5_x", step_5, [phys_ok, {"reqId": "C", "type": "cadUpperBound", "metric": "bbox_x_um", "maxVal": 5000}], dat_5, mesh_5)[0]["outcome"] == "PROVED"
+    assert _run_case("w1_over_x_fail", step_over, [phys_ok, {"reqId": "C", "type": "cadUpperBound", "metric": "bbox_x_um", "maxVal": 5000}], dat_over, mesh_over)[0]["outcome"] == "REFUTED"
+    assert _run_case("w1_over_x_ge", step_over, [phys_ok, {"reqId": "C", "type": "cadLowerBound", "metric": "bbox_x_um", "minVal": 5000}], dat_over, mesh_over)[0]["outcome"] == "PROVED"
+    assert _run_case("w1_over_x_le5001", step_over, [phys_ok, {"reqId": "C", "type": "cadUpperBound", "metric": "bbox_x_um", "maxVal": 5001}], dat_over, mesh_over)[0]["outcome"] == "PROVED"
+    assert _run_case("w1_over_vol", step_over, [phys_ok, {"reqId": "C", "type": "cadUpperBound", "metric": "total_volume_mm3", "maxVal": 125}], dat_over, mesh_over)[0]["outcome"] == "REFUTED"
+    assert _run_case("w1_over_minvol", step_over, [phys_ok, {"reqId": "C", "type": "cadUpperBound", "metric": "min_solid_volume_mm3", "maxVal": 125}], dat_over, mesh_over)[0]["outcome"] == "REFUTED"
+    assert _run_case("w1_over_vol126", step_over, [phys_ok, {"reqId": "C", "type": "cadUpperBound", "metric": "total_volume_mm3", "maxVal": 126}], dat_over, mesh_over)[0]["outcome"] == "PROVED"
+
+    # --- W2: submodelMassParity on named part AND `"*"` + explicit/inverted volume bounds ---
+    mass_5_named = [{"reqId": "M", "type": "submodelMassParity", "mode": "m", "runId": "r", "parts": [{"partName": part_5, "densityKgM3": 8000}], "tolPermille": 1}]
+    mass_5_star = [{"reqId": "M", "type": "submodelMassParity", "mode": "m", "runId": "r", "parts": [{"partName": "*", "densityKgM3": 8000}], "tolPermille": 1}]
+    assert _run_case("w2_5_named", step_5, mass_5_named, dat_5, mesh_5)[0]["outcome"] == "PROVED"
+    assert _run_case("w2_5_star", step_5, mass_5_star, dat_5, mesh_5)[0]["outcome"] == "PROVED"
+
+    mass_over_named = [{"reqId": "M", "type": "submodelMassParity", "mode": "m", "runId": "r", "parts": [{"partName": part_over, "densityKgM3": 8000}], "tolPermille": 1}]
+    mass_over_star = [{"reqId": "M", "type": "submodelMassParity", "mode": "m", "runId": "r", "parts": [{"partName": "*", "densityKgM3": 8000}], "tolPermille": 1}]
+    rep_ov, _, ch_ov, pkg_ov = _run_case("w2_over_named", step_over, mass_over_named, dat_over, mesh_over)
+    assert rep_ov["outcome"] == "REFUTED"
+    assert _run_case("w2_over_star", step_over, mass_over_star, dat_over, mesh_over)[0]["outcome"] == "REFUTED"
+
+    # Explicit bounds tampering in verify (both WITH milli key and WITHOUT milli key!)
+    for drop_milli in (False, True):
+        for lo, hi, want in ((125, 126, "REFUTED"), (126, 126, "REFUTED"), (125, 124, "REFUTED")):
+            v = copy.deepcopy(pkg_ov)
+            if drop_milli:
+                v["cad"]["measurements"] = [m for m in v["cad"]["measurements"] if m["key"] != f"part_vol_milli_mm3:{part_over}"]
+            next(m for m in v["cad"]["measurements"] if m["key"] == f"part_vol_mm3:{part_over}").update(value=lo, hiVal=hi)
+            assert check_package_outcome(ch_ov, v)[0] == want
+            assert verify_package(ch_ov, v)["outcome"] == want
+        if drop_milli:
+            v_ok = copy.deepcopy(pkg_ov)
+            v_ok["cad"]["measurements"] = [m for m in v_ok["cad"]["measurements"] if m["key"] != f"part_vol_milli_mm3:{part_over}"]
+            next(m for m in v_ok["cad"]["measurements"] if m["key"] == f"part_vol_mm3:{part_over}").update(value=125, hiVal=125)
+            assert check_package_outcome(ch_ov, v_ok)[0] == "PROVED"
+            assert verify_package(ch_ov, v_ok)["outcome"] == "PROVED"

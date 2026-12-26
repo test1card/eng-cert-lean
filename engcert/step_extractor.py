@@ -22,9 +22,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "engcert.step_evidence.v4.1"
+SCHEMA_VERSION = "engcert.step_evidence.v4.3"
 
 _FREECAD_WORKER_CODE = r'''
+from decimal import Decimal
+from fractions import Fraction
 import json
 import math
 import sys
@@ -156,7 +158,19 @@ for idx, s in enumerate(solids):
     except Exception:
         vols.append(0.0)
 
-total_vol = float(sum(vols))
+def _scaled_int_bounds(val, scale_int):
+    f = Fraction(Decimal(str(float(val)))) * scale_int
+    return [math.floor(f), math.ceil(f)]
+
+
+def _diff_scaled_bounds(hi_v, lo_v, scale_int):
+    f = (Fraction(Decimal(str(float(hi_v)))) - Fraction(Decimal(str(float(lo_v))))) * scale_int
+    return [math.floor(f), math.ceil(f)]
+
+
+vol_fracs = [Fraction(Decimal(str(v))) for v in vols]
+total_vol_frac = sum(vol_fracs, Fraction(0))
+total_vol = float(total_vol_frac)
 if n > 0:
     xmin = min(float(b.XMin) for b in bbs)
     xmax = max(float(b.XMax) for b in bbs)
@@ -180,9 +194,21 @@ if n > 0:
         "min_solid_volume_mm3": int(round(min(vols))),
         "max_solid_volume_mm3": int(round(max(vols))),
     }
+    min_vf = min(vol_fracs)
+    max_vf = max(vol_fracs)
+    occt_metric_bounds = {
+        "bbox_x_um": _diff_scaled_bounds(xmax, xmin, 1000),
+        "bbox_y_um": _diff_scaled_bounds(ymax, ymin, 1000),
+        "bbox_z_um": _diff_scaled_bounds(zmax, zmin, 1000),
+        "total_volume_mm3": [math.floor(total_vol_frac), math.ceil(total_vol_frac)],
+        "total_volume_milli_mm3": [math.floor(total_vol_frac * 1000), math.ceil(total_vol_frac * 1000)],
+        "min_solid_volume_mm3": [math.floor(min_vf), math.ceil(min_vf)],
+        "max_solid_volume_mm3": [math.floor(max_vf), math.ceil(max_vf)],
+    }
 else:
     bbox = None
     occt_metrics = {}
+    occt_metric_bounds = {}
 
 dist_cache = {}
 collisions = []
@@ -330,7 +356,10 @@ result = {
     "total_volume_mm3": round(total_vol, 3),
     "bbox_mm": bbox,
     "occt_metrics": occt_metrics,
+    "occt_metric_bounds": occt_metric_bounds,
     "part_volumes_mm3": {part_names[i]: round(vols[i], 3) for i in range(n)},
+    "part_volumes_mm3_bounds": {part_names[i]: [math.floor(vol_fracs[i]), math.ceil(vol_fracs[i])] for i in range(n)},
+    "part_volumes_milli_mm3_bounds": {part_names[i]: [math.floor(vol_fracs[i] * 1000), math.ceil(vol_fracs[i] * 1000)] for i in range(n)},
     "static_collisions": len(collisions),
     "collisions": collisions,
     "connected_components": [len(c) for c in components],
