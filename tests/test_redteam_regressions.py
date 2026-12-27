@@ -4848,7 +4848,7 @@ def test_rt42_astra_triad11_round4_all(tmp_path: Path):
     fem_c2 = copy.deepcopy(base_fem_b)
     fem_c2["u_num_um"] = 2
     _, pkg_c2 = _run_case("r4_09_case2_r32_lt_r21", mf_d=mf_c2, fem_d=fem_c2, want="PROVED")
-    assert pkg_c2["gci"][0]["pUpperNum"] > 0 and pkg_c2["gci"][0]["r21PowHiNum"] > pkg_c2["gci"][0]["r21PowHiDen"]
+    assert pkg_c2["gci"][0]["pLowerNum"] > 0 and pkg_c2["gci"][0]["r21PowLoNum"] > pkg_c2["gci"][0]["r21PowLoDen"]
     pkg_c2_bad = copy.deepcopy(pkg_c2)
     pkg_c2_bad["gci"][0]["gciFineAbsUmCeil"] = 1
     pkg_c2_bad["workingClearances"][0]["fem"]["uNumUm"] = 1
@@ -4922,3 +4922,360 @@ def test_rt42_astra_triad11_round4_all(tmp_path: Path):
         assert py_res[0] == "REFUTED", (tag_d10, py_res)
         with pytest.raises((ValueError, TypeError)):
             verify_package(c10, p10)
+
+
+def test_rt43_astra_triad11_round5_all(tmp_path: Path):
+    """RT43: Direct end-to-end regressions for ALL Astra Round-5 items (`R5-01`, `R5-05..R5-09`, `R5-11`)."""
+    import copy
+    import shutil
+    from bridge.python_gate import check_package_outcome
+    from engcert.fem_extractor import _parse_ccx_inp_nsets, extract_solver_run
+    from engcert.pipeline import audit_project, sha256_file, verify_package
+
+    demo = ROOT / "examples" / "triad_cryo_shield_demo"
+    fem_dir = demo / "fem"
+    rev_b_step = demo / "cad" / "cryo_shield_rev_b.step"
+    rev_b_sha = sha256_file(rev_b_step)
+    fine_dat = fem_dir / "thermo_fine.dat"
+    med_dat = fem_dir / "thermo_med.dat"
+    coarse_dat = fem_dir / "thermo_coarse.dat"
+    fine_sha = sha256_file(fine_dat)
+    base_ch = json.loads((demo / "charter.json").read_text(encoding="utf-8"))
+
+    base_cad_b = {
+        "schema": "working_clearance_cad.v1",
+        "clearance_id": "shield_s1_to_vessel_radial",
+        "cad_sha256": rev_b_sha,
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
+        "g_cad_min_um": 2999,
+        "dg_mfg_um": 350,
+        "dg_asm_um": 250,
+        "measurement_source": "step_occt",
+        "provenance": {
+            "g_cad_min_um": "measured_cad",
+            "dg_mfg_um": "extracted_drawing",
+            "dg_asm_um": "confirmed_engineer",
+        },
+        "status": "PASS",
+        "triad_envelope": {
+            "schema": "triad_envelope.v1",
+            "tool": "mechdfx",
+            "tool_version": "0.6.0",
+            "check_type": "working_clearance_cad",
+            "revision": "Rev B",
+            "cad_sha256": rev_b_sha,
+            "input_sha256": rev_b_sha,
+            "modes_checked": ["cryo_4K_70K"],
+            "checked_items": ["g_cad_min_um", "dg_mfg_um", "dg_asm_um", "part_pair_binding"],
+            "skipped_checks": [],
+            "open_limitations": [],
+            "status": "PASS",
+        },
+    }
+    base_fem_b = {
+        "schema": "working_clearance_fem.v1",
+        "clearance_id": "shield_s1_to_vessel_radial",
+        "cad_sha256": rev_b_sha,
+        "solver_sha256": fine_sha,
+        "mode": "cryo_4K_70K",
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
+        "analysis_kind": "thermo_mechanical",
+        "dg_thermal_um": 485,
+        "dg_mech_um": 0,
+        "u_num_um": 3,
+        "uncertainty_kind": "gci_bound",
+        "unit_system": "SI-m",
+        "source_nsets": {
+            "nset_a": "SHIELD_OUTER",
+            "nset_b": "VESSEL_INNER",
+            "method": "directional",
+            "direction": "+x",
+        },
+        "provenance": {
+            "dg_thermal_um": "computed_solver",
+            "dg_mech_um": "computed_solver",
+            "u_num_um": "computed_solver",
+        },
+        "status": "QUALIFIED",
+        "triad_envelope": {
+            "schema": "triad_envelope.v1",
+            "tool": "femis",
+            "tool_version": "1.5.0",
+            "check_type": "working_clearance_fem",
+            "revision": "Rev B",
+            "cad_sha256": rev_b_sha,
+            "input_sha256": fine_sha,
+            "modes_checked": ["cryo_4K_70K"],
+            "checked_items": [
+                "clearance_penalties_nonnegative",
+                "uncertainty_kind_valid",
+                "hash_binding",
+                "part_pair_declared",
+                "provenance_non_agent_assumption",
+                "load_drift_not_contaminated",
+                "gci_positive_bound",
+                "analysis_kind_valid",
+                "vv_qualification_declared",
+            ],
+            "skipped_checks": [],
+            "open_limitations": [],
+            "status": "QUALIFIED",
+        },
+    }
+    base_mf_b = {
+        "revision": "Rev B",
+        "geometry": {"stepPath": str(rev_b_step)},
+        "runs": [
+            {
+                "runId": "thermo_fine",
+                "mode": "cryo_4K_70K",
+                "unitSystem": "SI_m_kg_s",
+                "path": str(fine_dat),
+                "meshManifestPath": str(fem_dir / "thermo_fine_mesh_manifest_rev_b.json"),
+            }
+        ],
+        "gciStudies": [
+            {
+                "studyId": "cryo_disp_gci",
+                "mode": "cryo_4K_70K",
+                "qoiKey": "clearance_closure_x_um:SHIELD_OUTER:VESSEL_INNER",
+                "unitSystem": "SI_m_kg_s",
+                "formalOrder": 2.0,
+                "hValuesMm": [1.0, 2.0, 4.0],
+                "finePath": str(fine_dat),
+                "medPath": str(med_dat),
+                "coarsePath": str(coarse_dat),
+                "meshManifestPath": str(fem_dir / "thermo_fine_mesh_manifest_rev_b.json"),
+                "medMeshManifestPath": str(fem_dir / "thermo_med_mesh_manifest_rev_b.json"),
+                "coarseMeshManifestPath": str(fem_dir / "thermo_coarse_mesh_manifest_rev_b.json"),
+            }
+        ],
+        "rkdPackages": [],
+        "artifacts": [],
+        "externalChecks": [],
+        "workingClearances": [],
+    }
+
+    def _run_case(
+        tag: str,
+        *,
+        ch_d: dict | None = None,
+        mf_d: dict | None = None,
+        cad_d: dict | None = None,
+        fem_d: dict | None = None,
+        want: str,
+    ) -> tuple[dict, dict]:
+        d = tmp_path / tag
+        d.mkdir(parents=True, exist_ok=True)
+        ch_u = copy.deepcopy(base_ch if ch_d is None else ch_d)
+        mf_u = copy.deepcopy(base_mf_b if mf_d is None else mf_d)
+        cad_u = copy.deepcopy(base_cad_b if cad_d is None else cad_d)
+        fem_u = copy.deepcopy(base_fem_b if fem_d is None else fem_d)
+        cp, cadp, femp, mp, ep = d / "c.json", d / "a.json", d / "b.json", d / "m.json", d / "ev.json"
+        cp.write_text(json.dumps(ch_u), encoding="utf-8")
+        cadp.write_text(json.dumps(cad_u), encoding="utf-8")
+        femp.write_text(json.dumps(fem_u), encoding="utf-8")
+        mf_u["workingClearances"] = [
+            {"clearanceId": "shield_s1_to_vessel_radial", "cadReportPath": str(cadp), "femReportPath": str(femp)}
+        ]
+        mp.write_text(json.dumps(mf_u), encoding="utf-8")
+        rep_a = audit_project(cp, mp, out_evidence=ep, cache_dir=tmp_path / "cache")
+        pkg = json.loads(ep.read_text(encoding="utf-8"))["evidence"]
+        rep_v = verify_package(ch_u, pkg, charter_sha256=sha256_file(cp))
+        py_out = check_package_outcome(ch_u, pkg)[0]
+        assert rep_a["outcome"] == rep_v["outcome"] == py_out == want, (
+            tag, rep_a["outcome"], rep_v["outcome"], py_out, rep_a["open_obligations"]
+        )
+        return rep_a, pkg
+
+    _, base_pkg = _run_case("r5_control", want="PROVED")
+
+    # --- R5-01 (E2): +502, TIP SET -> TIPSET, *INCLUDE,INPUT=ti ps.inc, and fail-closed on missing include / unresolved ref ---
+    med_inp_txt = med_dat.with_suffix(".inp").read_text(encoding="utf-8")
+    old_blk = "*NSET, NSET=VESSEL_INNER\n502, 507, 510, 515, 518\n"
+    grp_blk = "*NSET,NSET=TIPSET\n502, 507, 510, 515, 518\n"
+    for k_e2, new_blk in (
+        ("sign", "*NSET,NSET=VESSEL_INNER\n262, +502,+507,+510,+515,+518\n"),
+        ("innerSpace", grp_blk + "*NSET, NSET=VESSEL_INNER\n262, TIP SET\n"),
+        ("incSpace", "*NSET,NSET=VESSEL_INNER\n262\n*INCLUDE,INPUT=ti ps.inc\n"),
+        ("generated", "*N SET, N SET=VESSEL_INNER, GENE RATE\n262,262,1\n502,502,1\n507,507,1\n510,510,1\n515,515,1\n518,518,1\n"),
+    ):
+        e2d = tmp_path / f"r5_01_{k_e2}"
+        e2d.mkdir()
+        (e2d / "tips.inc").write_text(old_blk, encoding="utf-8")
+        ip = e2d / "run.inp"
+        ip.write_text(med_inp_txt.replace(old_blk, new_blk), encoding="utf-8")
+        assert _parse_ccx_inp_nsets(ip)["VESSEL_INNER"] == {262, 502, 507, 510, 515, 518}, k_e2
+
+    bad_ref_inp = tmp_path / "r5_01_bad_ref.inp"
+    bad_ref_inp.write_text("*NSET,NSET=VESSEL_INNER\n262, UNKNOWN_SET\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unresolved nested NSET"):
+        _parse_ccx_inp_nsets(bad_ref_inp)
+
+    bad_inc_inp = tmp_path / "r5_01_bad_inc.inp"
+    bad_inc_inp.write_text("*INCLUDE,INPUT=does_not_exist.inc\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        _parse_ccx_inp_nsets(bad_inc_inp)
+
+    # --- R5-05 (E1 e1_more & E5 e5_uniform): exact uniform check (no -2/+4 slack) & certified non-uniform lower-order bound ---
+    ch_1912 = copy.deepcopy(base_ch)
+    ch_1912["requirements"][-1]["gReqUm"] = 1912
+    ch_1912["triadRequirements"][0]["criterion"]["limit"] = 1912.0
+
+    # E1 more: h=[1, 2, 4.2], f=[484.3912, 479.4712, 457.1016], p=2, GCI=2.05 um -> honest u_num=3 INDETERMINATE; forged 2 -> REFUTED!
+    e1m_dir = tmp_path / "r5_05_e1_more"
+    e1m_dir.mkdir()
+    mf_e1m = copy.deepcopy(base_mf_b)
+    mf_e1m["gciStudies"][0]["hValuesMm"] = [1.0, 2.0, 4.2]
+    for prop, old_s, new_s in (("med", "1.531230E-04", "1.536187E-04"), ("coarse", "1.431958E-04", "1.450007E-04")):
+        src_p = Path(mf_e1m["gciStudies"][0][prop + "Path"])
+        dst_p = e1m_dir / f"{prop}.dat"
+        dst_p.write_text(src_p.read_text(encoding="utf-8").replace(old_s, new_s), encoding="utf-8")
+        for suf in (".sta", ".log", ".inp"):
+            shutil.copy(src_p.with_suffix(suf), dst_p.with_suffix(suf))
+        jm = json.loads(Path(mf_e1m["gciStudies"][0][prop + "MeshManifestPath"]).read_text(encoding="utf-8"))
+        jm["dat_sha256"] = sha256_file(dst_p)
+        jmp = e1m_dir / f"{prop}_mm.json"
+        jmp.write_text(json.dumps(jm), encoding="utf-8")
+        mf_e1m["gciStudies"][0][prop + "Path"] = str(dst_p)
+        mf_e1m["gciStudies"][0][prop + "MeshManifestPath"] = str(jmp)
+    _, pkg_e1m = _run_case("r5_05_e1_more_honest", ch_d=ch_1912, mf_d=mf_e1m, want="INDETERMINATE")
+    pkg_e1m_low = copy.deepcopy(pkg_e1m)
+    pkg_e1m_low["gci"][0]["gciFineAbsUmCeil"] = 2
+    pkg_e1m_low["workingClearances"][0]["fem"]["uNumUm"] = 2
+    assert verify_package(ch_1912, pkg_e1m_low)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_1912, pkg_e1m_low)[0] == "REFUTED"
+
+    # E5 uniform: h=[1, 2, 4], f=[484.3912, 479.7908, 461.9631], exact GCI = 2.00000001512... um -> ceil=3; forged 2 -> REFUTED!
+    e5u_dir = tmp_path / "r5_05_e5_uniform"
+    e5u_dir.mkdir()
+    mf_e5u = copy.deepcopy(base_mf_b)
+    for prop, old_s, new_s in (("med", "1.531230E-04", "1.539383E-04"), ("coarse", "1.431958E-04", "1.498622E-04")):
+        src_p = Path(mf_e5u["gciStudies"][0][prop + "Path"])
+        dst_p = e5u_dir / f"{prop}.dat"
+        dst_p.write_text(src_p.read_text(encoding="utf-8").replace(old_s, new_s), encoding="utf-8")
+        for suf in (".sta", ".log", ".inp"):
+            shutil.copy(src_p.with_suffix(suf), dst_p.with_suffix(suf))
+        jm = json.loads(Path(mf_e5u["gciStudies"][0][prop + "MeshManifestPath"]).read_text(encoding="utf-8"))
+        jm["dat_sha256"] = sha256_file(dst_p)
+        jmp = e5u_dir / f"{prop}_mm.json"
+        jmp.write_text(json.dumps(jm), encoding="utf-8")
+        mf_e5u["gciStudies"][0][prop + "Path"] = str(dst_p)
+        mf_e5u["gciStudies"][0][prop + "MeshManifestPath"] = str(jmp)
+    _, pkg_e5u = _run_case("r5_05_e5_uniform_honest", ch_d=ch_1912, mf_d=mf_e5u, want="INDETERMINATE")
+    pkg_e5u_low = copy.deepcopy(pkg_e5u)
+    pkg_e5u_low["gci"][0]["gciFineAbsUmCeil"] = 2
+    pkg_e5u_low["workingClearances"][0]["fem"]["uNumUm"] = 2
+    assert verify_package(ch_1912, pkg_e5u_low)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_1912, pkg_e5u_low)[0] == "REFUTED"
+
+    # --- R5-06 (E1 e1_less): h=[1, 2, 3.8], p=2.348, GCI=1.655 um -> u_num=2 INDETERMINATE; forged 1 + k/D=4/1 -> REFUTED! ---
+    ch_1913 = copy.deepcopy(base_ch)
+    ch_1913["requirements"][-1]["gReqUm"] = 1913
+    ch_1913["triadRequirements"][0]["criterion"]["limit"] = 1913.0
+    mf_e1l = copy.deepcopy(base_mf_b)
+    mf_e1l["gciStudies"][0]["hValuesMm"] = [1.0, 2.0, 3.8]
+    fem_e1l = copy.deepcopy(base_fem_b)
+    fem_e1l["u_num_um"] = 2
+    _, pkg_e1l = _run_case("r5_06_e1_less_honest", ch_d=ch_1913, mf_d=mf_e1l, fem_d=fem_e1l, want="INDETERMINATE")
+    pkg_e1l_low = copy.deepcopy(pkg_e1l)
+    pkg_e1l_low["gci"][0]["gciFineAbsUmCeil"] = 1
+    pkg_e1l_low["workingClearances"][0]["fem"]["uNumUm"] = 1
+    assert verify_package(ch_1913, pkg_e1l_low)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_1913, pkg_e1l_low)[0] == "REFUTED"
+    pkg_e1l_exact4 = copy.deepcopy(pkg_e1l_low)
+    pkg_e1l_exact4["gci"][0].update({
+        "pLowerNum": 4, "pLowerDen": 1,
+        "r21PowLoNum": 16, "r21PowLoDen": 1,
+        "r21PowHiNum": 16, "r21PowHiDen": 1,
+        "r32PowHiNum": 130321, "r32PowHiDen": 10000,
+    })
+    assert verify_package(ch_1913, pkg_e1l_exact4)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_1913, pkg_e1l_exact4)[0] == "REFUTED"
+
+    # --- R5-07 (E5 e5_permille_both): forging BOTH gciFinePermille=1 and gciFinePpm=1 against maxGciPermille=1 -> REFUTED! ---
+    ch_pm1 = copy.deepcopy(base_ch)
+    ch_pm1["requirements"][1]["maxGciPermille"] = 1
+    pkg_pm1 = copy.deepcopy(base_pkg)
+    pkg_pm1["gci"][0]["gciFinePermille"] = 1
+    pkg_pm1["gci"][0]["gciFinePpm"] = 1
+    assert verify_package(ch_pm1, pkg_pm1)["outcome"] == "REFUTED"
+    assert check_package_outcome(ch_pm1, pkg_pm1)[0] == "REFUTED"
+
+    # --- R5-08 (E3): MAPDL string literal *SET,NOTE,'PSTRES,ON' and mismatched LOAD STEP=99 -> False! ---
+    e3_dir = tmp_path / "r5_08_mapdl"
+    e3_dir.mkdir()
+    for tag_e3, solves_blk, ls_val, exp_pre in (
+        ("on", "PSTRES,ON\nSOLVE", 1, True),
+        ("message", "*SET,NOTE,'PSTRES,ON'\nSOLVE", 1, False),
+        ("wrongStep", "PSTRES,ON\nSOLVE", 99, False),
+        ("off2", "PSTRES,ON\nSOLVE\nPSTRES,OFF\nSOLVE", 2, False),
+    ):
+        op = e3_dir / f"{tag_e3}.out"
+        op.write_text(
+            "ANTYPE,STATIC\n" + solves_blk + f"\nLOAD STEP={ls_val} SUBSTEP=1 TIME={ls_val}.0\n"
+            "*GET RFX FROM FSUM ITEM=ITEM FX VALUE= 30.0\n"
+            "ANTYPE,BUCKLE\nBUCKLING ANALYSIS\n*GET BF1 FROM ACTI ITEM=SET FREQ VALUE= 6.5\nRUN COMPLETED\n",
+            encoding="utf-8",
+        )
+        pr = e3_dir / f"{tag_e3}_pr.json"
+        pr.write_text(json.dumps({"solver_sha256": sha256_file(op), "step_sha256": rev_b_sha}), encoding="utf-8")
+        rr, _ = extract_solver_run(
+            {"runId": f"r_{tag_e3}", "mode": "cryo_4K_70K", "unitSystem": "SI_m_kg_s", "path": str(op), "provenanceManifestPath": str(pr)},
+            base_dir=e3_dir,
+        )
+        assert rr["analysisKind"] == "buckling" and rr["hasPrestressedStaticStep"] is exp_pre, (tag_e3, rr)
+
+    # --- R5-09 (E8): Literal §8.2 ASCII NSET names with `*` and `?` pass without wildcard expansion! ---
+    ch_iv = copy.deepcopy(base_ch)
+    ch_iv["requirements"] = [r for r in ch_iv["requirements"] if r["type"] != "gciConverged"]
+    ch_iv["requirements"][-1].pop("gciStudyId", None)
+    mf_iv = copy.deepcopy(base_mf_b)
+    mf_iv["gciStudies"] = []
+    for tag_nset, nset_name in (("star", "SHIELD*OUTER"), ("question", "SHIELD?OUTER")):
+        sub = tmp_path / f"r5_09_{tag_nset}"
+        sub.mkdir()
+        d_ns = sub / "run.dat"
+        d_ns.write_text(fine_dat.read_text(encoding="utf-8").replace("SHIELD_OUTER", nset_name), encoding="utf-8")
+        d_ns.with_suffix(".inp").write_text(fine_dat.with_suffix(".inp").read_text(encoding="utf-8").replace("SHIELD_OUTER", nset_name), encoding="utf-8")
+        for suf in (".sta", ".log"):
+            shutil.copy(fine_dat.with_suffix(suf), d_ns.with_suffix(suf))
+        mm_ns = sub / "mm.json"
+        mm_ns.write_text(
+            json.dumps({"step_sha256": rev_b_sha, "inp_sha256": sha256_file(d_ns.with_suffix(".inp")), "dat_sha256": sha256_file(d_ns)}),
+            encoding="utf-8",
+        )
+        ch_ns = copy.deepcopy(ch_iv)
+        ch_ns["requirements"][-1]["nsetA"] = nset_name
+        mf_ns = copy.deepcopy(mf_iv)
+        mf_ns["runs"][0]["path"] = str(d_ns)
+        mf_ns["runs"][0]["meshManifestPath"] = str(mm_ns)
+        fem_ns = copy.deepcopy(base_fem_b)
+        fem_ns["solver_sha256"] = sha256_file(d_ns)
+        fem_ns["triad_envelope"]["input_sha256"] = sha256_file(d_ns)
+        fem_ns["uncertainty_kind"] = "interval_bound"
+        fem_ns["source_nsets"]["nset_a"] = nset_name
+        _run_case(f"r5_09_audit_{tag_nset}", ch_d=ch_ns, mf_d=mf_ns, fem_d=fem_ns, want="PROVED")
+
+    # --- R5-11 (E9 & E10): Canonical rational unit-normal comparison (trailing zeros & -0 -> PROVED; different/ldzero -> REFUTED) ---
+    for tag_e10, ch_dir, src_dir, want_e10 in (
+        ("trailing", "0.60,0.80,0.00", "-0.6,-0.8,0", "PROVED"),
+        ("negzero_ch", "0.6,0.8,-0", "-0.6,-0.8,0", "PROVED"),
+        ("negzero_src", "0.6,0.8,0", "-0.6,-0.8,-0", "PROVED"),
+        ("different", "0.8,0.6,0", "-0.6,-0.8,0", "REFUTED"),
+        ("ldzero", "0.6,0.8,0", "-00.6,-0.8,0", "REFUTED"),
+    ):
+        ch_e10 = copy.deepcopy(ch_iv)
+        ch_e10["requirements"][-1]["direction"] = ch_dir
+        fem_e10 = copy.deepcopy(base_fem_b)
+        fem_e10["uncertainty_kind"] = "interval_bound"
+        fem_e10["dg_thermal_um"] = 291
+        fem_e10["source_nsets"] = {
+            "nset_a": "VESSEL_INNER",
+            "nset_b": "SHIELD_OUTER",
+            "method": "directional",
+            "direction": src_dir,
+        }
+        _run_case(f"r5_11_{tag_e10}", ch_d=ch_e10, mf_d=mf_iv, fem_d=fem_e10, want=want_e10)

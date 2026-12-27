@@ -214,7 +214,12 @@ def _iter_inp_lines(inp_path: Path, seen: set[Path] | None = None, includes_out:
                 m = re.search(r"I\s*N\s*P\s*U\s*T\s*=\s*([^,]+)", s, re.IGNORECASE)
                 if not m:
                     raise ValueError(f"Malformed *INCLUDE line in {resolved}: {s!r}")
-                inc_name = m.group(1).strip().strip('"').strip("'")
+                raw_inc = m.group(1).strip()
+                if len(raw_inc) >= 2 and raw_inc[0] in ('"', "'") and raw_inc[-1] == raw_inc[0]:
+                    inc_name = raw_inc[1:-1]
+                else:
+                    # R5-01 (§9.2): CalculiX strips internal spaces/tabs from unquoted INPUT= filenames (`ti ps.inc` -> `tips.inc`).
+                    inc_name = re.sub(r"[ \t]+", "", raw_inc)
                 inc_path = (resolved.parent / inc_name).resolve()
                 if not inc_path.is_file():
                     raise FileNotFoundError(f"Missing *INCLUDE file referenced by {resolved}: {inc_path}")
@@ -1838,10 +1843,22 @@ def _decimal_tokens_overlap(tok_a: str, tok_b: str) -> bool:
     return max(ia[0], ib[0]) <= min(ia[1], ib[1])
 
 
+def _parse_ccx_pos_node_id(tok: str) -> int | None:
+    """R5-01 (§9.2): Parse a CalculiX positive integer node ID accepting optional leading `+` (`+502 -> 502`)."""
+    s = re.sub(r"[ \t]+", "", tok)
+    if re.fullmatch(r"\+?[0-9]+", s):
+        val = int(s)
+        return val
+    return None
+
+
 def _parse_ccx_inp_nsets(inp_path: Path) -> dict[str, set[int]]:
-    """R3-01 + R4-01 (§8.4): Recursively parse CalculiX `*NSET` AND `*NODE, NSET=...` definitions from `.inp`
-    following exact `ccx` whitespace rules (strip ALL internal spaces/tabs in keywords & parameter keys/values,
-    e.g. `*NSET, NSET = VESSEL_INNER`, `*N SET, NSET=VESSEL_INNER`, `*INCLUDE`, `GENERATE`, nested refs)."""
+    """R3-01 + R4-01 + R5-01 (§8.4, §9.2): Recursively parse CalculiX `*NSET` AND `*NODE, NSET=...` definitions
+    from `.inp` following exact `ccx` rules:
+    - Strip ALL internal spaces/tabs in keywords & parameter keys/values (`*NSET, NSET = ...`, `*N SET`, `GENE RATE`).
+    - Accept optional leading `+` on positive integer node IDs (`+502 -> 502`).
+    - Split NSET data lines on commas and strip internal spaces/tabs BEFORE resolving nested NSET refs (`TIP SET -> TIPSET`).
+    - Fail closed on missing `*INCLUDE` files or ANY unresolved nested NSET reference!"""
     raw_nodes: dict[str, set[int]] = {}
     raw_refs: dict[str, list[str]] = {}
     cur_name: str | None = None
@@ -1886,37 +1903,51 @@ def _parse_ccx_inp_nsets(inp_path: Path) -> dict[str, set[int]]:
             continue
         if cur_name is None:
             continue
-        toks = [t.strip() for t in re.split(r"[\s,]+", s) if t.strip()]
-        if not toks:
-            continue
         if cur_mode == "node":
-            if toks[0].isdigit():
-                nid = int(toks[0])
+            first_field = s.split(",", 1)[0]
+            nid = _parse_ccx_pos_node_id(first_field)
+            if nid is not None:
                 if nid <= 0:
-                    raise ValueError(f"Non-positive node ID in *NODE,NSET={cur_name!r}: {toks[0]!r}")
+                    raise ValueError(f"Non-positive node ID in *NODE,NSET={cur_name!r}: {first_field!r}")
                 raw_nodes[cur_name].add(nid)
             continue
         if cur_gen:
+            if "," in s:
+                toks = [re.sub(r"[ \t]+", "", t) for t in s.split(",") if t.strip()]
+            else:
+                toks = [t.strip() for t in s.split() if t.strip()]
+            if not toks:
+                continue
             if len(toks) not in (2, 3):
                 raise ValueError(f"Invalid *NSET,GENERATE row in {inp_path.name}: {s!r}")
-            try:
-                start = int(toks[0])
-                end = int(toks[1])
-                step = int(toks[2]) if len(toks) == 3 else 1
-            except ValueError as exc:
-                raise ValueError(f"Non-integer *NSET,GENERATE row in {inp_path.name}: {s!r}") from exc
-            if step <= 0 or end < start or start <= 0:
+            start = _parse_ccx_pos_node_id(toks[0])
+            end = _parse_ccx_pos_node_id(toks[1])
+            step = _parse_ccx_pos_node_id(toks[2]) if len(toks) == 3 else 1
+            if start is None or end is None or step is None or step <= 0 or end < start or start <= 0:
                 raise ValueError(f"Invalid *NSET,GENERATE range in {inp_path.name}: {s!r}")
             raw_nodes[cur_name].update(range(start, end + 1, step))
         else:
-            for tok in toks:
-                if tok.isdigit():
-                    nid = int(tok)
+            # R5-01 (§9.2): CalculiX splits *NSET data lines on commas and strips internal spaces/tabs (`TIP SET -> TIPSET`).
+            fields = [re.sub(r"[ \t]+", "", f) for f in s.split(",") if f.strip()]
+            for tok in fields:
+                nid = _parse_ccx_pos_node_id(tok)
+                if nid is not None:
                     if nid <= 0:
                         raise ValueError(f"Non-positive node ID in *NSET {cur_name!r}: {tok!r}")
                     raw_nodes[cur_name].add(nid)
+                elif re.fullmatch(r"-[0-9]+", tok):
+                    raise ValueError(f"Negative node ID in *NSET {cur_name!r}: {tok!r}")
                 else:
-                    raw_refs[cur_name].append(re.sub(r"[ \t]+", "", tok).upper())
+                    raw_refs[cur_name].append(tok.upper())
+
+    # R5-01: Reject any unresolved nested NSET reference (fail-closed — never silently drop unknown tokens!)
+    all_defined = set(raw_nodes.keys())
+    for k, refs in raw_refs.items():
+        for ref in refs:
+            if ref not in all_defined:
+                raise ValueError(
+                    f"Unresolved nested NSET reference {ref!r} inside *NSET {k!r} in {inp_path.name}"
+                )
 
     # Transitive closure of nested NSET references
     resolved: dict[str, set[int]] = {k: set(v) for k, v in raw_nodes.items()}
@@ -1925,11 +1956,10 @@ def _parse_ccx_inp_nsets(inp_path: Path) -> dict[str, set[int]]:
         changed = False
         for k, refs in raw_refs.items():
             for ref in refs:
-                if ref in resolved:
-                    before = len(resolved[k])
-                    resolved[k].update(resolved[ref])
-                    if len(resolved[k]) > before:
-                        changed = True
+                before = len(resolved[k])
+                resolved[k].update(resolved[ref])
+                if len(resolved[k]) > before:
+                    changed = True
     return resolved
 
 
@@ -2595,13 +2625,39 @@ CANONICAL_JSON_ANALYSIS_KINDS: dict[str, str] = {
 }
 
 _MAPDL_ANTYPE_RE = re.compile(r"\bANTYPE\s*,\s*([A-Z0-9]+)")
-_MAPDL_PSTRES_ON_RE = re.compile(r"\bPSTRES\s*,\s*(ON|1)\b")
-_MAPDL_PSTRES_OFF_RE = re.compile(r"\bPSTRES\s*,\s*(OFF|0)\b")
+_MAPDL_PSTRES_ON_CMD_RE = re.compile(r"^PSTRES\s*,\s*(ON|1)(?:\s*,|\s*$)")
+_MAPDL_PSTRES_OFF_CMD_RE = re.compile(r"^PSTRES\s*,\s*(OFF|0)(?:\s*,|\s*$)")
 _MAPDL_SOLVE_CMD_RE = re.compile(r"^(?:\d+\s+)?SOLVE(?:\s*,|\s*$)")
 _MAPDL_EXEC_SOLVE_RE = re.compile(r"MAPDL\s+SOLVE\s+COMMAND")
 _MAPDL_FSUM_CMD_RE = re.compile(r"^(?:\d+\s+)?(?:FSUM\b|\*GET\s*,[^!\n]*,\s*FSUM\b)")
 _MAPDL_TUNIF_RE = re.compile(r"\bTUNIF\s*,")
 _MAPDL_BF_TEMP_RE = re.compile(r"\bBFE?\s*,[^!\n]*,\s*TEMP\b")
+
+
+def _iter_mapdl_statements(cmd_body: str) -> list[str]:
+    """R5-08: Split a MAPDL command line on `$` outside quoted string literals (`'...'` / `"..."`)."""
+    out: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    for ch in cmd_body:
+        if quote is not None:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+        elif ch == "$":
+            stmt = "".join(cur).strip()
+            if stmt:
+                out.append(stmt)
+            cur = []
+        else:
+            cur.append(ch)
+    stmt = "".join(cur).strip()
+    if stmt:
+        out.append(stmt)
+    return out
 
 
 def detect_analysis_kind_details(
@@ -2915,7 +2971,8 @@ def detect_analysis_kind_details(
                 code = ln.split("!", 1)[0].strip().upper()
                 if not code:
                     continue
-                # R4-10: Ignore non-executable MAPDL comment/title lines (`/COM`, `/TITLE`, `/STITLE`, `C***`)
+                # R4-10 + R5-08: Ignore non-executable MAPDL comment/title lines (`/COM`, `/TITLE`, `/STITLE`, `C***`)
+                # and match executable `PSTRES` commands ONLY at statement start (never inside `*SET` string literals!).
                 cmd_body = re.sub(r"^\d+\s+", "", code)
                 if (
                     cmd_body.startswith("/COM")
@@ -2924,39 +2981,47 @@ def detect_analysis_kind_details(
                     or cmd_body.startswith("C***")
                 ):
                     continue
-                m_ant = _MAPDL_ANTYPE_RE.search(code)
-                if m_ant:
-                    arg = m_ant.group(1)
-                    has_explicit_hdr = True
-                    if arg in ("0", "STATIC") or arg.startswith("STAT"):
-                        has_s = True
-                        last_antype = "static"
-                        cur_antype = "static"
-                        static_antype_lines.append(lineno)
-                    elif arg in ("1", "BUCKLE") or arg.startswith("BUCK"):
-                        has_b = True
-                        last_antype = "buckling"
-                        cur_antype = "buckling"
-                        buckle_antype_lines.append(lineno)
-                    elif arg in ("2", "MODAL") or arg.startswith("MODA"):
-                        has_m = True
-                        last_antype = "modal"
-                        cur_antype = "modal"
-                if _MAPDL_PSTRES_OFF_RE.search(code):
-                    pstres_active = False
-                elif _MAPDL_PSTRES_ON_RE.search(code):
-                    pstres_active = True
+                for stmt in _iter_mapdl_statements(cmd_body):
+                    if (
+                        stmt.startswith("/COM")
+                        or stmt.startswith("/TITLE")
+                        or stmt.startswith("/STITLE")
+                        or stmt.startswith("C***")
+                    ):
+                        continue
+                    m_ant = _MAPDL_ANTYPE_RE.match(stmt)
+                    if m_ant:
+                        arg = m_ant.group(1)
+                        has_explicit_hdr = True
+                        if arg in ("0", "STATIC") or arg.startswith("STAT"):
+                            has_s = True
+                            last_antype = "static"
+                            cur_antype = "static"
+                            static_antype_lines.append(lineno)
+                        elif arg in ("1", "BUCKLE") or arg.startswith("BUCK"):
+                            has_b = True
+                            last_antype = "buckling"
+                            cur_antype = "buckling"
+                            buckle_antype_lines.append(lineno)
+                        elif arg in ("2", "MODAL") or arg.startswith("MODA"):
+                            has_m = True
+                            last_antype = "modal"
+                            cur_antype = "modal"
+                    if _MAPDL_PSTRES_OFF_CMD_RE.match(stmt):
+                        pstres_active = False
+                    elif _MAPDL_PSTRES_ON_CMD_RE.match(stmt):
+                        pstres_active = True
+                    if _MAPDL_SOLVE_CMD_RE.match(stmt):
+                        if cur_antype == "static":
+                            static_solves.append(
+                                {
+                                    "step_idx": len(static_solves) + 1,
+                                    "line": lineno,
+                                    "pstres_active": pstres_active,
+                                }
+                            )
                 if _MAPDL_EXEC_SOLVE_RE.search(code):
                     exec_solve_lines.append(lineno)
-                elif _MAPDL_SOLVE_CMD_RE.match(code):
-                    if cur_antype == "static":
-                        static_solves.append(
-                            {
-                                "step_idx": len(static_solves) + 1,
-                                "line": lineno,
-                                "pstres_active": pstres_active,
-                            }
-                        )
                 if _MAPDL_FSUM_CMD_RE.match(code):
                     fsum_cmd_lines.append(lineno)
                 if _MAPDL_TUNIF_RE.search(code) or _MAPDL_BF_TEMP_RE.search(code):
@@ -3021,8 +3086,10 @@ def detect_analysis_kind_details(
                             break
                         r_step = r_ent.get("step")
                         if isinstance(r_step, int) and not isinstance(r_step, bool) and r_step > 0:
+                            # R5-08: Explicit LOAD STEP=N MUST match an actual solved prestressed static step
+                            # (empty step_matches like LOAD STEP=99 MUST fail closed!).
                             step_matches = [s for s in solves_before_buckle if s["step_idx"] == r_step]
-                            if step_matches and not step_matches[-1]["pstres_active"]:
+                            if not step_matches or not step_matches[-1]["pstres_active"]:
                                 inline_ok = False
                                 break
                     echoed_fsum_ok = bool(fsum_cmd_lines) and all(fc < final_buckle_ant for fc in fsum_cmd_lines)
@@ -3457,80 +3524,123 @@ def extract_solver_run(
     return run_record, provenance
 
 
-def _build_gci_order_witness(
+def _build_gci_lower_order_witness(
     h1_micro: int,
     h2_micro: int,
     h3_micro: int,
     e21_pm_abs: int,
     e32_pm_abs: int,
+    f1_pm_abs: int,
     p_obs: float,
+    gci_ppm: int,
+    gci_permille: int,
     gci_abs_um_ceil: int,
     *,
+    check_abs: bool = False,
     fs_num: int = 125,
     fs_den: int = 100,
-) -> dict[str, int]:
-    """R4-09 Case 2: Construct an exact integer `Nat.pow` witness proving `p* <= k/D` and
-    `gci_abs_um_ceil >= Fs * e21_lo / (r21^(k/D) - 1)` when `r32 < r21` (`h2Micro^2 > h1Micro * h3Micro`)."""
+) -> tuple[dict[str, int], int, int, int]:
+    """R5-05 + R5-06 + R5-07 (§9.1): Construct an exact integer `Nat.pow` lower-order witness `p_lo = k/D <= p*`
+    for ANY non-uniform grid (`h2Micro^2 != h1Micro * h3Micro`, BOTH `r32 > r21` and `r32 < r21`):
+      1. `r21_lo^D <= r21^k <= r21_hi^D`, `r32^k <= r32_hi^D` (`r21_lo > 1, r32_hi > 1`)
+      2. `e21 * r21_hi * (r32_hi - 1) <= e32 * (r21_lo - 1)` (proves `G(k/D) <= e32/e21 => k/D <= p*`)
+      3. Proves conservative upper bounds `GCI(p*) <= GCI(p_lo)` for BOTH relative (`ppm`/`permille`) and absolute (`um`).
+
+    Returns `(witness_dict, certified_ppm, certified_permille, certified_abs_um_ceil)`.
+    """
     zero = {
-        "pUpperNum": 0, "pUpperDen": 1,
+        "pLowerNum": 0, "pLowerDen": 1,
         "r21PowLoNum": 0, "r21PowLoDen": 1,
         "r21PowHiNum": 0, "r21PowHiDen": 1,
-        "r32PowLoNum": 0, "r32PowLoDen": 1,
+        "r32PowHiNum": 0, "r32PowHiDen": 1,
     }
-    if not (h1_micro > 0 and h2_micro > h1_micro and h3_micro > h2_micro and e21_pm_abs > 2 and gci_abs_um_ceil > 0):
-        return zero
+    if not (
+        h1_micro > 0 and h2_micro > h1_micro and h3_micro > h2_micro
+        and e21_pm_abs > 0 and e32_pm_abs > 0 and f1_pm_abs > 0
+        and fs_num > 0 and fs_den > 0
+    ):
+        return zero, gci_ppm, gci_permille, gci_abs_um_ceil
     if not (math.isfinite(p_obs) and p_obs > 0.0):
-        return zero
-    D = 16
+        return zero, gci_ppm, gci_permille, gci_abs_um_ceil
+
     scale = 1_000_000
     r21_f = h2_micro / h1_micro
     r32_f = h3_micro / h2_micro
-    e21_lo = e21_pm_abs - 2
-    e32_hi = e32_pm_abs + 2
-    k_start = max(1, math.ceil(p_obs * D))
-    for k in range(k_start, min(256, k_start + 32) + 1):
-        q = k / D
-        r21_lo = max(1, math.floor((r21_f ** q) * scale) - 1)
-        r21_hi = math.ceil((r21_f ** q) * scale) + 1
-        r32_lo = max(1, math.floor((r32_f ** q) * scale) - 1)
-        h1_k = h1_micro ** k
-        h2_k = h2_micro ** k
-        h3_k = h3_micro ** k
-        sc_d = scale ** D
-        while (r21_lo ** D) * h1_k > h2_k * sc_d and r21_lo > 1:
-            r21_lo -= 1
-        while ((r21_lo + 1) ** D) * h1_k <= h2_k * sc_d:
-            r21_lo += 1
-        while h2_k * sc_d > (r21_hi ** D) * h1_k:
-            r21_hi += 1
-        while r21_hi > scale + 1 and h2_k * sc_d <= ((r21_hi - 1) ** D) * h1_k:
-            r21_hi -= 1
-        while (r32_lo ** D) * h2_k > h3_k * sc_d and r32_lo > 1:
-            r32_lo -= 1
-        while ((r32_lo + 1) ** D) * h2_k <= h3_k * sc_d:
-            r32_lo += 1
-        if r21_hi <= scale or r32_lo <= scale:
-            continue
-        order_ok = (
-            e21_lo * r21_lo * (r32_lo - scale) * scale
-            >= e32_hi * (r21_hi - scale) * scale * scale
-        )
-        bound_ok = (
-            fs_num * e21_lo * scale
-            <= gci_abs_um_ceil * fs_den * 1_000_000 * (r21_hi - scale)
-        )
-        if order_ok and bound_ok:
-            return {
-                "pUpperNum": k,
-                "pUpperDen": D,
-                "r21PowLoNum": r21_lo,
-                "r21PowLoDen": scale,
-                "r21PowHiNum": r21_hi,
-                "r21PowHiDen": scale,
-                "r32PowLoNum": r32_lo,
-                "r32PowLoDen": scale,
+    best: tuple[int, int, int, dict[str, int]] | None = None
+
+    for D in (1, 4, 8, 16, 32, 64):
+        k_top = min(512, max(1, math.floor(p_obs * D) + 1))
+        for k in range(k_top, max(0, k_top - 5), -1):
+            if k <= 0:
+                continue
+            q = k / D
+            h1_k = h1_micro ** k
+            h2_k = h2_micro ** k
+            h3_k = h3_micro ** k
+            sc_d = scale ** D
+
+            r21_lo = max(1, math.floor((r21_f ** q) * scale) - 1)
+            while (r21_lo ** D) * h1_k > h2_k * sc_d and r21_lo > 1:
+                r21_lo -= 1
+            while ((r21_lo + 1) ** D) * h1_k <= h2_k * sc_d:
+                r21_lo += 1
+
+            r21_hi = max(r21_lo, math.ceil((r21_f ** q) * scale))
+            while h2_k * sc_d > (r21_hi ** D) * h1_k:
+                r21_hi += 1
+            while r21_hi > r21_lo and h2_k * sc_d <= ((r21_hi - 1) ** D) * h1_k:
+                r21_hi -= 1
+
+            r32_hi = max(scale + 1, math.ceil((r32_f ** q) * scale))
+            while h3_k * sc_d > (r32_hi ** D) * h2_k:
+                r32_hi += 1
+            while r32_hi > scale + 1 and h3_k * sc_d <= ((r32_hi - 1) ** D) * h2_k:
+                r32_hi -= 1
+
+            if r21_lo <= scale or r21_hi <= scale or r32_hi <= scale:
+                continue
+
+            g_lo = math.gcd(r21_lo, scale)
+            r21_lo_n, r21_lo_d = r21_lo // g_lo, scale // g_lo
+            g_hi = math.gcd(r21_hi, scale)
+            r21_hi_n, r21_hi_d = r21_hi // g_hi, scale // g_hi
+            g_32 = math.gcd(r32_hi, scale)
+            r32_hi_n, r32_hi_d = r32_hi // g_32, scale // g_32
+
+            order_ok = (
+                e21_pm_abs * r21_hi_n * (r32_hi_n - r32_hi_d) * r21_lo_d
+                <= e32_pm_abs * (r21_lo_n - r21_lo_d) * r21_hi_d * r32_hi_d
+            )
+            if not order_ok:
+                continue
+
+            denom_rel = fs_den * f1_pm_abs * (r21_lo_n - r21_lo_d)
+            cert_ppm = max(1, math.ceil(Fraction(fs_num * e21_pm_abs * r21_lo_d * 1_000_000, denom_rel)))
+            cert_permille = max(1, math.ceil(Fraction(cert_ppm, 1000)))
+            cert_abs = max(1, math.ceil(Fraction(fs_num * e21_pm_abs * r21_lo_d, fs_den * 1_000_000 * (r21_lo_n - r21_lo_d))))
+            w = {
+                "pLowerNum": k,
+                "pLowerDen": D,
+                "r21PowLoNum": r21_lo_n,
+                "r21PowLoDen": r21_lo_d,
+                "r21PowHiNum": r21_hi_n,
+                "r21PowHiDen": r21_hi_d,
+                "r32PowHiNum": r32_hi_n,
+                "r32PowHiDen": r32_hi_d,
             }
-    return zero
+            if cert_ppm <= gci_ppm and cert_permille <= gci_permille and (not check_abs or cert_abs <= gci_abs_um_ceil):
+                return w, gci_ppm, gci_permille, gci_abs_um_ceil
+            if best is None or cert_ppm < best[0]:
+                best = (cert_ppm, cert_permille, cert_abs, w)
+            break
+
+    if best is not None:
+        cert_ppm, cert_permille, cert_abs, w = best
+        out_ppm = max(gci_ppm, cert_ppm)
+        out_pm = max(gci_permille, math.ceil(Fraction(out_ppm, 1000)))
+        out_abs = max(gci_abs_um_ceil, cert_abs) if check_abs else gci_abs_um_ceil
+        return w, out_ppm, out_pm, out_abs
+    return zero, gci_ppm, gci_permille, gci_abs_um_ceil
 
 
 def _map_gci_status(raw_status: str | None) -> str:
@@ -3650,10 +3760,10 @@ def extract_gci_study(
     fs_num = 125
     fs_den = 100
     order_witness: dict[str, int] = {
-        "pUpperNum": 0, "pUpperDen": 1,
+        "pLowerNum": 0, "pLowerDen": 1,
         "r21PowLoNum": 0, "r21PowLoDen": 1,
         "r21PowHiNum": 0, "r21PowHiDen": 1,
-        "r32PowLoNum": 0, "r32PowLoDen": 1,
+        "r32PowHiNum": 0, "r32PowHiDen": 1,
     }
     if qoi_parse_errors or f1 is None or f2 is None or f3 is None:
         gci_res: dict[str, Any] = {
@@ -3679,25 +3789,44 @@ def extract_gci_study(
         else:
             gci_permille = 999999
         status_str = _map_gci_status(gci_res.get("status"))
-        if qoi.startswith("clearance_closure_") or qoi == "max_disp_um":
+        is_abs_disp = qoi.startswith("clearance_closure_") or qoi == "max_disp_um"
+        if is_abs_disp:
             gci_abs_raw = gci_res.get("gci_fine_abs")
             if gci_abs_raw is not None and math.isfinite(float(gci_abs_raw)) and float(gci_abs_raw) > 0.0:
                 gci_abs_frac = _to_exact_fraction(gci_abs_raw, field="gci_fine_abs")
                 gci_abs_um_ceil = max(1, math.ceil(gci_abs_frac))
-            if h2_micro * h2_micro > h1_micro * h3_micro and gci_abs_um_ceil > 0:
-                p_obs_val = gci_res.get("observed_order_p")
-                if p_obs_val is not None and math.isfinite(float(p_obs_val)):
-                    order_witness = _build_gci_order_witness(
-                        h1_micro,
-                        h2_micro,
-                        h3_micro,
-                        abs(f2_pm - f1_pm),
-                        abs(f3_pm - f2_pm),
-                        float(p_obs_val),
-                        gci_abs_um_ceil,
-                        fs_num=fs_num,
-                        fs_den=fs_den,
-                    )
+
+        e21_pm_abs = abs(f2_pm - f1_pm)
+        e32_pm_abs = abs(f3_pm - f2_pm)
+        f1_pm_abs = abs(f1_pm)
+        if h2_micro * h2_micro == h1_micro * h3_micro:
+            # R5-05 + R5-07 (§9.1): Exact rational primary picometer ceilings for uniform grids!
+            if e32_pm_abs > e21_pm_abs > 0 and f1_pm_abs > 0 and gci_ppm > 0:
+                exact_ppm = max(1, math.ceil(Fraction(fs_num * e21_pm_abs * e21_pm_abs * 1_000_000, fs_den * f1_pm_abs * (e32_pm_abs - e21_pm_abs))))
+                gci_ppm = max(gci_ppm, exact_ppm)
+                gci_permille = max(gci_permille, math.ceil(Fraction(gci_ppm, 1000)))
+                if is_abs_disp and gci_abs_um_ceil > 0:
+                    exact_abs = max(1, math.ceil(Fraction(fs_num * e21_pm_abs * e21_pm_abs, fs_den * 1_000_000 * (e32_pm_abs - e21_pm_abs))))
+                    gci_abs_um_ceil = max(gci_abs_um_ceil, exact_abs)
+        else:
+            # R5-05 + R5-06 + R5-07 (§9.1): Certified lower-order `p_lo = k/D <= p*` witness for ALL non-uniform grids!
+            p_obs_val = gci_res.get("observed_order_p")
+            if p_obs_val is not None and math.isfinite(float(p_obs_val)) and float(p_obs_val) > 0.0 and gci_ppm > 0:
+                order_witness, gci_ppm, gci_permille, gci_abs_um_ceil = _build_gci_lower_order_witness(
+                    h1_micro,
+                    h2_micro,
+                    h3_micro,
+                    e21_pm_abs,
+                    e32_pm_abs,
+                    f1_pm_abs,
+                    float(p_obs_val),
+                    gci_ppm,
+                    gci_permille,
+                    gci_abs_um_ceil,
+                    check_abs=(is_abs_disp and gci_abs_um_ceil > 0),
+                    fs_num=fs_num,
+                    fs_den=fs_den,
+                )
 
     record = {
         "studyId": str(spec["studyId"]),

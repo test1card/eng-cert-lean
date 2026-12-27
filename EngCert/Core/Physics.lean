@@ -171,7 +171,7 @@ structure GciRawStudy where
   gciFineAbsUmCeil   : Nat := 0  -- Q2/R3-08/R4-09: conservative integer ceiling of GCI_fine_abs in um
   formalOrderMilli   : Nat       -- formal order used for corroboration (e.g. 2000 = 2.0, 3000 = 3.0)
   status             : GciStatus
-  -- R4-09: High-precision primary grid values (`10^-6 mm` & `pm = 10^-6 um`) + certified order witness (`r32 < r21`)
+  -- R4-09 + R5-05..07: High-precision primary grid values (`10^-6 mm` & `pm = 10^-6 um`) + certified lower-order witness `p_lo = k/D <= p*`
   h1Micro            : Nat := 0
   h2Micro            : Nat := 0
   h3Micro            : Nat := 0
@@ -180,14 +180,14 @@ structure GciRawStudy where
   f3Pm               : Int := 0
   gciFsNum           : Nat := 125
   gciFsDen           : Nat := 100
-  pUpperNum          : Nat := 0
-  pUpperDen          : Nat := 1
+  pLowerNum          : Nat := 0
+  pLowerDen          : Nat := 1
   r21PowLoNum        : Nat := 0
   r21PowLoDen        : Nat := 1
   r21PowHiNum        : Nat := 0
   r21PowHiDen        : Nat := 1
-  r32PowLoNum        : Nat := 0
-  r32PowLoDen        : Nat := 1
+  r32PowHiNum        : Nat := 0
+  r32PowHiDen        : Nat := 1
   deriving Repr, DecidableEq
 
 def GciStatusAllowed (allowMarginal : Bool) (st : GciStatus) : Prop :=
@@ -199,10 +199,77 @@ def GciStatusAllowed (allowMarginal : Bool) (st : GciStatus) : Prop :=
 instance (am : Bool) (st : GciStatus) : Decidable (GciStatusAllowed am st) := by
   cases st <;> (unfold GciStatusAllowed; infer_instance)
 
+/-- R5-05 + R5-06 + R5-07 (§9.1): Certified one-sided upper-bound GCI check directly on primary
+    `(h1Micro..h3Micro, f1Pm..f3Pm, gciFsNum/gciFsDen)` inside the Lean 4 kernel (`0 ofReduceBool`):
+    - Uniform refinement (`h2Micro^2 = h1Micro * h3Micro`): exact rational identity `r21^{p*} = e32 / e21`
+      with ZERO downward slack, bounding both relative (`gciFinePpm`, `gciFinePermille`, `maxGciPermille`)
+      and (when `checkAbs = true`) absolute (`gciFineAbsUmCeil`) GCI directly from picometer `(f1Pm..f3Pm)`.
+    - Non-uniform refinement (`h2Micro^2 ≠ h1Micro * h3Micro`, BOTH `r32 > r21` and `r32 < r21`):
+      certifies a lower bound `p_lo = k/D <= p*` via exact integer `Nat.pow` brackets
+      (`r21_lo <= r21^(k/D) <= r21_hi`, `r32^(k/D) <= r32_hi`, `G(k/D) <= e32/e21`), proving
+      `GCI(p*) <= GCI(p_lo) <= Fs * e21 / (r21_lo - 1)` for both relative and absolute bounds! -/
+def GciPrimaryCertSound (g : GciRawStudy) (checkAbs : Bool) (maxGciPermille : Nat) : Prop :=
+  let e21Pm : Int := g.f2Pm - g.f1Pm
+  let e32Pm : Int := g.f3Pm - g.f2Pm
+  let e21PmAbs : Nat := Int.natAbs e21Pm
+  let e32PmAbs : Nat := Int.natAbs e32Pm
+  let f1PmAbs : Nat := Int.natAbs g.f1Pm
+  g.h1Micro > 0 ∧
+  g.h2Micro * 1000 ≥ 1300 * g.h1Micro ∧
+  g.h3Micro * 1000 ≥ 1300 * g.h2Micro ∧
+  Int.natAbs (Int.ofNat g.h1Micro - Int.ofNat (g.h1Um * 1000)) ≤ 1000 ∧
+  Int.natAbs (Int.ofNat g.h2Micro - Int.ofNat (g.h2Um * 1000)) ≤ 1000 ∧
+  Int.natAbs (Int.ofNat g.h3Micro - Int.ofNat (g.h3Um * 1000)) ≤ 1000 ∧
+  f1PmAbs > 0 ∧
+  e21Pm * e32Pm > 0 ∧
+  Int.natAbs (g.f1Pm - g.f1Scaled * 1000) ≤ 1000 ∧
+  Int.natAbs (g.f2Pm - g.f2Scaled * 1000) ≤ 1000 ∧
+  Int.natAbs (g.f3Pm - g.f3Scaled * 1000) ≤ 1000 ∧
+  g.gciFinePpm > 0 ∧
+  g.gciFinePpm ≤ g.gciFinePermille * 1000 ∧
+  (g.gciFinePermille - 1) * 1000 < g.gciFinePpm ∧
+  g.gciFsDen > 0 ∧
+  g.gciFsNum * 100 ≥ 125 * g.gciFsDen ∧
+  (if g.h2Micro * g.h2Micro = g.h1Micro * g.h3Micro then
+    e32PmAbs > e21PmAbs ∧
+    g.gciFsNum * e21PmAbs * e21PmAbs * 1000000 ≤
+      g.gciFinePpm * g.gciFsDen * f1PmAbs * (e32PmAbs - e21PmAbs) ∧
+    g.gciFsNum * e21PmAbs * e21PmAbs * 1000 ≤
+      g.gciFinePermille * g.gciFsDen * f1PmAbs * (e32PmAbs - e21PmAbs) ∧
+    g.gciFsNum * e21PmAbs * e21PmAbs * 1000 ≤
+      maxGciPermille * g.gciFsDen * f1PmAbs * (e32PmAbs - e21PmAbs) ∧
+    (checkAbs = false ∨
+      (g.gciFineAbsUmCeil > 0 ∧
+       g.gciFsNum * e21PmAbs * e21PmAbs ≤
+         g.gciFineAbsUmCeil * g.gciFsDen * 1000000 * (e32PmAbs - e21PmAbs)))
+  else
+    let k := g.pLowerNum
+    let D := g.pLowerDen
+    k > 0 ∧ k ≤ 512 ∧ D > 0 ∧ D ≤ 64 ∧
+    g.r21PowLoDen > 0 ∧ g.r21PowHiDen > 0 ∧ g.r32PowHiDen > 0 ∧
+    g.r21PowLoNum > g.r21PowLoDen ∧ g.r21PowHiNum > g.r21PowHiDen ∧ g.r32PowHiNum > g.r32PowHiDen ∧
+    g.r21PowLoNum ^ D * g.h1Micro ^ k ≤ g.h2Micro ^ k * g.r21PowLoDen ^ D ∧
+    g.h2Micro ^ k * g.r21PowHiDen ^ D ≤ g.r21PowHiNum ^ D * g.h1Micro ^ k ∧
+    g.h3Micro ^ k * g.r32PowHiDen ^ D ≤ g.r32PowHiNum ^ D * g.h2Micro ^ k ∧
+    e21PmAbs * g.r21PowHiNum * (g.r32PowHiNum - g.r32PowHiDen) * g.r21PowLoDen ≤
+      e32PmAbs * (g.r21PowLoNum - g.r21PowLoDen) * g.r21PowHiDen * g.r32PowHiDen ∧
+    g.gciFsNum * e21PmAbs * g.r21PowLoDen * 1000000 ≤
+      g.gciFinePpm * g.gciFsDen * f1PmAbs * (g.r21PowLoNum - g.r21PowLoDen) ∧
+    g.gciFsNum * e21PmAbs * g.r21PowLoDen * 1000 ≤
+      g.gciFinePermille * g.gciFsDen * f1PmAbs * (g.r21PowLoNum - g.r21PowLoDen) ∧
+    g.gciFsNum * e21PmAbs * g.r21PowLoDen * 1000 ≤
+      maxGciPermille * g.gciFsDen * f1PmAbs * (g.r21PowLoNum - g.r21PowLoDen) ∧
+    (checkAbs = false ∨
+      (g.gciFineAbsUmCeil > 0 ∧
+       g.gciFsNum * e21PmAbs * g.r21PowLoDen ≤
+         g.gciFineAbsUmCeil * g.gciFsDen * 1000000 * (g.r21PowLoNum - g.r21PowLoDen))))
+
+instance (g : GciRawStudy) (ca : Bool) (mg : Nat) : Decidable (GciPrimaryCertSound g ca mg) := by
+  unfold GciPrimaryCertSound; infer_instance
+
 /-- Mathematical GCI convergence checked directly on raw `(h_i, f_i)` inside the Lean 4 kernel.
-    P1-3 fix: forbids `f1Scaled = 0` (invalid relative %) and only enforces `|e21| < |e32|`
-    when `r21 <= r32` (`h2^2 <= h1 * h3`), avoiding false rejection on asymmetric `r21 > r32` grids
-    while still enforcing exact monotonicity `e21 * e32 > 0` and FEMis `gci.py` status. -/
+    P1-3 + R5-07: forbids `f1Scaled = 0`, enforces exact monotonicity `e21 * e32 > 0`,
+    and certifies `gciFinePermille <= maxGciPermille` directly from primary `(hMicro, fPm, Fs)`! -/
 def GciMathSound (g : GciRawStudy) (reqQoi : String) (reqFormalOrderMilli : Nat)
     (maxGciPermille : Nat) (allowMarginal : Bool) : Prop :=
   g.qoiKey = reqQoi ∧
@@ -216,6 +283,7 @@ def GciMathSound (g : GciRawStudy) (reqQoi : String) (reqFormalOrderMilli : Nat)
   (e21 * e32 > 0) ∧
   (g.h2Um * g.h2Um ≤ g.h1Um * g.h3Um → Int.natAbs e21 < Int.natAbs e32) ∧
   g.gciFinePermille ≤ maxGciPermille ∧
+  GciPrimaryCertSound g false maxGciPermille ∧
   GciStatusAllowed allowMarginal g.status
 
 instance (g : GciRawStudy) (q : String) (fo mg : Nat) (am : Bool) :

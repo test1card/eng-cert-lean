@@ -68,10 +68,10 @@ def _is_valid_unit_normal_vec(d: Any) -> bool:
 
 
 def _is_valid_nset_name(s: Any) -> bool:
-    """R4-11 (§8.2): Pure visible ASCII non-whitespace token (`0x21..0x7E`, rejects U+00A0 & wildcards)."""
+    """R4-11 + R5-09 (§8.2, §9.3): Pure visible ASCII non-whitespace token (`0x21..0x7E`, literal `*`/`?` allowed)."""
     if not isinstance(s, str) or not s:
         return False
-    return all(33 <= ord(ch) <= 126 and ch not in ("*", "?") for ch in s)
+    return all(33 <= ord(ch) <= 126 for ch in s)
 
 
 def _ascii_upper(s: str) -> str:
@@ -82,13 +82,43 @@ def _is_valid_direction(d: Any) -> bool:
     return isinstance(d, str) and (d in _VALID_AXIS_DIRS or _is_valid_unit_normal_vec(d))
 
 
-def _negate_dec_tok(tok: str) -> str:
+def _canon_dec_tok(tok: str) -> str:
+    """R5-11 (§9.4): Canonicalize validated §8.1 decimal token (strip trailing fractional zeros & normalize -0 -> 0)."""
     parsed = _parse_dec_tok(tok)
     if parsed is None:
         return ""
     if parsed[0] == 0:
         return "0"
-    return tok[1:] if tok.startswith("-") else f"-{tok}"
+    neg = tok.startswith("-")
+    rest = tok[1:] if neg else tok
+    if "." in rest:
+        ip, fp = rest.split(".", 1)
+        fp = fp.rstrip("0")
+        core = f"{ip}.{fp}" if fp else ip
+    else:
+        core = rest
+    return f"-{core}" if neg else core
+
+
+def _negate_dec_tok(tok: str) -> str:
+    c = _canon_dec_tok(tok)
+    if not c:
+        return ""
+    if c == "0":
+        return "0"
+    return c[1:] if c.startswith("-") else f"-{c}"
+
+
+def _canon_direction(d: Any) -> str:
+    """R5-11 (§9.4): Canonical axis or normalized unit normal (`0.60,0.80,-0.00 -> 0.6,0.8,0`)."""
+    if not isinstance(d, str):
+        return ""
+    if d in _VALID_AXIS_DIRS:
+        return d
+    if _is_valid_unit_normal_vec(d):
+        s1, s2, s3 = d.split(",")
+        return f"{_canon_dec_tok(s1)},{_canon_dec_tok(s2)},{_canon_dec_tok(s3)}"
+    return ""
 
 _DETERMINISTIC_UNCERTAINTY_KINDS = {"intervalBound", "gciBound", "sensitivityBound"}
 
@@ -484,12 +514,18 @@ def _clearance_orientation_matches(
     if exp_method == "directional":
         if not (_is_valid_direction(exp_dir) and _is_valid_direction(s_dir)):
             return False
+        c_exp = _canon_direction(exp_dir)
+        c_src = _canon_direction(s_dir)
         inv = _invert_direction(exp_dir)
-        return (
-            (s_a == exp_a and s_b == exp_b and s_dir == exp_dir)
-            or (s_a == exp_b and s_b == exp_a and bool(inv) and s_dir == inv)
+        return bool(c_exp) and bool(c_src) and (
+            (s_a == exp_a and s_b == exp_b and c_src == c_exp)
+            or (s_a == exp_b and s_b == exp_a and bool(inv) and c_src == inv)
         )
     return s_dir == "" and exp_dir == "" and ((s_a == exp_a and s_b == exp_b) or (s_a == exp_b and s_b == exp_a))
+
+
+def _expand_qoi_dir_shorthand(d: str) -> str:
+    return {"x": "+x", "y": "+y", "z": "+z"}.get(d, d)
 
 
 def _gci_qoi_matches_clearance(qoi_key: Any, exp_a: Any, exp_b: Any, exp_method: Any, exp_dir: Any) -> bool:
@@ -502,22 +538,123 @@ def _gci_qoi_matches_clearance(qoi_key: Any, exp_a: Any, exp_b: Any, exp_method:
     if exp_method == "directional":
         if not _is_valid_direction(exp_dir):
             return False
-        ax_fwd = exp_dir[1:] if exp_dir in ("+x", "+y", "+z") else exp_dir
+        pfx = "clearance_closure_"
+        sfx_fwd = f"_um:{exp_a}:{exp_b}"
+        sfx_inv = f"_um:{exp_b}:{exp_a}"
+        c_exp = _canon_direction(exp_dir)
         inv = _invert_direction(exp_dir)
-        ax_inv = inv[1:] if inv in ("+x", "+y", "+z") else inv
-        fwd_ok = qoi_key in (
-            f"clearance_closure_{exp_dir}_um:{exp_a}:{exp_b}",
-            f"clearance_closure_{ax_fwd}_um:{exp_a}:{exp_b}",
-        )
-        inv_ok = bool(inv) and qoi_key in (
-            f"clearance_closure_{inv}_um:{exp_b}:{exp_a}",
-            f"clearance_closure_{ax_inv}_um:{exp_b}:{exp_a}",
-        )
+        fwd_ok = False
+        if qoi_key.startswith(pfx) and qoi_key.endswith(sfx_fwd) and len(qoi_key) >= len(pfx) + len(sfx_fwd):
+            q_dir = _expand_qoi_dir_shorthand(qoi_key[len(pfx) : len(qoi_key) - len(sfx_fwd)])
+            fwd_ok = _is_valid_direction(q_dir) and bool(c_exp) and _canon_direction(q_dir) == c_exp
+        inv_ok = False
+        if qoi_key.startswith(pfx) and qoi_key.endswith(sfx_inv) and len(qoi_key) >= len(pfx) + len(sfx_inv):
+            q_dir = _expand_qoi_dir_shorthand(qoi_key[len(pfx) : len(qoi_key) - len(sfx_inv)])
+            inv_ok = _is_valid_direction(q_dir) and bool(inv) and _canon_direction(q_dir) == inv
         return fwd_ok or inv_ok
     return exp_dir == "" and qoi_key in (
         f"clearance_closure_{exp_method}_um:{exp_a}:{exp_b}",
         f"clearance_closure_{exp_method}_um:{exp_b}:{exp_a}",
     )
+
+
+def _gci_primary_cert_sound(g: dict[str, Any], check_abs: bool, max_gci_permille: int) -> bool:
+    """R5-05 + R5-06 + R5-07 (§9.1): 1:1 mirror of Lean `GciPrimaryCertSound`."""
+    h1 = _strict_nonneg_int_opt(g.get("h1Um"))
+    h2 = _strict_nonneg_int_opt(g.get("h2Um"))
+    h3 = _strict_nonneg_int_opt(g.get("h3Um"))
+    h1_m = _strict_nonneg_int_opt(g.get("h1Micro", 0))
+    h2_m = _strict_nonneg_int_opt(g.get("h2Micro", 0))
+    h3_m = _strict_nonneg_int_opt(g.get("h3Micro", 0))
+    f1 = _strict_int_opt(g.get("f1Scaled"))
+    f2 = _strict_int_opt(g.get("f2Scaled"))
+    f3 = _strict_int_opt(g.get("f3Scaled"))
+    f1_pm = _strict_int_opt(g.get("f1Pm", 0))
+    f2_pm = _strict_int_opt(g.get("f2Pm", 0))
+    f3_pm = _strict_int_opt(g.get("f3Pm", 0))
+    gci_pm = _strict_nonneg_int_opt(g.get("gciFinePermille"))
+    gci_ppm = _strict_nonneg_int_opt(g.get("gciFinePpm", 0))
+    abs_ceil = _strict_nonneg_int_opt(g.get("gciFineAbsUmCeil", 0))
+    fs_num = _strict_nonneg_int_opt(g.get("gciFsNum", 125))
+    fs_den = _strict_nonneg_int_opt(g.get("gciFsDen", 100))
+    if any(
+        v is None
+        for v in (h1, h2, h3, h1_m, h2_m, h3_m, f1, f2, f3, f1_pm, f2_pm, f3_pm, gci_pm, gci_ppm, abs_ceil, fs_num, fs_den)
+    ):
+        return False
+    e21_pm = f2_pm - f1_pm  # type: ignore[operator]
+    e32_pm = f3_pm - f2_pm  # type: ignore[operator]
+    e21_pm_abs = abs(e21_pm)
+    e32_pm_abs = abs(e32_pm)
+    f1_pm_abs = abs(f1_pm)  # type: ignore[arg-type]
+    if not (
+        h1_m > 0  # type: ignore[operator]
+        and h2_m * 1000 >= 1300 * h1_m  # type: ignore[operator]
+        and h3_m * 1000 >= 1300 * h2_m  # type: ignore[operator]
+        and abs(h1_m - h1 * 1000) <= 1000  # type: ignore[operator]
+        and abs(h2_m - h2 * 1000) <= 1000  # type: ignore[operator]
+        and abs(h3_m - h3 * 1000) <= 1000  # type: ignore[operator]
+        and f1_pm_abs > 0
+        and e21_pm * e32_pm > 0
+        and abs(f1_pm - f1 * 1000) <= 1000  # type: ignore[operator]
+        and abs(f2_pm - f2 * 1000) <= 1000  # type: ignore[operator]
+        and abs(f3_pm - f3 * 1000) <= 1000  # type: ignore[operator]
+        and gci_ppm > 0  # type: ignore[operator]
+        and gci_ppm <= gci_pm * 1000  # type: ignore[operator]
+        and max(0, gci_pm - 1) * 1000 < gci_ppm  # type: ignore[operator]
+        and fs_den > 0  # type: ignore[operator]
+        and fs_num * 100 >= 125 * fs_den  # type: ignore[operator]
+    ):
+        return False
+    if h2_m * h2_m == h1_m * h3_m:  # type: ignore[operator]
+        if not (
+            e32_pm_abs > e21_pm_abs
+            and fs_num * e21_pm_abs * e21_pm_abs * 1_000_000 <= gci_ppm * fs_den * f1_pm_abs * (e32_pm_abs - e21_pm_abs)  # type: ignore[operator]
+            and fs_num * e21_pm_abs * e21_pm_abs * 1_000 <= gci_pm * fs_den * f1_pm_abs * (e32_pm_abs - e21_pm_abs)  # type: ignore[operator]
+            and fs_num * e21_pm_abs * e21_pm_abs * 1_000 <= max_gci_permille * fs_den * f1_pm_abs * (e32_pm_abs - e21_pm_abs)  # type: ignore[operator]
+        ):
+            return False
+        if check_abs:
+            return (
+                abs_ceil > 0  # type: ignore[operator]
+                and fs_num * e21_pm_abs * e21_pm_abs <= abs_ceil * fs_den * 1_000_000 * (e32_pm_abs - e21_pm_abs)  # type: ignore[operator]
+            )
+        return True
+    k_l = _strict_nonneg_int_opt(g.get("pLowerNum", 0))
+    d_l = _strict_nonneg_int_opt(g.get("pLowerDen", 1))
+    r21_lo_n = _strict_nonneg_int_opt(g.get("r21PowLoNum", 0))
+    r21_lo_d = _strict_nonneg_int_opt(g.get("r21PowLoDen", 1))
+    r21_hi_n = _strict_nonneg_int_opt(g.get("r21PowHiNum", 0))
+    r21_hi_d = _strict_nonneg_int_opt(g.get("r21PowHiDen", 1))
+    r32_hi_n = _strict_nonneg_int_opt(g.get("r32PowHiNum", 0))
+    r32_hi_d = _strict_nonneg_int_opt(g.get("r32PowHiDen", 1))
+    if any(v is None for v in (k_l, d_l, r21_lo_n, r21_lo_d, r21_hi_n, r21_hi_d, r32_hi_n, r32_hi_d)):
+        return False
+    if not (
+        0 < k_l <= 512  # type: ignore[operator]
+        and 0 < d_l <= 64  # type: ignore[operator]
+        and r21_lo_d > 0 and r21_hi_d > 0 and r32_hi_d > 0  # type: ignore[operator]
+        and r21_lo_n > r21_lo_d and r21_hi_n > r21_hi_d and r32_hi_n > r32_hi_d  # type: ignore[operator]
+        and (r21_lo_n ** d_l) * (h1_m ** k_l) <= (h2_m ** k_l) * (r21_lo_d ** d_l)  # type: ignore[operator]
+        and (h2_m ** k_l) * (r21_hi_d ** d_l) <= (r21_hi_n ** d_l) * (h1_m ** k_l)  # type: ignore[operator]
+        and (h3_m ** k_l) * (r32_hi_d ** d_l) <= (r32_hi_n ** d_l) * (h2_m ** k_l)  # type: ignore[operator]
+        and e21_pm_abs * r21_hi_n * (r32_hi_n - r32_hi_d) * r21_lo_d  # type: ignore[operator]
+            <= e32_pm_abs * (r21_lo_n - r21_lo_d) * r21_hi_d * r32_hi_d  # type: ignore[operator]
+        and fs_num * e21_pm_abs * r21_lo_d * 1_000_000  # type: ignore[operator]
+            <= gci_ppm * fs_den * f1_pm_abs * (r21_lo_n - r21_lo_d)  # type: ignore[operator]
+        and fs_num * e21_pm_abs * r21_lo_d * 1_000  # type: ignore[operator]
+            <= gci_pm * fs_den * f1_pm_abs * (r21_lo_n - r21_lo_d)  # type: ignore[operator]
+        and fs_num * e21_pm_abs * r21_lo_d * 1_000  # type: ignore[operator]
+            <= max_gci_permille * fs_den * f1_pm_abs * (r21_lo_n - r21_lo_d)  # type: ignore[operator]
+    ):
+        return False
+    if check_abs:
+        return (
+            abs_ceil > 0  # type: ignore[operator]
+            and fs_num * e21_pm_abs * r21_lo_d  # type: ignore[operator]
+                <= abs_ceil * fs_den * 1_000_000 * (r21_lo_n - r21_lo_d)  # type: ignore[operator]
+        )
+    return True
 
 
 def _wc_integrity(cad_hash: str, wc: dict[str, Any]) -> bool:
@@ -692,6 +829,7 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                 and (e21 * e32 > 0)
                 and ((g["h2Um"] * g["h2Um"] > g["h1Um"] * g["h3Um"]) or (abs(e21) < abs(e32)))
                 and g["gciFinePermille"] <= req["maxGciPermille"]
+                and _gci_primary_cert_sound(g, False, req["maxGciPermille"])
                 and st_ok
             ):
                 return "proved"
@@ -746,29 +884,19 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                     h1 = _strict_nonneg_int_opt(g.get("h1Um"))
                     h2 = _strict_nonneg_int_opt(g.get("h2Um"))
                     h3 = _strict_nonneg_int_opt(g.get("h3Um"))
-                    h1_m = _strict_nonneg_int_opt(g.get("h1Micro"))
-                    h2_m = _strict_nonneg_int_opt(g.get("h2Micro"))
-                    h3_m = _strict_nonneg_int_opt(g.get("h3Micro"))
                     f1 = _strict_int_opt(g.get("f1Scaled"))
                     f2 = _strict_int_opt(g.get("f2Scaled"))
                     f3 = _strict_int_opt(g.get("f3Scaled"))
-                    f1_pm = _strict_int_opt(g.get("f1Pm"))
-                    f2_pm = _strict_int_opt(g.get("f2Pm"))
-                    f3_pm = _strict_int_opt(g.get("f3Pm"))
+                    f1_pm = _strict_int_opt(g.get("f1Pm", 0))
+                    f2_pm = _strict_int_opt(g.get("f2Pm", 0))
+                    f3_pm = _strict_int_opt(g.get("f3Pm", 0))
                     gci_pm = _strict_nonneg_int_opt(g.get("gciFinePermille"))
-                    gci_ppm = _strict_nonneg_int_opt(g.get("gciFinePpm")) if "gciFinePpm" in g else None
-                    abs_ceil = _strict_nonneg_int_opt(g.get("gciFineAbsUmCeil")) if "gciFineAbsUmCeil" in g else None
-                    fs_num = _strict_nonneg_int_opt(g.get("gciFsNum", 125))
-                    fs_den = _strict_nonneg_int_opt(g.get("gciFsDen", 100))
+                    abs_ceil = _strict_nonneg_int_opt(g.get("gciFineAbsUmCeil", 0))
                     u_num = _strict_nonneg_int_opt(fem_obj.get("uNumUm"))
                     live_dg = _strict_nonneg_int_opt(fem_obj.get("liveDgUm"))
                     if any(
                         v is None
-                        for v in (
-                            h1, h2, h3, h1_m, h2_m, h3_m,
-                            f1, f2, f3, f1_pm, f2_pm, f3_pm,
-                            gci_pm, gci_ppm, abs_ceil, fs_num, fs_den, u_num, live_dg,
-                        )
+                        for v in (h1, h2, h3, f1, f2, f3, f1_pm, f2_pm, f3_pm, gci_pm, abs_ceil, u_num, live_dg)
                     ):
                         gci_ok = False
                     else:
@@ -776,44 +904,6 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                         e32 = f3 - f2  # type: ignore[operator]
                         e21_abs = abs(e21)
                         e32_abs = abs(e32)
-                        e21_pm = f2_pm - f1_pm  # type: ignore[operator]
-                        e32_pm = f3_pm - f2_pm  # type: ignore[operator]
-                        e21_pm_abs = abs(e21_pm)
-                        e32_pm_abs = abs(e32_pm)
-                        if h2_m * h2_m <= h1_m * h3_m:  # type: ignore[operator]
-                            e21_lo = max(0, e21_pm_abs - 2)
-                            denom_hi = (e32_pm_abs - e21_pm_abs) + 4
-                            primary_bound_ok = (
-                                e32_pm_abs > e21_pm_abs
-                                and fs_num * e21_lo * e21_lo <= abs_ceil * fs_den * 1_000_000 * denom_hi  # type: ignore[operator]
-                            )
-                        else:
-                            k_u = _strict_nonneg_int_opt(g.get("pUpperNum", 0))
-                            d_u = _strict_nonneg_int_opt(g.get("pUpperDen", 1))
-                            r21_lo_n = _strict_nonneg_int_opt(g.get("r21PowLoNum", 0))
-                            r21_lo_d = _strict_nonneg_int_opt(g.get("r21PowLoDen", 1))
-                            r21_hi_n = _strict_nonneg_int_opt(g.get("r21PowHiNum", 0))
-                            r21_hi_d = _strict_nonneg_int_opt(g.get("r21PowHiDen", 1))
-                            r32_lo_n = _strict_nonneg_int_opt(g.get("r32PowLoNum", 0))
-                            r32_lo_d = _strict_nonneg_int_opt(g.get("r32PowLoDen", 1))
-                            if any(v is None for v in (k_u, d_u, r21_lo_n, r21_lo_d, r21_hi_n, r21_hi_d, r32_lo_n, r32_lo_d)):
-                                primary_bound_ok = False
-                            else:
-                                e21_lo = max(0, e21_pm_abs - 2)
-                                e32_hi = e32_pm_abs + 2
-                                primary_bound_ok = (
-                                    0 < k_u <= 256  # type: ignore[operator]
-                                    and 0 < d_u <= 32  # type: ignore[operator]
-                                    and r21_lo_d > 0 and r21_hi_d > 0 and r32_lo_d > 0  # type: ignore[operator]
-                                    and r21_hi_n > r21_hi_d and r32_lo_n > r32_lo_d  # type: ignore[operator]
-                                    and (r21_lo_n ** d_u) * (h1_m ** k_u) <= (h2_m ** k_u) * (r21_lo_d ** d_u)  # type: ignore[operator]
-                                    and (h2_m ** k_u) * (r21_hi_d ** d_u) <= (r21_hi_n ** d_u) * (h1_m ** k_u)  # type: ignore[operator]
-                                    and (r32_lo_n ** d_u) * (h2_m ** k_u) <= (h3_m ** k_u) * (r32_lo_d ** d_u)  # type: ignore[operator]
-                                    and e21_lo * r21_lo_n * (r32_lo_n - r32_lo_d) * r21_hi_d  # type: ignore[operator]
-                                        >= e32_hi * (r21_hi_n - r21_hi_d) * r21_lo_d * r32_lo_d  # type: ignore[operator]
-                                    and fs_num * e21_lo * r21_hi_d  # type: ignore[operator]
-                                        <= abs_ceil * fs_den * 1_000_000 * (r21_hi_n - r21_hi_d)  # type: ignore[operator]
-                                )
                         gci_ok = (
                             g["mode"] == req["mode"]
                             and _norm_unit(g["unitSystem"]) == _norm_unit(run["unitSystem"])
@@ -822,27 +912,12 @@ def _eval_requirement_state(charter: dict[str, Any], pkg: dict[str, Any], req: d
                             and h1 > 0  # type: ignore[operator]
                             and h2 * 1000 >= 1300 * h1  # type: ignore[operator]
                             and h3 * 1000 >= 1300 * h2  # type: ignore[operator]
-                            and h1_m > 0  # type: ignore[operator]
-                            and h2_m * 1000 >= 1300 * h1_m  # type: ignore[operator]
-                            and h3_m * 1000 >= 1300 * h2_m  # type: ignore[operator]
-                            and abs(h1_m - h1 * 1000) <= 1000  # type: ignore[operator]
-                            and abs(h2_m - h2 * 1000) <= 1000  # type: ignore[operator]
-                            and abs(h3_m - h3 * 1000) <= 1000  # type: ignore[operator]
                             and f1 > 0 and f2 >= 0 and f3 >= 0  # type: ignore[operator]
                             and f1_pm > 0 and f2_pm >= 0 and f3_pm >= 0  # type: ignore[operator]
-                            and abs(f1_pm - f1 * 1000) <= 1000  # type: ignore[operator]
-                            and abs(f2_pm - f2 * 1000) <= 1000  # type: ignore[operator]
-                            and abs(f3_pm - f3 * 1000) <= 1000  # type: ignore[operator]
                             and (e21 * e32 > 0)
-                            and (e21_pm * e32_pm > 0)
                             and ((h2 * h2 > h1 * h3) or (e21_abs < e32_abs))  # type: ignore[operator]
                             and str(g["status"]).lower() == "pass"
-                            and abs_ceil > 0  # type: ignore[operator]
-                            and gci_ppm > 0  # type: ignore[operator]
-                            and gci_ppm <= gci_pm * 1000  # type: ignore[operator]
-                            and max(0, gci_pm - 1) * 1000 < gci_ppm  # type: ignore[operator]
-                            and fs_den > 0 and fs_num * 100 >= 125 * fs_den  # type: ignore[operator]
-                            and primary_bound_ok
+                            and _gci_primary_cert_sound(g, True, gci_pm)  # type: ignore[arg-type]
                             and f1_pm <= live_dg * 1_000_000 + 1  # type: ignore[operator]
                             and live_dg * 1_000_000 < f1_pm + 1_000_001  # type: ignore[operator]
                             and u_num >= abs_ceil  # type: ignore[operator]
@@ -1109,14 +1184,14 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
             and ("f3Pm" not in g or _strict_int_opt(g.get("f3Pm")) is not None)
             and ("gciFsNum" not in g or _strict_nonneg_int_opt(g.get("gciFsNum")) is not None)
             and ("gciFsDen" not in g or _strict_nonneg_int_opt(g.get("gciFsDen")) is not None)
-            and ("pUpperNum" not in g or _strict_nonneg_int_opt(g.get("pUpperNum")) is not None)
-            and ("pUpperDen" not in g or _strict_nonneg_int_opt(g.get("pUpperDen")) is not None)
+            and ("pLowerNum" not in g or _strict_nonneg_int_opt(g.get("pLowerNum")) is not None)
+            and ("pLowerDen" not in g or _strict_nonneg_int_opt(g.get("pLowerDen")) is not None)
             and ("r21PowLoNum" not in g or _strict_nonneg_int_opt(g.get("r21PowLoNum")) is not None)
             and ("r21PowLoDen" not in g or _strict_nonneg_int_opt(g.get("r21PowLoDen")) is not None)
             and ("r21PowHiNum" not in g or _strict_nonneg_int_opt(g.get("r21PowHiNum")) is not None)
             and ("r21PowHiDen" not in g or _strict_nonneg_int_opt(g.get("r21PowHiDen")) is not None)
-            and ("r32PowLoNum" not in g or _strict_nonneg_int_opt(g.get("r32PowLoNum")) is not None)
-            and ("r32PowLoDen" not in g or _strict_nonneg_int_opt(g.get("r32PowLoDen")) is not None)
+            and ("r32PowHiNum" not in g or _strict_nonneg_int_opt(g.get("r32PowHiNum")) is not None)
+            and ("r32PowHiDen" not in g or _strict_nonneg_int_opt(g.get("r32PowHiDen")) is not None)
         )
         if not (
             gci_ints_ok

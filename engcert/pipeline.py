@@ -320,8 +320,16 @@ _UNIT_NORM_SQ_LO = Fraction(999_998_000_001, 1_000_000_000_000)
 _UNIT_NORM_SQ_HI = Fraction(1_000_002_000_001, 1_000_000_000_000)
 
 
+def _is_ascii_visible_token(raw: Any) -> bool:
+    """R4-11 + R5-09 (§8.2, §9.3): Non-empty visible ASCII non-whitespace token (`0x21..0x7E`, no U+00A0).
+    Allows literal `*` and `?` in CalculiX NSET names without wildcard expansion (1:1 with FEMis and ccx)."""
+    if not isinstance(raw, str) or not raw:
+        return False
+    return all(33 <= ord(ch) <= 126 for ch in raw)
+
+
 def _is_ascii_trimmed_token(raw: Any) -> bool:
-    """R4-11 (§8.2): Non-empty visible ASCII non-whitespace token (`0x21..0x7E`, no wildcards, no U+00A0)."""
+    """CAD part-name token check (`0x21..0x7E`, forbidding `*` and `?` wildcards)."""
     if not isinstance(raw, str) or not raw:
         return False
     return all(33 <= ord(ch) <= 126 and ch not in ("*", "?") for ch in raw)
@@ -331,7 +339,7 @@ def _is_valid_canonical_direction(raw: Any) -> bool:
     """R3-12 + R4-12 (§8.1, 1:1 with FEMis & Lean): ONLY signed Cartesian axes `±x/±y/±z` or
     canonical unit normal `nx,ny,nz` matching `^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$` with
     `(1 - 10^-6)^2 <= nx^2 + ny^2 + nz^2 <= (1 + 10^-6)^2`."""
-    if not isinstance(raw, str) or not raw or not _is_ascii_trimmed_token(raw):
+    if not isinstance(raw, str) or not raw or not _is_ascii_visible_token(raw):
         return False
     if raw in _CANONICAL_AXIS_DIRS:
         return True
@@ -670,14 +678,14 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
             f"      f3Pm := {_lean_int(g.get('f3Pm', 0))},\n"
             f"      gciFsNum := {_lean_nat(g.get('gciFsNum', 125))},\n"
             f"      gciFsDen := {_lean_nat(g.get('gciFsDen', 100))},\n"
-            f"      pUpperNum := {_lean_nat(g.get('pUpperNum', 0))},\n"
-            f"      pUpperDen := {_lean_nat(g.get('pUpperDen', 1))},\n"
+            f"      pLowerNum := {_lean_nat(g.get('pLowerNum', 0))},\n"
+            f"      pLowerDen := {_lean_nat(g.get('pLowerDen', 1))},\n"
             f"      r21PowLoNum := {_lean_nat(g.get('r21PowLoNum', 0))},\n"
             f"      r21PowLoDen := {_lean_nat(g.get('r21PowLoDen', 1))},\n"
             f"      r21PowHiNum := {_lean_nat(g.get('r21PowHiNum', 0))},\n"
             f"      r21PowHiDen := {_lean_nat(g.get('r21PowHiDen', 1))},\n"
-            f"      r32PowLoNum := {_lean_nat(g.get('r32PowLoNum', 0))},\n"
-            f"      r32PowLoDen := {_lean_nat(g.get('r32PowLoDen', 1))}\n"
+            f"      r32PowHiNum := {_lean_nat(g.get('r32PowHiNum', 0))},\n"
+            f"      r32PowHiDen := {_lean_nat(g.get('r32PowHiDen', 1))}\n"
             "    }"
         )
 
@@ -1644,7 +1652,7 @@ def _validate_working_clearance_envelope(
             if not isinstance(sn, dict) or frozenset(sn.keys()) not in _SOURCE_NSETS_KEY_SETS:
                 return False, top_st
             for sk, sv in sn.items():
-                if not _is_ascii_trimmed_token(sv):
+                if not _is_ascii_visible_token(sv):
                     return False, top_st
             if sn["nset_a"].upper() == sn["nset_b"].upper():
                 return False, top_st
@@ -2087,8 +2095,8 @@ def audit_project(
             exp_cm = req.get("closureMode") if isinstance(req.get("closureMode"), str) else ""
             exp_dir = req.get("direction") if isinstance(req.get("direction"), str) else ""
             orient_valid = (
-                _is_ascii_trimmed_token(exp_na)
-                and _is_ascii_trimmed_token(exp_nb)
+                _is_ascii_visible_token(exp_na)
+                and _is_ascii_visible_token(exp_nb)
                 and exp_na.upper() != exp_nb.upper()
                 and exp_cm in _SOURCE_NSETS_METHODS
                 and (

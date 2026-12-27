@@ -105,10 +105,19 @@ def _gen_valid_bundle(seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
         "h1Um": 10000,
         "h2Um": 14000,
         "h3Um": 19600,
+        "h1Micro": 10_000_000,
+        "h2Micro": 14_000_000,
+        "h3Micro": 19_600_000,
         "f1Scaled": 105000,
         "f2Scaled": 104000,
         "f3Scaled": 100000,
-        "gciFinePermille": rng.randint(1, 20),
+        "f1Pm": 105_000_000,
+        "f2Pm": 104_000_000,
+        "f3Pm": 100_000_000,
+        "gciFsNum": 125,
+        "gciFsDen": 100,
+        "gciFinePermille": 4,
+        "gciFinePpm": 3969,
         "formalOrderMilli": 2000,
         "status": "pass",
     }
@@ -514,6 +523,24 @@ def test_anti_gaming_exploits_all_blocked_v41():
             c["requirements"][13].update({"direction": "6e-1,8e-1,0"}),
             e["workingClearances"][0]["fem"].update({"sourceDirection": "6e-1,8e-1,0", "uncertaintyKind": "intervalBound"}),
         )),
+        ("gci_forged_permille_and_ppm_r5_07", lambda c, e: (
+            c["requirements"][7].update({"maxGciPermille": 1}),
+            e["gci"][0].update({"gciFinePermille": 1, "gciFinePpm": 1}),
+        )),
+        ("wc_forged_permille_and_ppm_r5_07", lambda c, e: (
+            e["gci"][1].update({"gciFinePermille": 1, "gciFinePpm": 1}),
+        )),
+        ("wc_e1_less_forged_p4_r5_06", lambda c, e: (
+            e["gci"][1].update({
+                "h3Um": 3800, "h3Micro": 3_800_000,
+                "gciFineAbsUmCeil": 1,
+                "pLowerNum": 4, "pLowerDen": 1,
+                "r21PowLoNum": 16, "r21PowLoDen": 1,
+                "r21PowHiNum": 16, "r21PowHiDen": 1,
+                "r32PowHiNum": 130321, "r32PowHiDen": 10000,
+            }),
+            e["workingClearances"][0]["fem"].update({"uNumUm": 1}),
+        )),
         ("wc_live_dg_zero_vs_gci_f1_r3_09", lambda c, e: e["workingClearances"][0]["fem"].update({"liveDgUm": 0})),
         ("wc_live_dg_unverified_r3_09", lambda c, e: e["workingClearances"][0]["fem"].update({"liveDgVerified": False})),
         ("wc_typo_direction_r3_12", lambda c, e: (
@@ -556,11 +583,11 @@ def test_anti_gaming_exploits_all_blocked_v41():
     ev_rn["workingClearances"][0]["fem"].update({"sourceNsetA": "NSET_B", "sourceNsetB": "NSET_A", "sourceDirection": "-x"})
     _assert_lean_matches_python(ch_rn, ev_rn, expect_go=True, expect_outcome="PROVED")
 
-    # Positive control (R3-13): simultaneous NSET swap + canonical unit-normal vector inversion MUST be PROVED
+    # Positive control (R3-13 + R5-09 + R5-11): literal ASCII NSET with `*`/`?` + trailing-zero & `-0` unit normal flip -> PROVED
     ch_vec, ev_vec = copy.deepcopy(base_ch), copy.deepcopy(base_ev)
-    ch_vec["requirements"][13]["direction"] = "0.6,0.8,0"
-    ev_vec["gci"][1]["qoiKey"] = "clearance_closure_0.6,0.8,0_um:NSET_A:NSET_B"
-    ev_vec["workingClearances"][0]["fem"].update({"sourceNsetA": "NSET_B", "sourceNsetB": "NSET_A", "sourceDirection": "-0.6,-0.8,0"})
+    ch_vec["requirements"][13].update({"nsetA": "NSET*A", "nsetB": "NSET?B", "direction": "0.60,0.80,0.00"})
+    ev_vec["gci"][1]["qoiKey"] = "clearance_closure_-0.60,-0.80,-0.00_um:NSET?B:NSET*A"
+    ev_vec["workingClearances"][0]["fem"].update({"sourceNsetA": "NSET?B", "sourceNsetB": "NSET*A", "sourceDirection": "-0.6,-0.8,-0"})
     _assert_lean_matches_python(ch_vec, ev_vec, expect_go=True, expect_outcome="PROVED")
 
 
@@ -640,17 +667,37 @@ def test_500_row_rkd_package_proves_without_timeout():
 
 
 def test_gci_asymmetric_step_ratio_accepted_when_monotone():
-    """P1-3: Asymmetric grids where r21 > r32 (e.g. h=[1000, 3000, 4000], r21=3.0, r32=1.333)
-    legitimately have |e21| > |e32| under monotone convergence and MUST NOT be falsely rejected!"""
+    """P1-3 + R5-06: Asymmetric grids where r21 > r32 (e.g. h=[1000, 3000, 4000], r21=3.0, r32=1.333)
+    legitimately have |e21| > |e32| under monotone convergence and MUST NOT be falsely rejected when certified!"""
     ch, ev = _gen_valid_bundle(202)
+    # p* = 1.622...; certified lower bound p_lo = 3/2 = 1.5 <= p*:
+    # 3^1.5 = 5.19615242..., (4/3)^1.5 = 1.53960071..., G(1.5) = 0.6681 <= e32/e21 = 0.75, GCI_rel(1.5) = 1.1916‰ -> 1192 ppm, 2‰
     ev["gci"][0].update(
         {
             "h1Um": 1000,
             "h2Um": 3000,
             "h3Um": 4000,
+            "h1Micro": 1_000_000,
+            "h2Micro": 3_000_000,
+            "h3Micro": 4_000_000,
             "f1Scaled": 1000,
             "f2Scaled": 1004,
             "f3Scaled": 1007,
+            "f1Pm": 1_000_000,
+            "f2Pm": 1_004_000,
+            "f3Pm": 1_007_000,
+            "gciFsNum": 125,
+            "gciFsDen": 100,
+            "gciFinePermille": 2,
+            "gciFinePpm": 1192,
+            "pLowerNum": 3,
+            "pLowerDen": 2,
+            "r21PowLoNum": 5_196_152,
+            "r21PowLoDen": 1_000_000,
+            "r21PowHiNum": 5_196_153,
+            "r21PowHiDen": 1_000_000,
+            "r32PowHiNum": 1_539_601,
+            "r32PowHiDen": 1_000_000,
             "status": "pass",
         }
     )
