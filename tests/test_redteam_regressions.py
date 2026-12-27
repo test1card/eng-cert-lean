@@ -5228,6 +5228,42 @@ def test_rt43_astra_triad11_round5_all(tmp_path: Path):
         )
         assert rr["analysisKind"] == "buckling" and rr["hasPrestressedStaticStep"] is exp_pre, (tag_e3, rr)
 
+    # R5-08 (Round 6): Echoed-input + execution section MAPDL log MUST also reject LOAD STEP=99 (and accept LOAD STEP=1)!
+    for tag_ec, ls_val, exp_pre in (("echo_step1", 1, True), ("echo_step99", 99, False)):
+        op_ec = e3_dir / f"{tag_ec}.out"
+        op_ec.write_text(
+            "ANTYPE,STATIC\nPSTRES,ON\nSOLVE\nFSUM\nANTYPE,BUCKLE\nSOLVE\n"
+            "***** MAPDL SOLVE    COMMAND *****\n"
+            f"SET COMMAND GOT LOAD STEP={ls_val} SUBSTEP=1 CUMULATIVE ITERATION=1\n"
+            "*GET RFX FROM FSUM ITEM=ITEM FX VALUE= 30.0\n"
+            "PERFORM A BUCKLING ANALYSIS\n"
+            "*GET BF1 FROM ACTI ITEM=SET FREQ VALUE= 6.5\nRUN COMPLETED\n",
+            encoding="utf-8",
+        )
+        pr_ec = e3_dir / f"{tag_ec}_pr.json"
+        pr_ec.write_text(json.dumps({"solver_sha256": sha256_file(op_ec), "step_sha256": rev_b_sha}), encoding="utf-8")
+        rr_ec, _ = extract_solver_run(
+            {"runId": f"r_{tag_ec}", "mode": "cryo_4K_70K", "unitSystem": "SI_m_kg_s", "path": str(op_ec), "provenanceManifestPath": str(pr_ec)},
+            base_dir=e3_dir,
+        )
+        assert rr_ec["analysisKind"] == "buckling" and rr_ec["hasPrestressedStaticStep"] is exp_pre, (tag_ec, rr_ec)
+
+    # R5-08 (Round 6): Inline log MUST NOT match future solves after the reaction line!
+    op_fut = e3_dir / "inline_future_step.out"
+    op_fut.write_text(
+        "ANTYPE,STATIC\nPSTRES,ON\nSOLVE\n"
+        "LOAD STEP=2 SUBSTEP=1 TIME=2.0\n*GET RFX FROM FSUM ITEM=ITEM FX VALUE= 30.0\n"
+        "SOLVE\nANTYPE,BUCKLE\nBUCKLING ANALYSIS\n*GET BF1 FROM ACTI ITEM=SET FREQ VALUE= 6.5\nRUN COMPLETED\n",
+        encoding="utf-8",
+    )
+    pr_fut = e3_dir / "inline_future_step_pr.json"
+    pr_fut.write_text(json.dumps({"solver_sha256": sha256_file(op_fut), "step_sha256": rev_b_sha}), encoding="utf-8")
+    rr_fut, _ = extract_solver_run(
+        {"runId": "r_fut", "mode": "cryo_4K_70K", "unitSystem": "SI_m_kg_s", "path": str(op_fut), "provenanceManifestPath": str(pr_fut)},
+        base_dir=e3_dir,
+    )
+    assert rr_fut["analysisKind"] == "buckling" and rr_fut["hasPrestressedStaticStep"] is False, rr_fut
+
     # --- R5-09 (E8): Literal §8.2 ASCII NSET names with `*` and `?` pass without wildcard expansion! ---
     ch_iv = copy.deepcopy(base_ch)
     ch_iv["requirements"] = [r for r in ch_iv["requirements"] if r["type"] != "gciConverged"]

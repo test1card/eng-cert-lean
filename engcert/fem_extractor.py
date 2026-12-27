@@ -2629,6 +2629,7 @@ _MAPDL_PSTRES_ON_CMD_RE = re.compile(r"^PSTRES\s*,\s*(ON|1)(?:\s*,|\s*$)")
 _MAPDL_PSTRES_OFF_CMD_RE = re.compile(r"^PSTRES\s*,\s*(OFF|0)(?:\s*,|\s*$)")
 _MAPDL_SOLVE_CMD_RE = re.compile(r"^(?:\d+\s+)?SOLVE(?:\s*,|\s*$)")
 _MAPDL_EXEC_SOLVE_RE = re.compile(r"MAPDL\s+SOLVE\s+COMMAND")
+_MAPDL_EXEC_STEP_COMPLETED_RE = re.compile(r"\*{3}\s+LOAD\s+STEP\s+(\d+)\s+SUBSTEP\s+\d+\s+COMPLETED")
 _MAPDL_FSUM_CMD_RE = re.compile(r"^(?:\d+\s+)?(?:FSUM\b|\*GET\s*,[^!\n]*,\s*FSUM\b)")
 _MAPDL_TUNIF_RE = re.compile(r"\bTUNIF\s*,")
 _MAPDL_BF_TEMP_RE = re.compile(r"\bBFE?\s*,[^!\n]*,\s*TEMP\b")
@@ -2958,10 +2959,12 @@ def detect_analysis_kind_details(
     last_analysis_type = ""
     pstres_active = False
     cur_antype = ""
+    cur_solu_step = 0
     static_antype_lines: list[int] = []
     buckle_antype_lines: list[int] = []
     static_solves: list[dict[str, Any]] = []
     exec_solve_lines: list[int] = []
+    exec_completed_steps: list[tuple[int, int]] = []
     fsum_cmd_lines: list[int] = []
     buckle_exec_lines: list[int] = []
 
@@ -2989,6 +2992,8 @@ def detect_analysis_kind_details(
                         or stmt.startswith("C***")
                     ):
                         continue
+                    if stmt == "/SOLU" or stmt.startswith("/SOLU,"):
+                        cur_solu_step = 0
                     m_ant = _MAPDL_ANTYPE_RE.match(stmt)
                     if m_ant:
                         arg = m_ant.group(1)
@@ -2997,31 +3002,39 @@ def detect_analysis_kind_details(
                             has_s = True
                             last_antype = "static"
                             cur_antype = "static"
+                            cur_solu_step = 0
                             static_antype_lines.append(lineno)
                         elif arg in ("1", "BUCKLE") or arg.startswith("BUCK"):
                             has_b = True
                             last_antype = "buckling"
                             cur_antype = "buckling"
+                            cur_solu_step = 0
                             buckle_antype_lines.append(lineno)
                         elif arg in ("2", "MODAL") or arg.startswith("MODA"):
                             has_m = True
                             last_antype = "modal"
                             cur_antype = "modal"
+                            cur_solu_step = 0
                     if _MAPDL_PSTRES_OFF_CMD_RE.match(stmt):
                         pstres_active = False
                     elif _MAPDL_PSTRES_ON_CMD_RE.match(stmt):
                         pstres_active = True
                     if _MAPDL_SOLVE_CMD_RE.match(stmt):
                         if cur_antype == "static":
+                            cur_solu_step += 1
                             static_solves.append(
                                 {
                                     "step_idx": len(static_solves) + 1,
+                                    "local_step": cur_solu_step,
                                     "line": lineno,
                                     "pstres_active": pstres_active,
                                 }
                             )
                 if _MAPDL_EXEC_SOLVE_RE.search(code):
                     exec_solve_lines.append(lineno)
+                m_ec = _MAPDL_EXEC_STEP_COMPLETED_RE.search(code)
+                if m_ec:
+                    exec_completed_steps.append((lineno, int(m_ec.group(1))))
                 if _MAPDL_FSUM_CMD_RE.match(code):
                     fsum_cmd_lines.append(lineno)
                 if _MAPDL_TUNIF_RE.search(code) or _MAPDL_BF_TEMP_RE.search(code):
@@ -3085,21 +3098,49 @@ def detect_analysis_kind_details(
                             inline_ok = False
                             break
                         r_step = r_ent.get("step")
-                        if isinstance(r_step, int) and not isinstance(r_step, bool) and r_step > 0:
-                            # R5-08: Explicit LOAD STEP=N MUST match an actual solved prestressed static step
-                            # (empty step_matches like LOAD STEP=99 MUST fail closed!).
-                            step_matches = [s for s in solves_before_buckle if s["step_idx"] == r_step]
+                        if isinstance(r_step, int) and not isinstance(r_step, bool):
+                            # R5-08: Explicit LOAD STEP=N MUST match an already-solved prestressed static step
+                            # strictly within `prev_solves` (never future solves or nonexistent step=99!).
+                            if r_step <= 0:
+                                inline_ok = False
+                                break
+                            step_matches = [
+                                s for s in prev_solves
+                                if s["local_step"] == r_step or s["step_idx"] == r_step
+                            ]
                             if not step_matches or not step_matches[-1]["pstres_active"]:
                                 inline_ok = False
                                 break
                     echoed_fsum_ok = bool(fsum_cmd_lines) and all(fc < final_buckle_ant for fc in fsum_cmd_lines)
                     post_echo_solves = [el for el in exec_solve_lines if el > final_buckle_ant]
-                    exec_section_ok = (
-                        echoed_fsum_ok
-                        and bool(post_echo_solves)
-                        and bool(buckle_exec_lines)
-                        and all(min(post_echo_solves) < int(r_ent["line"]) < exec_cutoff for r_ent in rx_entries)
-                    )
+                    exec_section_ok = False
+                    if echoed_fsum_ok and bool(post_echo_solves) and bool(buckle_exec_lines):
+                        first_exec_solve = min(post_echo_solves)
+                        solves_before_fsum = [s for s in solves_before_buckle if s["line"] < max(fsum_cmd_lines)]
+                        valid_fsum_steps = (
+                            {s["local_step"] for s in solves_before_fsum}
+                            | {s["step_idx"] for s in solves_before_fsum}
+                        )
+                        exec_section_ok = bool(solves_before_fsum)
+                        for r_ent in rx_entries:
+                            ln_r = int(r_ent["line"])
+                            if not (first_exec_solve < ln_r < exec_cutoff):
+                                exec_section_ok = False
+                                break
+                            r_step = r_ent.get("step")
+                            if isinstance(r_step, int) and not isinstance(r_step, bool):
+                                if r_step <= 0 or r_step not in valid_fsum_steps:
+                                    exec_section_ok = False
+                                    break
+                                # R5-08 (Round 6): When real MAPDL execution records `*** LOAD STEP N ... COMPLETED`,
+                                # verify `r_step` actually completed between `first_exec_solve` and `ln_r`!
+                                prior_completed = [
+                                    st for (ln_c, st) in exec_completed_steps
+                                    if first_exec_solve < ln_c < ln_r
+                                ]
+                                if prior_completed and r_step not in prior_completed:
+                                    exec_section_ok = False
+                                    break
                     if inline_ok or exec_section_ok:
                         prestress = True
             return "buckling", prestress, has_explicit_hdr
