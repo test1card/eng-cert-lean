@@ -214,12 +214,40 @@ def _req_entities(req: dict[str, Any]) -> set[tuple[str, str]]:
     return ents
 
 
+def _infer_thermal_modes(charter: dict[str, Any]) -> set[str]:
+    """Triad 1.2 §7.1: Identify thermal modes strictly from explicit ModeSpec `physicsTags`/`physics_tags`
+    or presence of heat/temperature metrics in that mode (ZERO cryo/hot mode-name regex bias!)."""
+    thermal: set[str] = set()
+    for ms in charter.get("requiredModes", []):
+        if isinstance(ms, dict) and ms.get("name"):
+            tags = ms.get("physicsTags") or ms.get("physics_tags") or []
+            if isinstance(tags, list) and any(str(t).strip().lower() == "thermal" for t in tags):
+                thermal.add(str(ms["name"]))
+    for req in charter.get("requirements", []):
+        if not isinstance(req, dict):
+            continue
+        mode = str(req.get("mode") or "")
+        metric = str(req.get("metric") or req.get("qoiKey") or "").lower()
+        if mode and any(k in metric for k in ("temp", "t_max", "t_min", "heat", "thermal")):
+            thermal.add(mode)
+    for treq in charter.get("triadRequirements", []):
+        if not isinstance(treq, dict):
+            continue
+        mode = str(treq.get("mode") or "")
+        crit = treq.get("criterion") or {}
+        metric = str(crit.get("metric") or "").lower()
+        if mode and any(k in metric for k in ("temp", "t_max", "t_min", "heat", "thermal")):
+            thermal.add(mode)
+    return thermal
+
+
 def _match_requirement_by_facet(
     req: dict[str, Any],
     *,
     facet: str,
     target: str,
     deps: list[str],
+    thermal_modes: set[str] | None = None,
 ) -> tuple[bool, str, str]:
     """Return `(is_affected, action, reason)` where action is `rerun_and_reverify` or `reverify_only`."""
     rtype = str(req["type"])
@@ -260,7 +288,7 @@ def _match_requirement_by_facet(
     if facet == "temp_limit":
         if req_scoped_this_facet:
             return False, "", ""
-        if any(k in metric for k in _TEMP_ONLY_METRICS) or any(k in mode.lower() for k in ("cryo", "thermal", "hot")):
+        if any(k in metric for k in _TEMP_ONLY_METRICS) or (thermal_modes is not None and mode in thermal_modes):
             if rtype in _PURE_THRESHOLD_REQ_TYPES:
                 return True, "reverify_only", "temp_limit changes requirement comparison & interval precision check"
         if rtype == "externalCheckPassed" and scope == "cots_envelope":
@@ -343,6 +371,7 @@ def compute_invalidation_impact(
 
     reqs = list(charter.get("requirements", []))
     deps_by_req = _collect_depends_on(charter)
+    thermal_modes = _infer_thermal_modes(charter)
     all_declared_deps = {d for ds in deps_by_req.values() for d in ds}
 
     unknown_changes: list[str] = []
@@ -376,6 +405,7 @@ def compute_invalidation_impact(
                     facet=facet,
                     target=target,
                     deps=deps_by_req.get(rid, []),
+                    thermal_modes=thermal_modes,
                 )
                 if is_aff:
                     matched_any = True

@@ -6,8 +6,11 @@ Used by the randomized logic fuzzer to cross-check Lean 4 kernel verdicts (`PROV
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -174,13 +177,88 @@ def _norm_ak(k: Any) -> str:
     return _ANALYSIS_KIND_MAP[k] if isinstance(k, str) and k in _ANALYSIS_KIND_MAP else "unknown"
 
 
+_AXIS_RATVEC3: dict[str, tuple[int, int, int, int]] = {
+    "+x": (1, 0, 0, 1),
+    "-x": (-1, 0, 0, 1),
+    "+y": (0, 1, 0, 1),
+    "-y": (0, -1, 0, 1),
+    "+z": (0, 0, 1, 1),
+    "-z": (0, 0, -1, 1),
+}
+_NON_DIR_CLOSURE_METHODS = frozenset({"radial_xy", "radial_xz", "radial_yz", "omnidirectional"})
+
+
+def _parse_ratvec3(raw: Any) -> tuple[int, int, int, int]:
+    """Triad 1.2 §7.2: 1:1 mirror of pipeline `_parse_direction_to_ratvec3` -> `(nx, ny, nz, den)`."""
+    if not isinstance(raw, str) or not raw or not _is_valid_nset_name(raw):
+        return (0, 0, 0, 0)
+    if raw in _AXIS_RATVEC3:
+        return _AXIS_RATVEC3[raw]
+    parts = raw.split(",")
+    if len(parts) != 3:
+        return (0, 0, 0, 0)
+    fracs: list[Fraction] = []
+    for p in parts:
+        if not _DEC_TOK_RE.match(p):
+            return (0, 0, 0, 0)
+        try:
+            d = Decimal(p)
+        except InvalidOperation:
+            return (0, 0, 0, 0)
+        if not d.is_finite():
+            return (0, 0, 0, 0)
+        fracs.append(Fraction(d))
+    den = math.lcm(fracs[0].denominator, fracs[1].denominator, fracs[2].denominator)
+    nx = int(fracs[0] * den)
+    ny = int(fracs[1] * den)
+    nz = int(fracs[2] * den)
+    g = math.gcd(abs(nx), abs(ny), abs(nz), den)
+    if g > 1:
+        nx //= g
+        ny //= g
+        nz //= g
+        den //= g
+    return (nx, ny, nz, den)
+
+
+def _ratvec3_is_unit(v: tuple[int, int, int, int]) -> bool:
+    nx, ny, nz, den = v
+    if den <= 0:
+        return False
+    norm_sq = abs(nx * nx + ny * ny + nz * nz)
+    d_sq = den * den
+    return (
+        999_998_000_001 * d_sq <= norm_sq * 1_000_000_000_000
+        and norm_sq * 1_000_000_000_000 <= 1_000_002_000_001 * d_sq
+    )
+
+
+def _ratvec3_same_dir(u: tuple[int, int, int, int], v: tuple[int, int, int, int]) -> bool:
+    return (
+        u[3] > 0 and v[3] > 0
+        and u[0] * v[3] == v[0] * u[3]
+        and u[1] * v[3] == v[1] * u[3]
+        and u[2] * v[3] == v[2] * u[3]
+    )
+
+
+def _ratvec3_opposite_dir(u: tuple[int, int, int, int], v: tuple[int, int, int, int]) -> bool:
+    return (
+        u[3] > 0 and v[3] > 0
+        and u[0] * v[3] == -(v[0] * u[3])
+        and u[1] * v[3] == -(v[1] * u[3])
+        and u[2] * v[3] == -(v[2] * u[3])
+    )
+
+
 def metric_allowed_for_analysis_kind(metric: str, ak_raw: Any) -> bool:
+    """Triad 1.2 §2: 1:1 mirror of Lean `EngCert.Core.metricAllowedForAnalysisKind` (fail-closed `False` on unknown!)."""
     ak = _norm_ak(ak_raw)
     if ak == "unknown":
         return False
-    if metric == "mesh_mass_g":
+    if metric in ("mesh_mass_g", "single_layer_pct"):
         return True
-    if metric in ("max_temp_mK", "min_temp_mK") or metric.startswith(("temp_", "heat_")):
+    if metric in ("max_temp_mK", "min_temp_mK") or metric.startswith(("temp_", "heat_", "energy_", "thermal_", "delta_temp_")):
         return ak in ("thermal", "thermoMechanical")
     if metric.startswith("mode_"):
         return ak == "modal"
@@ -190,9 +268,9 @@ def metric_allowed_for_analysis_kind(metric: str, ak_raw: Any) -> bool:
         return ak in ("static", "thermoMechanical")
     if metric in (
         "max_disp_um", "max_mises_kPa", "stress_elset_coverage_permille", "rf_boundary_coverage_permille"
-    ) or metric.startswith("applied_pressure_kPa"):
+    ) or metric.startswith(("applied_pressure_kPa", "contact_area_")):
         return ak in ("static", "thermoMechanical")
-    return True
+    return False
 
 
 def metric_allowed_for_run(metric: str, run: dict[str, Any]) -> bool:
@@ -477,6 +555,8 @@ def check_rkd_package(rc: dict[str, Any], cad_hash: str, pkg: dict[str, Any]) ->
             return False
     elif allowed_std and any(st not in allowed_std for st in cited_std):
         return False
+    if pkg.get("missingMassItems"):
+        return False
     return True
 
 
@@ -511,50 +591,61 @@ def _clearance_orientation_matches(
         return False
     if not isinstance(s_dir, str) or not isinstance(exp_dir, str):
         return False
+    s_vec = _parse_ratvec3(s_dir) if s_dir else (0, 0, 0, 0)
+    exp_vec = _parse_ratvec3(exp_dir) if exp_dir else (0, 0, 0, 0)
     if exp_method == "directional":
-        if not (_is_valid_direction(exp_dir) and _is_valid_direction(s_dir)):
-            return False
-        c_exp = _canon_direction(exp_dir)
-        c_src = _canon_direction(s_dir)
-        inv = _invert_direction(exp_dir)
-        return bool(c_exp) and bool(c_src) and (
-            (s_a == exp_a and s_b == exp_b and c_src == c_exp)
-            or (s_a == exp_b and s_b == exp_a and bool(inv) and c_src == inv)
+        return _ratvec3_is_unit(exp_vec) and _ratvec3_is_unit(s_vec) and (
+            (s_a == exp_a and s_b == exp_b and _ratvec3_same_dir(s_vec, exp_vec))
+            or (s_a == exp_b and s_b == exp_a and _ratvec3_opposite_dir(s_vec, exp_vec))
         )
-    return s_dir == "" and exp_dir == "" and ((s_a == exp_a and s_b == exp_b) or (s_a == exp_b and s_b == exp_a))
+    return s_dir == "" and exp_dir == "" and s_vec[3] == 0 and exp_vec[3] == 0 and (
+        (s_a == exp_a and s_b == exp_b) or (s_a == exp_b and s_b == exp_a)
+    )
 
 
 def _expand_qoi_dir_shorthand(d: str) -> str:
     return {"x": "+x", "y": "+y", "z": "+z"}.get(d, d)
 
 
+def _parse_qoi_clearance_orientation(qoi_key: Any) -> tuple[str, str, str, tuple[int, int, int, int]]:
+    if not isinstance(qoi_key, str) or not qoi_key.startswith("clearance_closure_") or "_um:" not in qoi_key:
+        return ("", "", "", (0, 0, 0, 0))
+    idx = qoi_key.find("_um:")
+    mid = qoi_key[len("clearance_closure_"):idx]
+    rest = qoi_key[idx + len("_um:"):]
+    parts = rest.split(":")
+    if len(parts) != 2:
+        return ("", "", "", (0, 0, 0, 0))
+    q_a, q_b = parts[0], parts[1]
+    if not _is_valid_nset_name(q_a) or not _is_valid_nset_name(q_b):
+        return ("", "", "", (0, 0, 0, 0))
+    if mid in _NON_DIR_CLOSURE_METHODS:
+        return (mid, q_a, q_b, (0, 0, 0, 0))
+    q_dir = _expand_qoi_dir_shorthand(mid)
+    vec = _parse_ratvec3(q_dir)
+    if vec[3] <= 0:
+        return ("", "", "", (0, 0, 0, 0))
+    return ("directional", q_a, q_b, vec)
+
+
 def _gci_qoi_matches_clearance(qoi_key: Any, exp_a: Any, exp_b: Any, exp_method: Any, exp_dir: Any) -> bool:
-    if not isinstance(qoi_key, str):
-        return False
+    q_method, q_a, q_b, q_vec = _parse_qoi_clearance_orientation(qoi_key)
     if not (_is_valid_nset_name(exp_a) and _is_valid_nset_name(exp_b)) or _ascii_upper(exp_a) == _ascii_upper(exp_b):
         return False
-    if not isinstance(exp_method, str) or exp_method not in _VALID_CLOSURE_METHODS or not isinstance(exp_dir, str):
+    if not isinstance(exp_method, str) or exp_method not in _VALID_CLOSURE_METHODS or q_method != exp_method:
         return False
+    if not (_is_valid_nset_name(q_a) and _is_valid_nset_name(q_b)) or _ascii_upper(q_a) == _ascii_upper(q_b):
+        return False
+    if not isinstance(exp_dir, str):
+        return False
+    exp_vec = _parse_ratvec3(exp_dir) if exp_dir else (0, 0, 0, 0)
     if exp_method == "directional":
-        if not _is_valid_direction(exp_dir):
-            return False
-        pfx = "clearance_closure_"
-        sfx_fwd = f"_um:{exp_a}:{exp_b}"
-        sfx_inv = f"_um:{exp_b}:{exp_a}"
-        c_exp = _canon_direction(exp_dir)
-        inv = _invert_direction(exp_dir)
-        fwd_ok = False
-        if qoi_key.startswith(pfx) and qoi_key.endswith(sfx_fwd) and len(qoi_key) >= len(pfx) + len(sfx_fwd):
-            q_dir = _expand_qoi_dir_shorthand(qoi_key[len(pfx) : len(qoi_key) - len(sfx_fwd)])
-            fwd_ok = _is_valid_direction(q_dir) and bool(c_exp) and _canon_direction(q_dir) == c_exp
-        inv_ok = False
-        if qoi_key.startswith(pfx) and qoi_key.endswith(sfx_inv) and len(qoi_key) >= len(pfx) + len(sfx_inv):
-            q_dir = _expand_qoi_dir_shorthand(qoi_key[len(pfx) : len(qoi_key) - len(sfx_inv)])
-            inv_ok = _is_valid_direction(q_dir) and bool(inv) and _canon_direction(q_dir) == inv
-        return fwd_ok or inv_ok
-    return exp_dir == "" and qoi_key in (
-        f"clearance_closure_{exp_method}_um:{exp_a}:{exp_b}",
-        f"clearance_closure_{exp_method}_um:{exp_b}:{exp_a}",
+        return _ratvec3_is_unit(exp_vec) and _ratvec3_is_unit(q_vec) and (
+            (q_a == exp_a and q_b == exp_b and _ratvec3_same_dir(q_vec, exp_vec))
+            or (q_a == exp_b and q_b == exp_a and _ratvec3_opposite_dir(q_vec, exp_vec))
+        )
+    return exp_dir == "" and exp_vec[3] == 0 and q_vec[3] == 0 and (
+        (q_a == exp_a and q_b == exp_b) or (q_a == exp_b and q_b == exp_a)
     )
 
 
@@ -1063,6 +1154,45 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     failed_hw = _collect_failed_experimental_reqs(charter)
     if failed_hw:
         errs.append(f"[CHARTER/HARDWARE] Failed physical hardware test(s): {failed_hw}")
+    # Triad 1.2 §1: 1:1 mirror of Lean `VcrmEntryValid` + `vcrmBindings`
+    treqs = list(charter.get("triadRequirements") or [])
+    if treqs:
+        covered_vcrm: set[str] = set()
+        for r in reqs:
+            rid = str(r.get("reqId") or "").strip()
+            if rid:
+                covered_vcrm.add(rid)
+            for cid in (r.get("coversVcrmIds") or []):
+                if isinstance(cid, str) and cid.strip():
+                    covered_vcrm.add(cid.strip())
+        seen_tids: list[str] = []
+        failed_hw_set = set(failed_hw)
+        for tr in treqs:
+            if not isinstance(tr, dict):
+                errs.append("[VCRM] Non-object triadRequirement")
+                continue
+            tid = str(tr.get("id") or "").strip()
+            seen_tids.append(tid)
+            if not tid:
+                errs.append("[VCRM] Empty triadRequirement id")
+                continue
+            excl = bool(tr.get("excluded", False))
+            excl_reason = str(tr.get("exclusion_reason") or "").strip().strip("\ufeff").strip()
+            a_st = str(tr.get("analysis_status", "PENDING")).strip().upper()
+            imp_fail = a_st in ("FAIL", "REFUTED")
+            exp_fail = tid in failed_hw_set
+            if excl:
+                if not excl_reason:
+                    errs.append(f"[VCRM/{tid}] Excluded entry lacks non-blank exclusionReason")
+            else:
+                if imp_fail:
+                    errs.append(f"[VCRM/{tid}] Imported analysis_status={a_st}")
+                if exp_fail:
+                    errs.append(f"[VCRM/{tid}] Failed hardware/experimental status")
+                if tid not in covered_vcrm:
+                    errs.append(f"[VCRM/{tid}] Mandatory VCRM entry not covered by any Charter requirement")
+        if not _all_distinct(seen_tids):
+            errs.append("[VCRM] Duplicate triadRequirements id")
     for ms in charter.get("requiredModes", []):
         if not any(_req_covers_mode(r, ms) for r in reqs):
             errs.append(f"[CHARTER/MODE] Uncovered {ms['kind']} mode: {ms['name']}")

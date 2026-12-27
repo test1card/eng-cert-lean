@@ -104,6 +104,7 @@ inductive Requirement where
       (expectedNsetB : String := "")
       (expectedClosureMode : String := "")
       (expectedDirection : String := "")
+      (expectedDirVec : RatVec3 := {})
   | cadLowerBound       (reqId metric : String) (minVal : Int)
   | cadUpperBound       (reqId metric : String) (maxVal : Int)
   | rkdPackage          (reqId mode packageId : String) (rkdCharter : RkdCharter)
@@ -153,6 +154,39 @@ def Requirement.coversMode (ms : ModeSpec) : Requirement → Prop
 instance (ms : ModeSpec) (r : Requirement) : Decidable (r.coversMode ms) := by
   cases r <;> (unfold Requirement.coversMode; infer_instance)
 
+/-- Triad 1.2 §1: Stage-aware VCRM entry mirrored from `triadRequirements` into the Lean Charter.
+    Every mandatory (non-excluded) entry MUST be covered by ≥ 1 executable Lean `Requirement`
+    (by exact `reqId` OR `vcrmBindings` 1-to-many decomposition) and MUST have `importedAnalysisFailed = false`
+    and `experimentalFailed = false`. Excluded entries MUST provide a non-blank `exclusionReason`. -/
+structure VcrmEntry where
+  reqId                  : String
+  mode                   : String
+  stage                  : String := "analysis"
+  excluded               : Bool := false
+  exclusionReason        : String := ""
+  importedAnalysisFailed : Bool := false
+  experimentalFailed     : Bool := false
+  deriving Repr, DecidableEq
+
+/-- True iff Charter `Requirement r` covers VCRM ID `vcrmId` (direct ID match or explicit `vcrmBindings`). -/
+def reqCoversVcrmId (bindings : List (String × List String)) (r : Requirement) (vcrmId : String) : Bool :=
+  r.id == vcrmId ||
+  bindings.any (fun p => p.1 == r.id && p.2.contains vcrmId)
+
+/-- Triad 1.2 §1 mandatory VCRM coverage predicate (closes Astra §1.2 unbound-FAIL/PASS loophole!). -/
+def VcrmEntryValid (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) : Prop :=
+  e.reqId ≠ "" ∧
+  e.experimentalFailed = false ∧
+  if e.excluded = true then
+    hasNonBlankChar e.exclusionReason = true
+  else
+    e.importedAnalysisFailed = false ∧
+    (∃ r ∈ reqs, reqCoversVcrmId bindings r e.reqId = true)
+
+instance (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) :
+    Decidable (VcrmEntryValid reqs bindings e) := by
+  unfold VcrmEntryValid; infer_instance
+
 /-- Stage 1: Frozen Charter (stored & hashed separately from evidence/extraction manifests). -/
 structure Charter where
   projectName            : String
@@ -163,6 +197,8 @@ structure Charter where
   allowedCollisions      : List AllowedCollision
   requirements           : List Requirement
   failedExperimentalReqs : List String := []  -- Triad 1.1 §3: any failed hardware test forces NO-GO!
+  vcrmEntries            : List VcrmEntry := []  -- Triad 1.2 §1: mandatory VCRM <-> Charter coverage
+  vcrmBindings           : List (String × List String) := []  -- (charterReqId, coversVcrmIds)
   deriving Repr, DecidableEq
 
 /-- Stage 2: Raw STEP geometry evidence extracted via isolated FreeCAD/OpenCASCADE. -/
@@ -453,24 +489,19 @@ instance (rkds : List RkdEvidence) (bid : String) (ec : ExternalCheckRecord) :
     and FEM `source_nsets` MUST strictly match (or simultaneously swap NSETs with inverted axis/unit-normal).
     Changing FEM JSON provenance labels NEVER bypasses orientation or live solver closure checks! -/
 def WorkingClearanceOrientationBound (wc : WorkingClearanceRecord)
-    (expNsetA expNsetB expMethod expDir : String) : Prop :=
+    (expNsetA expNsetB expMethod expDir : String) (expDirVec : RatVec3) : Prop :=
   clearanceOrientationMatches
-    wc.fem.sourceNsetA wc.fem.sourceNsetB wc.fem.sourceMethod wc.fem.sourceDirection
-    expNsetA expNsetB expMethod expDir = true
+    wc.fem.sourceNsetA wc.fem.sourceNsetB wc.fem.sourceMethod wc.fem.sourceDirection wc.fem.sourceDirVec
+    expNsetA expNsetB expMethod expDir expDirVec = true
 
-instance (wc : WorkingClearanceRecord) (ea eb em ed : String) :
-    Decidable (WorkingClearanceOrientationBound wc ea eb em ed) := by
+instance (wc : WorkingClearanceRecord) (ea eb em ed : String) (ev : RatVec3) :
+    Decidable (WorkingClearanceOrientationBound wc ea eb em ed ev) := by
   unfold WorkingClearanceOrientationBound; infer_instance
 
-/-- Q2 + R3-08 + R3-09 + R4-08 + R5-05..07: Live 3-grid GCI binding for `workingClearance` when `uncertaintyKind = .gciBound`:
-    - R4-08: Requires positive `f1Scaled`/`f1Pm` and non-negative `f2`/`f3` for clearance closure QoIs,
-      with two-sided `liveDgUm` ceiling consistency (`f1Pm ≤ liveDgUm * 10^6 + 1 ∧ liveDgUm * 10^6 < f1Pm + 1000001`).
-    - R5-05..07 (§9.1): Enforces `GciPrimaryCertSound g true g.gciFinePermille` directly from primary
-      `(h1Micro..h3Micro, f1Pm..f3Pm, gciFsNum/gciFsDen)` (exact uniform check with zero slack, or certified
-      lower-order `p_lo = k/D <= p*` `Nat.pow` witness for ANY non-uniform grid `r32 > r21` or `r32 < r21`,
-      bounding BOTH absolute `gciFineAbsUmCeil` and relative `gciFinePpm`/`gciFinePermille`). -/
+/-- Q2 + R3-08 + R3-09 + R4-08 + R5-05..07 + Triad 1.2 §7.2: Live 3-grid GCI binding for `workingClearance`. -/
 def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : SolverRun)
-    (wc : WorkingClearanceRecord) (gciStudyId expNsetA expNsetB expMethod expDir : String) : Prop :=
+    (wc : WorkingClearanceRecord) (gciStudyId expNsetA expNsetB expMethod expDir : String)
+    (expDirVec : RatVec3) : Prop :=
   if wc.fem.uncertaintyKind ≠ .gciBound then True
   else
     gciStudyId ≠ "" ∧
@@ -482,7 +513,7 @@ def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : Solver
         g.mode = mode ∧
         g.unitSystem = run.unitSystem ∧
         g.fineBundleSha256 = run.bundleSha256 ∧
-        gciQoiMatchesClearance g.qoiKey expNsetA expNsetB expMethod expDir = true ∧
+        gciQoiMatchesClearance g.qoiMethod g.qoiNsetA g.qoiNsetB g.qoiDirVec expNsetA expNsetB expMethod expDir expDirVec = true ∧
         g.h1Um > 0 ∧
         g.h2Um * 1000 ≥ 1300 * g.h1Um ∧
         g.h3Um * 1000 ≥ 1300 * g.h2Um ∧
@@ -501,8 +532,8 @@ def WorkingClearanceGciBound (p : EvidencePackage) (mode : String) (run : Solver
         wc.fem.uNumUm ≥ Int.ofNat g.gciFineAbsUmCeil
 
 instance (p : EvidencePackage) (mode : String) (run : SolverRun) (wc : WorkingClearanceRecord)
-    (gid ea eb em ed : String) :
-    Decidable (WorkingClearanceGciBound p mode run wc gid ea eb em ed) := by
+    (gid ea eb em ed : String) (ev : RatVec3) :
+    Decidable (WorkingClearanceGciBound p mode run wc gid ea eb em ed ev) := by
   unfold WorkingClearanceGciBound
   split
   · infer_instance
@@ -607,7 +638,7 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
               im.uncertaintyKind ∈ allowedKinds ∧
               evalLowerBound im.toInterval limit = .proved
   | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds
-      gciStudyId expNsetA expNsetB expClosureMode expDir =>
+      gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec =>
       match lookupWorkingClearance p.workingClearances clearanceId, lookupRun p.runs solverRunId with
       | some wc, some run =>
           WorkingClearanceSound p.cad.cadHash wc mode expA expB gReqUm allowedKinds ∧
@@ -615,8 +646,8 @@ def RequirementSatisfied (p : EvidencePackage) : Requirement → Prop
           (wc.fem.solverSha256 = run.primaryFileSha256 ∨ wc.fem.solverSha256 = run.bundleSha256) ∧
           run.analysisKind = wc.fem.analysisKind ∧
           (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true) ∧
-          WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir ∧
-          WorkingClearanceGciBound p mode run wc gciStudyId expNsetA expNsetB expClosureMode expDir
+          WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir expDirVec ∧
+          WorkingClearanceGciBound p mode run wc gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec
       | _, _ => False
   | .cadLowerBound _ metric minVal =>
       match lookupMetricBounds p.cad.measurements metric with
@@ -706,7 +737,7 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementSatis
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
       | some r => dsimp only; cases lookupInterval r.intervals metric <;> (dsimp only; infer_instance)
-  | workingClearance _ _ cid solverRunId _ _ _ _ _ _ _ _ _ =>
+  | workingClearance _ _ cid solverRunId _ _ _ _ _ _ _ _ _ _ =>
       dsimp only [RequirementSatisfied]
       cases lookupWorkingClearance p.workingClearances cid with
       | none => dsimp only; infer_instance
@@ -760,7 +791,7 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
               im.uncertaintyKind ∈ allowedKinds ∧
               evalLowerBound im.toInterval limit = .indeterminate
   | .workingClearance _ mode clearanceId solverRunId expA expB gReqUm allowedKinds
-      gciStudyId expNsetA expNsetB expClosureMode expDir =>
+      gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec =>
       match lookupWorkingClearance p.workingClearances clearanceId, lookupRun p.runs solverRunId with
       | some wc, some run =>
           WorkingClearanceIndeterminate p.cad.cadHash wc mode expA expB gReqUm allowedKinds ∧
@@ -768,8 +799,8 @@ def RequirementIndeterminate (p : EvidencePackage) : Requirement → Prop
           (wc.fem.solverSha256 = run.primaryFileSha256 ∨ wc.fem.solverSha256 = run.bundleSha256) ∧
           run.analysisKind = wc.fem.analysisKind ∧
           (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true) ∧
-          WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir ∧
-          WorkingClearanceGciBound p mode run wc gciStudyId expNsetA expNsetB expClosureMode expDir
+          WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir expDirVec ∧
+          WorkingClearanceGciBound p mode run wc gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec
       | _, _ => False
   | _ => False
 
@@ -785,7 +816,7 @@ instance (p : EvidencePackage) (req : Requirement) : Decidable (RequirementIndet
       cases lookupRun p.runs runId with
       | none => dsimp only; infer_instance
       | some r => dsimp only; cases lookupInterval r.intervals metric <;> (dsimp only; infer_instance)
-  | workingClearance _ _ cid solverRunId _ _ _ _ _ _ _ _ _ =>
+  | workingClearance _ _ cid solverRunId _ _ _ _ _ _ _ _ _ _ =>
       dsimp only [RequirementIndeterminate]
       cases lookupWorkingClearance p.workingClearances cid with
       | none => dsimp only; infer_instance
@@ -799,11 +830,13 @@ def ModeHasRequirement (reqs : List Requirement) (ms : ModeSpec) : Prop :=
 instance (reqs : List Requirement) (ms : ModeSpec) : Decidable (ModeHasRequirement reqs ms) := by
   unfold ModeHasRequirement; infer_instance
 
-/-- MASTER QUALIFICATION PROPOSITION (v4.4 / Triad 1.1). -/
+/-- MASTER QUALIFICATION PROPOSITION (v4.5 / Triad 1.2). -/
 def QualifiedPackage (c : Charter) (p : EvidencePackage) : Prop :=
   c.requirements ≠ [] ∧
   allDistinctList (c.requirements.map Requirement.id) ∧
   c.failedExperimentalReqs = [] ∧
+  allDistinctList (c.vcrmEntries.map (·.reqId)) ∧
+  (∀ e ∈ c.vcrmEntries, VcrmEntryValid c.requirements c.vcrmBindings e) ∧
   (∀ ms ∈ c.requiredModes, ModeHasRequirement c.requirements ms) ∧
   CadIntegrity c p.cad ∧
   allDistinctList (p.runs.map (·.runId)) ∧
@@ -823,13 +856,15 @@ instance (c : Charter) (p : EvidencePackage) : Decidable (QualifiedPackage c p) 
   unfold QualifiedPackage; infer_instance
 
 /-- Kernel-decidable 3-valued `INDETERMINATE` package state:
-    every integrity invariant holds (including zero failed physical hardware tests),
+    every integrity invariant holds (including mandatory VCRM coverage & zero failed hardware tests),
     zero requirements are strictly refuted, and at least one interval / working-clearance
     requirement straddles its bound (`IntervalVerdict.indeterminate`). -/
 def PackageIndeterminate (c : Charter) (p : EvidencePackage) : Prop :=
   c.requirements ≠ [] ∧
   allDistinctList (c.requirements.map Requirement.id) ∧
   c.failedExperimentalReqs = [] ∧
+  allDistinctList (c.vcrmEntries.map (·.reqId)) ∧
+  (∀ e ∈ c.vcrmEntries, VcrmEntryValid c.requirements c.vcrmBindings e) ∧
   (∀ ms ∈ c.requiredModes, ModeHasRequirement c.requirements ms) ∧
   CadIntegrity c p.cad ∧
   allDistinctList (p.runs.map (·.runId)) ∧
@@ -926,7 +961,7 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
                 s!"mode={r.mode}, val={im.nominal}±{im.halfWidth}, kind={im.uncertaintyKind.label}, prov={im.provenance.label}, verdict={repr v}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
       s!"[REQ/{id}] intervalLowerBound({runId}.{metric} >= {limit}, mode={mode}): {found}"
   | .workingClearance id mode cid solverRunId expA expB gReqUm allowedKinds
-      gciStudyId expNsetA expNsetB expClosureMode expDir =>
+      gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec =>
       let found := match lookupWorkingClearance p.workingClearances cid, lookupRun p.runs solverRunId with
         | none, _ => "working_clearance_missing"
         | some _, none => s!"solver_run_missing({solverRunId})"
@@ -934,7 +969,7 @@ private def describeReqFailure (p : EvidencePackage) (req : Requirement) : Strin
             let v := evalWorkingClearance wc gReqUm
             let shaBound := wc.fem.solverSha256 == run.primaryFileSha256 || wc.fem.solverSha256 == run.bundleSha256
             let partsExist := (expA ++ expB).all (hasPartVolumeKey p.cad)
-            let orientOk := clearanceOrientationMatches wc.fem.sourceNsetA wc.fem.sourceNsetB wc.fem.sourceMethod wc.fem.sourceDirection expNsetA expNsetB expClosureMode expDir
+            let orientOk := clearanceOrientationMatches wc.fem.sourceNsetA wc.fem.sourceNsetB wc.fem.sourceMethod wc.fem.sourceDirection wc.fem.sourceDirVec expNsetA expNsetB expClosureMode expDir expDirVec
             s!"mode={wc.fem.mode}/{run.mode}, run={solverRunId}({run.analysisKind.label}), femKind={wc.fem.analysisKind.label}, shaBound={shaBound}, cadPair=({wc.cad.groupA},{wc.cad.groupB}), femPair=({wc.fem.groupA},{wc.fem.groupB}), expPair=({expA},{expB}), partsExist={partsExist}, orientOk={orientOk}, gciStudy={gciStudyId}, liveDg={wc.fem.liveDgUm}um, g_work=[{wc.minUm},{wc.maxUm}]um (nom={wc.nominalUm}±{wc.fem.uNumUm}um) vs g_req={gReqUm}um, kind={wc.fem.uncertaintyKind.label}, verdict={repr v}, cadMatch={wc.cad.cadSha256 == p.cad.cadHash && wc.fem.cadSha256 == p.cad.cadHash}, femQual={wc.fem.femQualified}, allowedKinds={allowedKinds.map UncertaintyKind.label}"
       s!"[REQ/{id}] workingClearance({cid} -> {solverRunId} >= {gReqUm}um, mode={mode}): {found}"
   | .cadLowerBound id metric minVal =>
@@ -965,6 +1000,9 @@ def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
     (checkObligation (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs") ++
     (checkObligation (c.failedExperimentalReqs = [])
       s!"[CHARTER/HARDWARE] Failed physical hardware test(s): {c.failedExperimentalReqs}") ++
+    (checkObligation (allDistinctList (c.vcrmEntries.map (·.reqId))) "[CHARTER/VCRM] Duplicate VCRM requirement IDs") ++
+    (checkAll c.vcrmEntries (VcrmEntryValid c.requirements c.vcrmBindings) fun e =>
+      s!"[CHARTER/VCRM/{e.reqId}] Uncovered, invalidly excluded, or failed VCRM requirement (mode={e.mode}, stage={e.stage}, excluded={e.excluded}, importedFail={e.importedAnalysisFailed}, expFail={e.experimentalFailed})") ++
     (checkAll c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
       s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   let cadErrs :=
@@ -1018,12 +1056,29 @@ theorem qualified_forbids_failed_hardware_test (c : Charter) (p : EvidencePackag
     c.failedExperimentalReqs = [] :=
   h.2.2.1
 
+/-- Triad 1.2 §1 universal theorem: every mandatory (non-excluded) VCRM entry in a qualified package
+    has zero imported/experimental failures AND is covered by at least one actually kernel-satisfied
+    executable Charter `Requirement` (closing the Astra §1.2 unbound VCRM loophole!). -/
+theorem qualified_covers_all_mandatory_vcrm_ids (c : Charter) (p : EvidencePackage)
+    (h : QualifiedPackage c p) (e : VcrmEntry) (he : e ∈ c.vcrmEntries)
+    (hmand : e.excluded = false) :
+    e.importedAnalysisFailed = false ∧
+    e.experimentalFailed = false ∧
+    ∃ r ∈ c.requirements, reqCoversVcrmId c.vcrmBindings r e.reqId = true ∧ RequirementSatisfied p r := by
+  have hv := h.2.2.2.2.1 e he
+  unfold VcrmEntryValid at hv
+  rw [hmand] at hv
+  simp only [Bool.false_eq_true, ↓reduceIte] at hv
+  rcases hv with ⟨_, hExp, hImp, r, hrMem, hCov⟩
+  have hSat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 r hrMem
+  exact ⟨hImp, hExp, r, hrMem, hCov, hSat⟩
+
 /-- Every required `.physics` mode MUST be backed by an actually satisfied physical FEM/clearance requirement (never RKD/unit/CAD!). -/
 theorem qualified_physics_modes_backed_by_solver_physics (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p) (m : String) (hm : ModeSpec.mk m .physics ∈ c.requiredModes) :
     ∃ req ∈ c.requirements, req.coversMode ⟨m, .physics⟩ ∧ RequirementSatisfied p req := by
-  have ⟨req, hreq, hcov⟩ := h.2.2.2.1 ⟨m, .physics⟩ hm
-  exact ⟨req, hreq, hcov, h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
+  have ⟨req, hreq, hcov⟩ := h.2.2.2.2.2.1 ⟨m, .physics⟩ hm
+  exact ⟨req, hreq, hcov, h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hreq⟩
 
 /-- Every solver run and external artifact shares the exact live STEP SHA-256 and valid 64-hex digests. -/
 theorem qualified_unifies_all_revisions (c : Charter) (p : EvidencePackage)
@@ -1031,8 +1086,8 @@ theorem qualified_unifies_all_revisions (c : Charter) (p : EvidencePackage)
     (r : SolverRun) (hr : r ∈ p.runs)
     (a : ArtifactRecord) (ha : a ∈ p.artifacts) :
     r.cadHash = a.cadHash ∧ isValidSha256Hex r.bundleSha256 = true ∧ isValidSha256Hex a.artifactSha256 = true := by
-  have hrI := h.2.2.2.2.2.2.1 r hr
-  have haI := h.2.2.2.2.2.2.2.2.2.2.2.1 a ha
+  have hrI := h.2.2.2.2.2.2.2.2.1 r hr
+  have haI := h.2.2.2.2.2.2.2.2.2.2.2.2.2.1 a ha
   exact ⟨hrI.1.trans haI.1.symm, hrI.2.1, haI.2.1⟩
 
 /-- Every GCI requirement binds fine mesh & unitSystem to targetRun and proves non-zero fine QoI & non-tied grids. -/
@@ -1047,7 +1102,7 @@ theorem qualified_gci_bound_to_run_and_monotone (c : Charter) (p : EvidencePacka
       g.fineBundleSha256 = tr.bundleSha256 ∧
       g.f1Scaled ≠ 0 ∧
       g.f2Scaled ≠ g.f1Scaled := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hg : lookupGci p.gci studyId with
   | none => rw [hg] at hsat; exact False.elim hsat
@@ -1067,7 +1122,7 @@ theorem qualified_cross_solver_truly_independent (c : Charter) (p : EvidencePack
     runA ≠ runB ∧
     ∃ rA rB, lookupRun p.runs runA = some rA ∧ lookupRun p.runs runB = some rB ∧
       rA.solver ≠ rB.solver ∧ rA.bundleSha256 ≠ rB.bundleSha256 := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   rcases hsat with ⟨hne, hrest⟩
   cases hA : lookupRun p.runs runA with
@@ -1086,7 +1141,7 @@ theorem qualified_forbids_unauthorized_cad_defects (c : Charter) (p : EvidencePa
     p.cad.collisions.length = p.cad.reportedCollisionCount ∧
     (∀ col ∈ p.cad.collisions, CollisionAuthorized c.allowedCollisions col) ∧
     (∀ name ∈ p.cad.detachedParts, name ∈ c.allowedDetachedParts) :=
-  let hc := h.2.2.2.2.1
+  let hc := h.2.2.2.2.2.2.1
   ⟨hc.2.2.2.2.2.1, hc.2.2.2.2.2.2.1, hc.2.2.2.2.2.2.2.1, hc.2.2.2.2.2.2.2.2.1⟩
 
 /-- Every qualified `workingClearance` requirement guarantees CAD↔FEM STEP hash lock, part-pair match,
@@ -1096,9 +1151,9 @@ theorem qualified_working_clearance_guaranteed (c : Charter) (p : EvidencePackag
     (h : QualifiedPackage c p)
     (reqId mode cid solverRunId : String) (expA expB : List String)
     (gReqUm : Int) (allowedKinds : List UncertaintyKind)
-    (gciStudyId expNsetA expNsetB expClosureMode expDir : String)
+    (gciStudyId expNsetA expNsetB expClosureMode expDir : String) (expDirVec : RatVec3)
     (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds
-              gciStudyId expNsetA expNsetB expClosureMode expDir ∈ c.requirements) :
+              gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec ∈ c.requirements) :
     ∃ wc run,
       lookupWorkingClearance p.workingClearances cid = some wc ∧
       lookupRun p.runs solverRunId = some run ∧
@@ -1116,7 +1171,7 @@ theorem qualified_working_clearance_guaranteed (c : Charter) (p : EvidencePackag
       wc.fem.uncertaintyKind ∈ allowedKinds ∧
       wc.fem.uncertaintyKind.isDeterministicBound = true ∧
       (∀ gTrue : Int, wc.minUm ≤ gTrue ∧ gTrue ≤ wc.maxUm → gTrue ≥ gReqUm) := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hwc : lookupWorkingClearance p.workingClearances cid with
   | none => rw [hwc] at hsat; exact False.elim hsat
@@ -1137,9 +1192,9 @@ theorem qualified_working_clearance_bound_to_verified_run_and_pair (c : Charter)
     (h : QualifiedPackage c p)
     (reqId mode cid solverRunId : String) (expA expB : List String)
     (gReqUm : Int) (allowedKinds : List UncertaintyKind)
-    (gciStudyId expNsetA expNsetB expClosureMode expDir : String)
+    (gciStudyId expNsetA expNsetB expClosureMode expDir : String) (expDirVec : RatVec3)
     (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds
-              gciStudyId expNsetA expNsetB expClosureMode expDir ∈ c.requirements) :
+              gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec ∈ c.requirements) :
     ∃ wc run,
       lookupWorkingClearance p.workingClearances cid = some wc ∧
       lookupRun p.runs solverRunId = some run ∧
@@ -1153,7 +1208,7 @@ theorem qualified_working_clearance_bound_to_verified_run_and_pair (c : Charter)
       groupPairMatches wc.cad.groupA wc.cad.groupB expA expB ∧
       groupPairMatches wc.fem.groupA wc.fem.groupB expA expB ∧
       (∀ part ∈ expA ++ expB, hasPartVolumeKey p.cad part = true) := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hwc : lookupWorkingClearance p.workingClearances cid with
   | none => rw [hwc] at hsat; exact False.elim hsat
@@ -1184,30 +1239,30 @@ theorem qualified_working_clearance_bound_to_verified_run_and_pair (c : Charter)
       exact ⟨wc, run, rfl, rfl, hMode, hSha, hAkEq, hNeModal, hNeThermal, hNeBuckling, hNeUnknown,
         hPairCad, hPairFem, hParts⟩
 
-/-- Triad 1.1 §7 (Q1/Q2/Q7) universal theorem:
-    every qualified `workingClearance` satisfies Charter NSET/direction orientation (forbidding NSET-only
-    or sign-only swaps), enforces `dgThermalUm + dgMechUm ≥ liveDgUm`, and when `uncertaintyKind = .gciBound`,
-    proves `uNumUm ≥ g.gciFineAbsUmCeil > 0` from the live 3-mesh `GciRawStudy` bound to `run`! -/
+/-- Triad 1.1 §7 (Q1/Q2/Q7) + Triad 1.2 §7.2 universal theorem:
+    every qualified `workingClearance` satisfies Charter NSET/RatVec3 orientation, enforces
+    `dgThermalUm + dgMechUm ≥ liveDgUm`, and when `uncertaintyKind = .gciBound`, proves
+    `uNumUm ≥ g.gciFineAbsUmCeil > 0` from the live 3-mesh `GciRawStudy` bound to `run`! -/
 theorem qualified_working_clearance_gci_and_orientation_sound (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p)
     (reqId mode cid solverRunId : String) (expA expB : List String)
     (gReqUm : Int) (allowedKinds : List UncertaintyKind)
-    (gciStudyId expNsetA expNsetB expClosureMode expDir : String)
+    (gciStudyId expNsetA expNsetB expClosureMode expDir : String) (expDirVec : RatVec3)
     (hreq : Requirement.workingClearance reqId mode cid solverRunId expA expB gReqUm allowedKinds
-              gciStudyId expNsetA expNsetB expClosureMode expDir ∈ c.requirements) :
+              gciStudyId expNsetA expNsetB expClosureMode expDir expDirVec ∈ c.requirements) :
     ∃ wc run,
       lookupWorkingClearance p.workingClearances cid = some wc ∧
       lookupRun p.runs solverRunId = some run ∧
       wc.fem.dgThermalUm + wc.fem.dgMechUm ≥ wc.fem.liveDgUm ∧
-      WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir ∧
+      WorkingClearanceOrientationBound wc expNsetA expNsetB expClosureMode expDir expDirVec ∧
       (wc.fem.uncertaintyKind = .gciBound →
         ∃ g, lookupGci p.gci gciStudyId = some g ∧
           g.fineBundleSha256 = run.bundleSha256 ∧
-          gciQoiMatchesClearance g.qoiKey expNsetA expNsetB expClosureMode expDir = true ∧
+          gciQoiMatchesClearance g.qoiMethod g.qoiNsetA g.qoiNsetB g.qoiDirVec expNsetA expNsetB expClosureMode expDir expDirVec = true ∧
           g.status = .pass ∧
           g.gciFineAbsUmCeil > 0 ∧
           wc.fem.uNumUm ≥ Int.ofNat g.gciFineAbsUmCeil) := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hwc : lookupWorkingClearance p.workingClearances cid with
   | none => rw [hwc] at hsat; exact False.elim hsat
@@ -1251,7 +1306,7 @@ theorem qualified_thermal_bound_forbids_modal_or_unknown (c : Charter) (p : Evid
     ∃ r, lookupRun p.runs runId = some r ∧
       (r.analysisKind = .thermal ∨ r.analysisKind = .thermoMechanical) ∧
       r.analysisKind ≠ .modal ∧ r.analysisKind ≠ .unknown := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hr : lookupRun p.runs runId with
   | none => rw [hr] at hsat; exact False.elim hsat
@@ -1279,7 +1334,7 @@ theorem qualified_external_check_content_verified (c : Charter) (p : EvidencePac
       (∀ item ∈ reqItems, item ∈ ec.checkedItems ∧ item ∉ ec.skippedChecks) ∧
       CheckStatusAllowed allowWarn ec.status ∧
       SsotInputBoundToRkd p.rkdPackages boundRkdId ec := by
-  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
+  have hsat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 _ hreq
   dsimp only [RequirementSatisfied] at hsat
   cases hec : lookupExternalCheck p.externalChecks checkId with
   | none => rw [hec] at hsat; exact False.elim hsat
@@ -1292,8 +1347,8 @@ theorem qualified_external_check_content_verified (c : Charter) (p : EvidencePac
 theorem package_indeterminate_implies_not_qualified (c : Charter) (p : EvidencePackage)
     (hInd : PackageIndeterminate c p) : ¬ QualifiedPackage c p := by
   intro hQual
-  have ⟨req, hmem, hReqInd⟩ := hInd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
-  have hReqSat := hQual.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hmem
+  have ⟨req, hmem, hReqInd⟩ := hInd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have hReqSat := hQual.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 req hmem
   cases req with
   | intervalUpperBound _ _ runId metric limit _ =>
     dsimp only [RequirementIndeterminate] at hReqInd
@@ -1327,7 +1382,7 @@ theorem package_indeterminate_implies_not_qualified (c : Charter) (p : EvidenceP
         have h1 := hReqInd.2.2.2.2.2
         have h2 := hReqSat.2.2.2.2.2
         rw [h1] at h2; cases h2
-  | workingClearance _ _ cid solverRunId _ _ gReqUm _ _ _ _ _ _ =>
+  | workingClearance _ _ cid solverRunId _ _ gReqUm _ _ _ _ _ _ _ =>
     dsimp only [RequirementIndeterminate] at hReqInd
     dsimp only [RequirementSatisfied] at hReqSat
     cases hwc : lookupWorkingClearance p.workingClearances cid with
@@ -1392,10 +1447,15 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
     append_iff
       (append_iff
         (append_iff
-          (checkObligation_nil_iff (c.requirements ≠ []) "[CHARTER] Empty requirements list (vacuous charter forbidden)")
-          (checkObligation_nil_iff (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs"))
-        (checkObligation_nil_iff (c.failedExperimentalReqs = [])
-          s!"[CHARTER/HARDWARE] Failed physical hardware test(s): {c.failedExperimentalReqs}"))
+          (append_iff
+            (append_iff
+              (checkObligation_nil_iff (c.requirements ≠ []) "[CHARTER] Empty requirements list (vacuous charter forbidden)")
+              (checkObligation_nil_iff (allDistinctList (c.requirements.map Requirement.id)) "[CHARTER] Duplicate requirement IDs"))
+            (checkObligation_nil_iff (c.failedExperimentalReqs = [])
+              s!"[CHARTER/HARDWARE] Failed physical hardware test(s): {c.failedExperimentalReqs}"))
+          (checkObligation_nil_iff (allDistinctList (c.vcrmEntries.map (·.reqId))) "[CHARTER/VCRM] Duplicate VCRM requirement IDs"))
+        (checkAll_nil_iff c.vcrmEntries (VcrmEntryValid c.requirements c.vcrmBindings) fun e =>
+          s!"[CHARTER/VCRM/{e.reqId}] Uncovered, invalidly excluded, or failed VCRM requirement (mode={e.mode}, stage={e.stage}, excluded={e.excluded}, importedFail={e.importedAnalysisFailed}, expFail={e.experimentalFailed})"))
       (checkAll_nil_iff c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
         s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   have hcad :=
@@ -1470,13 +1530,13 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
       hreq
   refine Iff.intro (fun h => ?_) (fun h => ?_)
   · rcases hall.mp h with
-      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, hhw⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, hhw⟩, hv1⟩, hv2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
           ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, ⟨he1, he2⟩⟩, ⟨hw1, hw2⟩⟩, h12⟩
-    exact ⟨h1, h2, hhw, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
+    exact ⟨h1, h2, hhw, hv1, hv2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
   · rcases h with
-      ⟨h1, h2, hhw, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
+      ⟨h1, h2, hhw, hv1, hv2, h3, ⟨hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8, hc9, hc10⟩, h5, h6, h7, h8, h9, h10, h11, he1, he2, hw1, hw2, h12⟩
     exact hall.mpr
-      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, hhw⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
+      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, hhw⟩, hv1⟩, hv2⟩, h3⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hc3⟩, hc4⟩, hc5⟩, hc6⟩, hc7⟩, hc8⟩, hc9⟩, hc10⟩⟩,
           ⟨h5, h6⟩⟩, ⟨h7, h8⟩⟩, h9⟩, ⟨h10, h11⟩⟩, ⟨he1, he2⟩⟩, ⟨hw1, hw2⟩⟩, h12⟩
 
 end EngCert

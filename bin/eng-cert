@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""eng-cert v4.4 (Triad 1.1) — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
+"""eng-cert v4.5.0 (Triad 1.2) — Hardened Lean 4 engineering & RKD/ESKD verification CLI.
 
 Subcommands:
-  check-spec   Build EngCert v4.4 and verify all universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool).
+  check-spec   Build EngCert v4.5.0 and verify all universal theorems (standard Lean axioms only; 0 sorryAx, 0 ofReduceBool).
   init         Auto-scan a project directory into 3 separate files:
                `charter.draft.json` (zero observed values), `manifest.draft.json`, `scan_report.json`.
   audit        Run end-to-end verification on physically separated `--charter` + `--manifest`.
@@ -70,6 +70,7 @@ UNIVERSAL_THEOREMS = [
     "EngCert.qualified_working_clearance_gci_and_orientation_sound",
     "EngCert.qualified_thermal_bound_forbids_modal_or_unknown",
     "EngCert.qualified_external_check_content_verified",
+    "EngCert.qualified_covers_all_mandatory_vcrm_ids",
     "EngCert.package_indeterminate_implies_not_qualified",
     "EngCert.diagnose_iff_qualified",
 ]
@@ -98,7 +99,7 @@ def cmd_check_spec() -> int:
             if bad:
                 print(f"ERROR: non-standard axioms detected: {bad}\n{res.stdout}", file=sys.stderr)
                 return 2
-    print(f"OK: EngCert v4.4 (Triad 1.1) compiled and all {len(UNIVERSAL_THEOREMS)} universal theorems verified ({dt:.2f}s).")
+    print(f"OK: EngCert v4.5.0 (Triad 1.2) compiled and all {len(UNIVERSAL_THEOREMS)} universal theorems verified ({dt:.2f}s).")
     print(res.stdout.strip())
     return 0
 
@@ -121,6 +122,17 @@ def _print_human_report(report: dict[str, Any]) -> None:
         f"(Lean4 kernel={report['kernel_verified']}, axioms={ax_label}, charter={ch_sha or 'inline'}, "
         f"lean={lean_s:.2f}s, total={total_s:.2f}s)"
     )
+    print(
+        f"  Statuses: coverage={report.get('coverage_status', 'COMPLETE')} | "
+        f"analysis={report.get('analysis_status', outcome)} | "
+        f"kernel_verified={report['kernel_verified']} | "
+        f"hardware_test={report.get('hardware_test_status', 'NOT_REQUIRED')} | "
+        f"human_signoff={report.get('human_signoff_status', 'REQUIRED')}"
+    )
+    if report.get("uncovered_vcrm_ids"):
+        print(f"  Uncovered VCRM IDs: {', '.join(report['uncovered_vcrm_ids'])}")
+    if report.get("excluded_vcrm_ids"):
+        print(f"  Excluded VCRM IDs (not counted as proved): {', '.join(report['excluded_vcrm_ids'])}")
 
     ext = report.get("extraction")
     if isinstance(ext, dict):
@@ -184,15 +196,17 @@ def _print_human_report(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.4 / Triad 1.1).")
+    parser = argparse.ArgumentParser(prog="eng-cert", description="Hardened Lean 4 engineering & RKD verifier (v4.5.0 / Triad 1.2).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("check-spec", help="Build EngCert v4.4 and audit all 32 universal theorems.")
+    sub.add_parser("check-spec", help="Build EngCert v4.5.0 and audit all 34 universal theorems.")
 
-    p_init = sub.add_parser("init", help="Scan a project directory into separate charter.draft.json, manifest.draft.json, and scan_report.json.")
-    p_init.add_argument("project_dir", help="Project root directory containing STEP, solver files, and/or RKD SSOT JSONs.")
-    p_init.add_argument("--out-dir", required=True, help="Output directory for the 3 generated draft files.")
+    p_init = sub.add_parser("init", help="Scan a project directory into charter.draft.json, manifest.draft.json, scan_report.json, and decisions.json.")
+    p_init.add_argument("project_dir", help="Project root directory containing STEP, solver files, BOM CSVs, and/or RKD SSOT JSONs.")
+    p_init.add_argument("--out-dir", default=None, help="Output directory for generated draft files (default: <project_dir>/.eng-cert-init).")
     p_init.add_argument("--step", default=None, help="Explicit STEP file override.")
+    p_init.add_argument("--include-dir", action="append", default=[], help="Relative path of hidden directory inside project_dir to include (repeatable).")
+    p_init.add_argument("--standards-dir", default=None, help="Optional external standards corpus directory (defaults to $TRIAD_STANDARDS_DIR).")
     p_init.add_argument(
         "--units",
         default="MM_N_tonne_s",
@@ -202,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--cache-dir", default=None, help="Optional STEP audit cache directory.")
     p_init.add_argument("--json", action="store_true")
 
-    p_audit = sub.add_parser("audit", help="Run hardened v4.3 audit on separate frozen --charter and --manifest JSONs.")
+    p_audit = sub.add_parser("audit", help="Run hardened v4.5.0 audit on separate frozen --charter and --manifest JSONs.")
     p_audit.add_argument("--charter", required=True, help="Path to frozen charter.json.")
     p_audit.add_argument("--manifest", required=True, help="Path to artifact manifest.json.")
     p_audit.add_argument("--expected-charter-sha256", default=None, help="Optional CI lock: fail if charter SHA-256 differs.")
@@ -240,15 +254,19 @@ def main(argv: list[str] | None = None) -> int:
             unit_system=normalize_unit_system(args.units),
             skip_step_audit=args.skip_step_audit,
             cache_dir=args.cache_dir,
+            include_dirs=list(args.include_dir or []),
+            standards_dir=args.standards_dir,
         )
         if args.json:
             print(json.dumps(summary, indent=2, ensure_ascii=False))
         else:
             print(
-                f"INIT OK: wrote separated files in {args.out_dir}\n"
+                f"INIT OK: wrote separated files in {summary['out_dir']}\n"
+                f"  Diagnosis: {summary['starter_diagnosis']}\n"
                 f"  1. {summary['charter_path']} (ZERO observed values; {summary['unconfirmed_charter_fields']} '__CONFIRM_FROM_TZ__' fields)\n"
                 f"  2. {summary['manifest_path']} (runs={summary['runs_found']}, gci={summary['gci_triplets_found']}, rkd={summary['rkd_packages_found']})\n"
                 f"  3. {summary['scan_report_path']} (diagnostic report)\n"
+                f"  4. {summary['decisions_path']} ({summary['decisions_count']} decision(s), {summary['blocker_decisions_count']} blocker(s))\n"
                 f"Freeze targets from your TZ in charter.draft.json, then run:\n"
                 f"  eng-cert audit --charter {summary['charter_path']} --manifest {summary['manifest_path']}"
             )

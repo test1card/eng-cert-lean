@@ -267,6 +267,7 @@ structure RkdEvidence where
   schematicDesigs     : List DesignatorRow
   bomDesigs           : List DesignatorRow
   citedStandards      : List String
+  missingMassItems    : List String := []  -- Triad 1.2 §3: items with `mass_each_kg: null` or `declared_total_mass_kg: null`
   deriving Repr, DecidableEq
 
 /-! ### Exact integer mass rollups (micro-grams = 0.001 mg, zero per-row truncation!) & QtyKind validity -/
@@ -395,7 +396,8 @@ def rkdCheckBool (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : 
   allDesigsInBom bomPns pkg.schematicDesigs &&
   relWithinBool (bomTotalMassMicroG pkg.bomItems) (pkg.declaredTotalMassMg * 1000) rc.massRollupTolPermille &&
   relWithinBool (bomModeledMassMicroG pkg.bomItems) (cadTotalMassMg pkg.cadParts * 1000) rc.massRollupTolPermille &&
-  standardsAllowed rc.requireStandardsChecked rc.allowedStandards pkg.citedStandards
+  standardsAllowed rc.requireStandardsChecked rc.allowedStandards pkg.citedStandards &&
+  pkg.missingMassItems.isEmpty
 
 def RkdPackageSound (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : Prop :=
   rkdCheckBool rc cadStepHash pkg = true
@@ -434,7 +436,9 @@ def diagnoseRkd (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : L
   let e17 := pkg.bomItems.filterMap fun b =>
     if bomRowQtyValid b then none
     else some s!"[RKD/{pkg.packageId}] Invalid qty/qtyKind for part '{b.partNumber}' (status={repr b.cadStatus}, qtyKind={repr b.qtyKind}, qty={b.qty}, arJustification='{b.arJustification}')"
-  e1 ++ e2 ++ e3 ++ e4 ++ e5 ++ e6 ++ e7 ++ e8 ++ e9 ++ e10 ++ e11 ++ e12 ++ e13 ++ e14 ++ e15 ++ e16 ++ e17
+  let e18 := if pkg.missingMassItems.isEmpty then []
+    else [s!"[RKD/MISSING_PART_MASS] {pkg.packageId}: missing mass_each_kg/declared_total_mass_kg for {pkg.missingMassItems}"]
+  e1 ++ e2 ++ e3 ++ e4 ++ e5 ++ e6 ++ e7 ++ e8 ++ e9 ++ e10 ++ e11 ++ e12 ++ e13 ++ e14 ++ e15 ++ e16 ++ e17 ++ e18
 
 /-! ### Universal RKD meta-theorems (proved once for ALL possible RKD packages) -/
 
@@ -512,7 +516,7 @@ theorem rkd_cad_bom_qty_parity (rc : RkdCharter) (h : String) (pkg : RkdEvidence
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
   have halign : cadBomAligned pkg.cadParts (pkg.bomItems.filter (fun b => b.cadStatus == .modeled)) = true :=
-    hs.1.1.1.1.1.1.1.1.2
+    hs.1.1.1.1.1.1.1.1.1.2
   have ⟨b, hb_filt, rest⟩ := cadBomAligned_mem_left _ _ halign c hc
   exact ⟨b, (List.mem_filter.mp hb_filt).1, rest⟩
 
@@ -522,7 +526,7 @@ theorem rkd_no_ghost_callout (rc : RkdCharter) (h : String) (pkg : RkdEvidence)
     ∃ b ∈ pkg.bomItems, b.balloon = c.balloon ∧ b.partNumber = c.partNumber ∧ b.qty = c.qty ∧ b.qtyKind = c.qtyKind := by
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
-  exact bomCalloutsAligned_mem_right rc.requireMaterialOnDraws pkg.bomItems pkg.drawingCallouts hs.1.1.1.1.1.1.1.2 c hc
+  exact bomCalloutsAligned_mem_right rc.requireMaterialOnDraws pkg.bomItems pkg.drawingCallouts hs.1.1.1.1.1.1.1.1.2 c hc
 
 /-- Universal QtyKind discipline: modeled BOM rows are strictly discrete (>= 1),
     and every `asRequired` ("AR") row is non-modeled and explicitly justified in-kernel
@@ -534,7 +538,7 @@ theorem rkd_qty_kind_discipline (rc : RkdCharter) (h : String) (pkg : RkdEvidenc
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
   have hall : pkg.bomItems.all bomRowQtyValid = true :=
-    hs.1.1.1.1.1.1.1.1.1.1.1.2
+    hs.1.1.1.1.1.1.1.1.1.1.1.1.2
   have hv := List.all_eq_true.mp hall b hb
   unfold bomRowQtyValid at hv
   cases hst : b.cadStatus <;> cases hqk : b.qtyKind <;> simp [hst, hqk] at hv ⊢
@@ -549,8 +553,8 @@ theorem rkd_schematic_designators_closed (rc : RkdCharter) (h : String) (pkg : R
     (∃ p ∈ pkg.bomItems, p.partNumber = d.partNumber) := by
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
-  have hdes := desigsAligned_mem_left pkg.schematicDesigs pkg.bomDesigs hs.1.1.1.1.2 d hd
-  have hin : allDesigsInBom (pkg.bomItems.map (·.partNumber)) pkg.schematicDesigs = true := hs.1.1.1.2
+  have hdes := desigsAligned_mem_left pkg.schematicDesigs pkg.bomDesigs hs.1.1.1.1.1.2 d hd
+  have hin : allDesigsInBom (pkg.bomItems.map (·.partNumber)) pkg.schematicDesigs = true := hs.1.1.1.1.2
   unfold allDesigsInBom at hin
   cases hne : pkg.schematicDesigs with
   | nil => rw [hne] at hd; cases hd
@@ -571,7 +575,7 @@ theorem rkd_all_source_digests_verified (rc : RkdCharter) (h : String) (pkg : Rk
     isValidSha256Hex s.expectedSha256 = true ∧ s.expectedSha256 = s.actualSha256 := by
   unfold RkdPackageSound rkdCheckBool at hs
   simp only [Bool.and_eq_true] at hs
-  have hall := List.all_eq_true.mp hs.1.1.1.1.1.1.1.1.1.1.1.1.1.2 s hmem
+  have hall := List.all_eq_true.mp hs.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2 s hmem
   unfold sourceDigestOk at hall
   simp only [Bool.and_eq_true, beq_iff_eq] at hall
   exact hall

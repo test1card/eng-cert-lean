@@ -285,6 +285,7 @@ structure WorkingClearanceFem where
   sourceNsetB     : String := ""
   sourceMethod    : String := ""
   sourceDirection : String := ""
+  sourceDirVec    : RatVec3 := {}
   liveDgVerified  : Bool := false
   liveDgUm        : Int := 0
   dgThermalUm     : Int
@@ -326,149 +327,11 @@ def asciiToUpper (s : String) : String :=
   String.ofList (s.toList.map (fun c =>
     if 'a' ≤ c && c ≤ 'z' then Char.ofNat (c.toNat - 32) else c))
 
-/-- Canonical signed Cartesian axis token check (rejects unsigned `"x"` / `"y"` / `"z"`). -/
-def isValidAxisDirection (d : String) : Bool :=
-  d == "+x" || d == "-x" || d == "+y" || d == "-y" || d == "+z" || d == "-z"
-
-private def splitCharListAux (sep : Char) (cur : List Char) : List Char → List (List Char)
-  | []      => [cur.reverse]
-  | c :: cs =>
-    if c == sep then cur.reverse :: splitCharListAux sep [] cs
-    else splitCharListAux sep (c :: cur) cs
-
-private def splitCharList (sep : Char) (cs : List Char) : List (List Char) :=
-  splitCharListAux sep [] cs
-
-private def parseDigitsNat : List Char → Option Nat
-  | [] => none
-  | cs =>
-    cs.foldlM (fun acc c =>
-      if '0' ≤ c && c ≤ '9' then some (acc * 10 + (c.toNat - '0'.toNat))
-      else none) 0
-
-private def pow10Nat : Nat → Nat
-  | 0     => 1
-  | n + 1 => 10 * pow10Nat n
-
-/-- R4-12 (§8.1): Strict canonical decimal token `^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$`
-    (rejects leading `+`, scientific notation `6e-1`, leading zeros `01`, and whitespace).
-    Uses pure structural list recursion so it reduces cleanly inside Lean 4 `decide` with 0 `ofReduceBool`. -/
-private def isValidCanonIntPart : List Char → Bool
-  | ['0']      => true
-  | c :: rest  => ('1' ≤ c && c ≤ '9') && rest.all (fun ch => '0' ≤ ch && ch ≤ '9')
-  | []         => false
-
-def parseDecChars (cs : List Char) : Option (Int × Nat) :=
-  let (neg, rest) := match cs with
-    | '-' :: r => (true, r)
-    | _        => (false, cs)
-  if rest.isEmpty then none
-  else
-    match splitCharList '.' rest with
-    | [intPart] =>
-      if !isValidCanonIntPart intPart then none
-      else
-        match parseDigitsNat intPart with
-        | some n => some (if neg then -(Int.ofNat n) else Int.ofNat n, 1)
-        | none   => none
-    | [intPart, fracPart] =>
-      if !isValidCanonIntPart intPart || fracPart.isEmpty then none
-      else
-        match parseDigitsNat intPart, parseDigitsNat fracPart with
-        | some ni, some nf =>
-          let den := pow10Nat fracPart.length
-          let mag := ni * den + nf
-          some (if neg then -(Int.ofNat mag) else Int.ofNat mag, den)
-        | _, _ => none
-    | _ => none
-
-def parseDecTok (tok : String) : Option (Int × Nat) :=
-  parseDecChars tok.toList
-
-/-- R4-12 (§8.1): Exact rational check that `"nx,ny,nz"` is a canonical 3D unit vector satisfying
-    `(1 - 10^-6)^2 = 999998000001 / 10^12 <= nx^2 + ny^2 + nz^2 <= 1000002000001 / 10^12 = (1 + 10^-6)^2`. -/
-def isValidUnitNormalVec (d : String) : Bool :=
-  match splitCharList ',' d.toList with
-  | [s1, s2, s3] =>
-    match parseDecChars s1, parseDecChars s2, parseDecChars s3 with
-    | some (n1, d1), some (n2, d2), some (n3, d3) =>
-      let bigD : Int := Int.ofNat (d1 * d2 * d3)
-      let a : Int := n1 * Int.ofNat (d2 * d3)
-      let b : Int := n2 * Int.ofNat (d1 * d3)
-      let c : Int := n3 * Int.ofNat (d1 * d2)
-      let normSq : Nat := Int.natAbs (a * a + b * b + c * c)
-      let dSq : Nat := Int.natAbs (bigD * bigD)
-      dSq > 0 &&
-        999998000001 * dSq ≤ normSq * 1000000000000 &&
-        normSq * 1000000000000 ≤ 1000002000001 * dSq
-    | _, _, _ => false
-  | _ => false
-
-/-- Strict direction validator (R3-12): either canonical signed axis `±x/±y/±z` or canonical unit normal `"nx,ny,nz"`. -/
-def isValidDirection (d : String) : Bool :=
-  isValidAxisDirection d || isValidUnitNormalVec d
-
-private def stripTrailingZerosRev : List Char → List Char
-  | '0' :: rest => stripTrailingZerosRev rest
-  | xs          => xs
-
-/-- R5-11 (§9.4): Normalize trailing fractional zeros and `-0` on a validated §8.1 decimal token
-    (e.g. `0.60 -> 0.6`, `-0.00 -> 0`, `-0 -> 0`, `1.000 -> 1`). Pure structural recursion (`0 ofReduceBool`). -/
-private def canonDecChars (cs : List Char) : List Char :=
-  match parseDecChars cs with
-  | none        => []
-  | some (0, _) => ['0']
-  | some (_, _) =>
-    let (neg, rest) := match cs with
-      | '-' :: r => (true, r)
-      | _        => (false, cs)
-    let core :=
-      match splitCharList '.' rest with
-      | [intPart] => intPart
-      | [intPart, fracPart] =>
-        match stripTrailingZerosRev fracPart.reverse with
-        | []  => intPart
-        | rev => intPart ++ ['.'] ++ rev.reverse
-      | _ => []
-    if neg then '-' :: core else core
-
-private def negateDecChars (cs : List Char) : List Char :=
-  let c := canonDecChars cs
-  match c with
-  | []         => []
-  | ['0']      => ['0']
-  | '-' :: rst => rst
-  | _          => '-' :: c
-
-/-- R5-11 (§9.4): Canonical representation of a validated axis or unit normal (`0.60,0.80,-0.00 -> 0.6,0.8,0`). -/
-def canonDirection (d : String) : String :=
-  if isValidAxisDirection d then d
-  else if isValidUnitNormalVec d then
-    match splitCharList ',' d.toList with
-    | [s1, s2, s3] =>
-      String.ofList (canonDecChars s1 ++ [','] ++ canonDecChars s2 ++ [','] ++ canonDecChars s3)
-    | _            => ""
-  else ""
-
-/-- Canonical inversion of signed Cartesian axis (`+x <-> -x`) or canonical unit normal (`0.60,0.80,-0.00 <-> -0.6,-0.8,0`, R3-13 + R5-11). -/
-def invertDirection (d : String) : String :=
-  if d == "+x" then "-x"
-  else if d == "-x" then "+x"
-  else if d == "+y" then "-y"
-  else if d == "-y" then "+y"
-  else if d == "+z" then "-z"
-  else if d == "-z" then "+z"
-  else if isValidUnitNormalVec d then
-    match splitCharList ',' d.toList with
-    | [s1, s2, s3] =>
-      String.ofList (negateDecChars s1 ++ [','] ++ negateDecChars s2 ++ [','] ++ negateDecChars s3)
-    | _            => ""
-  else ""
-
-/-- Q1 + R3-12 + R3-13 + R5-11: Strictly validate BOTH Charter `(expA, expB, expMethod, expDir)` and FEM
-    `(sA, sB, sMethod, sDir)` independently, then compare canonicalized vectors (`0.60,0.80,-0.00 == 0.6,0.8,0`)
-    for exact orientation match or simultaneous NSET swap + inverted direction. -/
-def clearanceOrientationMatches (sA sB sMethod sDir expA expB expMethod expDir : String) : Bool :=
+/-- Triad 1.2 §7.2: Pure-integer orientation check on validated NSETs, closure method, and `RatVec3`:
+    verifies exact rational vector equality on `(A, B)` or simultaneous NSET swap `(B, A)` + opposite `RatVec3`!
+    Zero decimal-string parsing in the Lean kernel (`0 ofReduceBool`). -/
+def clearanceOrientationMatches (sA sB sMethod sDir : String) (sVec : RatVec3)
+    (expA expB expMethod expDir : String) (expVec : RatVec3) : Bool :=
   if !isValidNsetName sA || !isValidNsetName sB || !isValidNsetName expA || !isValidNsetName expB then
     false
   else if asciiToUpper sA == asciiToUpper sB || asciiToUpper expA == asciiToUpper expB then
@@ -476,68 +339,29 @@ def clearanceOrientationMatches (sA sB sMethod sDir expA expB expMethod expDir :
   else if !isValidClosureMethod sMethod || !isValidClosureMethod expMethod || sMethod != expMethod then
     false
   else if expMethod == "directional" then
-    if !isValidDirection expDir || !isValidDirection sDir then false
-    else
-      let cExp := canonDirection expDir
-      let cSrc := canonDirection sDir
-      let inv  := invertDirection expDir
-      cExp != "" && cSrc != "" &&
-        ((sA == expA && sB == expB && cSrc == cExp) ||
-         (sA == expB && sB == expA && inv != "" && cSrc == inv))
+    expVec.isUnit && sVec.isUnit &&
+      ((sA == expA && sB == expB && sVec.sameDir expVec) ||
+       (sA == expB && sB == expA && sVec.oppositeDir expVec))
   else
-    sDir == "" && expDir == "" &&
+    sDir == "" && expDir == "" && sVec.den == 0 && expVec.den == 0 &&
       ((sA == expA && sB == expB) || (sA == expB && sB == expA))
 
-private def stripPrefixChars : List Char → List Char → Option (List Char)
-  | [], ys           => some ys
-  | _ :: _, []       => none
-  | x :: xs, y :: ys => if x == y then stripPrefixChars xs ys else none
-
-private def extractMiddleChars (pfx sfx cs : List Char) : Option String :=
-  match stripPrefixChars pfx cs with
-  | none      => none
-  | some rest =>
-    match stripPrefixChars sfx.reverse rest.reverse with
-    | none         => none
-    | some midRev  => some (String.ofList midRev.reverse)
-
-private def expandQoiDirShorthand (d : String) : String :=
-  if d == "x" then "+x"
-  else if d == "y" then "+y"
-  else if d == "z" then "+z"
-  else d
-
-/-- Q2 + R3-13 + R4-11 + R5-09 + R5-11: Verify that a GCI study's `qoiKey` matches the Charter's clearance closure target
-    (supporting `x/+x` shorthand, canonical rational unit normals `0.60,0.80,-0.00 == 0.6,0.8,0`,
-    literal §8.2 NSET names incl. `*`/`?`, and simultaneously inverted `(B, A, -dir)`). -/
-def gciQoiMatchesClearance (qoiKey expA expB expMethod expDir : String) : Bool :=
-  if !isValidNsetName expA || !isValidNsetName expB || asciiToUpper expA == asciiToUpper expB || !isValidClosureMethod expMethod then
+/-- Triad 1.2 §7.2: Pure-integer GCI clearance QoI orientation check (`g.qoiMethod`, `g.qoiNsetA`, `g.qoiNsetB`, `g.qoiDirVec`)
+    against Charter `(expA, expB, expMethod, expDir, expVec)`. -/
+def gciQoiMatchesClearance (qMethod qA qB : String) (qVec : RatVec3)
+    (expA expB expMethod expDir : String) (expVec : RatVec3) : Bool :=
+  if !isValidNsetName expA || !isValidNsetName expB || asciiToUpper expA == asciiToUpper expB ||
+     !isValidClosureMethod expMethod || qMethod != expMethod then
+    false
+  else if !isValidNsetName qA || !isValidNsetName qB || asciiToUpper qA == asciiToUpper qB then
     false
   else if expMethod == "directional" then
-    if !isValidDirection expDir then false
-    else
-      let pfx := "clearance_closure_".toList
-      let sfxFwd := ("_um:" ++ expA ++ ":" ++ expB).toList
-      let sfxInv := ("_um:" ++ expB ++ ":" ++ expA).toList
-      let cExp := canonDirection expDir
-      let inv := invertDirection expDir
-      let fwdOk :=
-        match extractMiddleChars pfx sfxFwd qoiKey.toList with
-        | some qRaw =>
-          let qDir := expandQoiDirShorthand qRaw
-          isValidDirection qDir && cExp != "" && canonDirection qDir == cExp
-        | none => false
-      let invOk :=
-        match extractMiddleChars pfx sfxInv qoiKey.toList with
-        | some qRaw =>
-          let qDir := expandQoiDirShorthand qRaw
-          isValidDirection qDir && inv != "" && canonDirection qDir == inv
-        | none => false
-      fwdOk || invOk
+    expVec.isUnit && qVec.isUnit &&
+      ((qA == expA && qB == expB && qVec.sameDir expVec) ||
+       (qA == expB && qB == expA && qVec.oppositeDir expVec))
   else
-    expDir == "" &&
-      (qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expA ++ ":" ++ expB ||
-       qoiKey == "clearance_closure_" ++ expMethod ++ "_um:" ++ expB ++ ":" ++ expA)
+    expDir == "" && expVec.den == 0 && qVec.den == 0 &&
+      ((qA == expA && qB == expB) || (qA == expB && qB == expA))
 
 /-- Combined cross-disciplinary working clearance evidence bound to one STEP revision. -/
 structure WorkingClearanceRecord where

@@ -3747,7 +3747,8 @@ def test_rt39_astra_triad11_round1_all(tmp_path):
     assert "apt-get install -y freecad" not in ci_txt
     assert "examples/triad_cryo_shield_demo/run_demo.py" in ci_txt
     help_proc = subprocess.run([sys.executable, str(ROOT / "bin" / "eng-cert"), "--help"], capture_output=True, text=True, check=True)
-    assert "v4.4 / Triad 1.1" in help_proc.stdout
+    assert "v4.5.0 / Triad 1.2" in help_proc.stdout
+    assert "34 universal" in help_proc.stdout
 
 
 def test_rt40_astra_triad11_round2_all(tmp_path: Path):
@@ -5315,3 +5316,332 @@ def test_rt43_astra_triad11_round5_all(tmp_path: Path):
             "direction": src_dir,
         }
         _run_case(f"r5_11_{tag_e10}", ch_d=ch_e10, mf_d=mf_iv, fem_d=fem_e10, want=want_e10)
+
+
+def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
+    """RT44 (Triad 1.2 v4.5.0):
+    1. P0 #1 — Mandatory VCRM <-> Charter ID coverage (unbound FAIL & PASS -> REFUTED in audit,
+       verify, python_gate; 1-to-many coversVcrmIds -> PROVED; excluded w/o reason -> REFUTED,
+       excluded w/ reason -> PROVED + excluded_vcrm_ids; 5 separated status fields).
+    2. P0 #2 — Graceful `mass_each_kg: null` & `declared_total_mass_kg: null` -> [RKD/MISSING_PART_MASS]
+       without crashing while qty/callouts still run; AR 1:1 parity with live MechDfX ssot_bom_check.py.
+    3. P0 #3 — Quantity Catalog v1.2 dimensional checks (`contact_area_mm2` with `"mm"` rejected),
+       `part_vol_mm3:<part>` auto-populated for `cadLowerBound`/`cadUpperBound`, zero cryo regex bias
+       (`cryo_test` == `inverter_full_load`), `local_observation` heat balance does not silently fall
+       back to `heat_net_mW`, unambiguous isolated MAPDL `file.err` fallback.
+    4. P1 — Artifact-first `eng-cert init` UX (`decisions.json`, default `.eng-cert-init`,
+       `--include-dir`, `--standards-dir`, CSV BOM ambiguous header flagging, >1 STEP no auto-select).
+    """
+    import subprocess
+    from bridge.python_gate import check_package_outcome
+    from engcert.fem_extractor import extract_solver_run
+    from engcert.init_scanner import CONFIRM_SENTINEL, scan_project_dir
+    from engcert.invalidation import compute_invalidation_impact
+    from engcert.pipeline import audit_project, verify_package
+    from engcert.requirements import (
+        QUANTITY_CATALOG_PATH,
+        compute_completeness_warnings,
+        validate_triad_requirement,
+    )
+    from engcert.rkd_extractor import extract_rkd_package
+    from engcert.step_extractor import sha256_file
+
+    # --- 1. P0 #1: Mandatory VCRM <-> Charter coverage + 5 separated status fields ---
+    demo_dir = ROOT / "examples" / "triad_cryo_shield_demo"
+    beam_dir = ROOT / "cases" / "cantilever_beam"
+    beam_ch = json.loads((beam_dir / "charter.json").read_text(encoding="utf-8"))
+    beam_mf = json.loads((beam_dir / "manifest_ok.json").read_text(encoding="utf-8"))
+
+    # Keep manifest_ok.json in beam_dir (relative paths point to ../../examples/cantilever_beam)
+    vcrm_dir = tmp_path / "vcrm_audit"
+    vcrm_dir.mkdir()
+    beam_mf_path = beam_dir / "manifest_ok.json"
+
+    treq_unbound_fail = {
+        "schema": "triad_requirement.v1",
+        "id": "VCRM-UNBOUND-FAIL",
+        "statement": "Unbound failing requirement from VCRM",
+        "source_ref": "TZ §9.1",
+        "mode": "static_500N",
+        "target_object": "Beam",
+        "verification_method": "analysis",
+        "owner_tool": "femis",
+        "criterion": {"metric": "max_disp_um", "op": "<=", "limit": 100.0, "unit": "um"},
+        "depends_on": [],
+        "analysis_status": "FAIL",
+        "experimental_status": "NOT_REQUIRED",
+    }
+    treq_unbound_pass = dict(treq_unbound_fail, id="VCRM-UNBOUND-PASS", analysis_status="PASS")
+
+    # 1a. Astra §1.2 counterexample: unbound FAIL and unbound PASS BOTH -> REFUTED in audit, verify, python_gate!
+    for tag, bad_treq in (("fail", treq_unbound_fail), ("pass", treq_unbound_pass)):
+        ch_u = copy.deepcopy(beam_ch)
+        ch_u["triadRequirements"] = [bad_treq]
+        ch_p = vcrm_dir / f"charter_unbound_{tag}.json"
+        ev_p = vcrm_dir / f"ev_unbound_{tag}.json"
+        ch_p.write_text(json.dumps(ch_u, indent=2), encoding="utf-8")
+        rep = audit_project(ch_p, beam_mf_path, out_evidence=ev_p)
+        assert rep["outcome"] == "REFUTED" and rep["verdict"] == "NO-GO" and rep["kernel_verified"] is True, rep
+        assert rep["coverage_status"] == "INCOMPLETE", rep
+        assert rep["uncovered_vcrm_ids"] == [bad_treq["id"]], rep
+        assert rep["analysis_status"] == "REFUTED"
+        assert rep["hardware_test_status"] == "NOT_REQUIRED"
+        assert rep["human_signoff_status"] == "REQUIRED"
+        assert any("[CHARTER/VCRM/" in ob for ob in rep["open_obligations"]), rep["open_obligations"]
+
+        ev_bundle = json.loads(ev_p.read_text(encoding="utf-8"))
+        rep_ver = verify_package(ch_u, ev_bundle["evidence"])
+        assert rep_ver["outcome"] == "REFUTED" and rep_ver["kernel_verified"] is True
+        py_out, _ = check_package_outcome(ch_u, ev_bundle["evidence"])
+        assert py_out == "REFUTED"
+
+    # 1b. 1-to-many decomposition via `coversVcrmIds` + explicit excluded entry with reason -> PROVED!
+    treq_parent = dict(
+        treq_unbound_pass,
+        id="VCRM-PARENT-01",
+        analysis_status="PENDING",
+        experimental_status="PENDING_HARDWARE",
+        verification_method="analysis+test",
+    )
+    treq_excl_bad = dict(
+        treq_unbound_pass,
+        id="VCRM-EXCL-BAD",
+        analysis_status="PENDING",
+        excluded=True,
+        exclusion_reason="   ",
+    )
+    treq_excl_ok = dict(
+        treq_unbound_pass,
+        id="VCRM-EXCL-OK",
+        analysis_status="PENDING",
+        excluded=True,
+        exclusion_reason="Deferred to Proto-2 thermal vacuum campaign",
+    )
+    ch_cov = copy.deepcopy(beam_ch)
+    ch_cov["triadRequirements"] = [treq_parent, treq_excl_ok]
+    ch_cov["requirements"][1]["coversVcrmIds"] = ["VCRM-PARENT-01"]
+    ch_cov_p = vcrm_dir / "charter_covered.json"
+    ev_cov_p = vcrm_dir / "ev_covered.json"
+    ch_cov_p.write_text(json.dumps(ch_cov, indent=2), encoding="utf-8")
+    rep_cov = audit_project(ch_cov_p, beam_mf_path, out_evidence=ev_cov_p)
+    assert rep_cov["outcome"] == "PROVED" and rep_cov["verdict"] == "GO" and rep_cov["kernel_verified"] is True, rep_cov
+    assert rep_cov["coverage_status"] == "COMPLETE"
+    assert rep_cov["uncovered_vcrm_ids"] == []
+    assert rep_cov["excluded_vcrm_ids"] == ["VCRM-EXCL-OK"]
+    assert len(rep_cov["excluded_requirements"]) == 1
+    assert rep_cov["analysis_status"] == "PROVED"
+    assert rep_cov["hardware_test_status"] == "OPEN"
+    assert rep_cov["human_signoff_status"] == "REQUIRED"
+    assert rep_cov["engineering_summary"]["human_signoff_status"] == "REQUIRED"
+    ev_cov = json.loads(ev_cov_p.read_text(encoding="utf-8"))["evidence"]
+    assert check_package_outcome(ch_cov, ev_cov)[0] == "PROVED"
+
+    # 1c. Excluded entry with blank exclusion_reason -> REFUTED in both Lean and Python!
+    ch_exbad = copy.deepcopy(ch_cov)
+    ch_exbad["triadRequirements"].append(treq_excl_bad)
+    rep_exbad = verify_package(ch_exbad, ev_cov)
+    assert rep_exbad["outcome"] == "REFUTED" and rep_exbad["coverage_status"] == "INCOMPLETE"
+    assert check_package_outcome(ch_exbad, ev_cov)[0] == "REFUTED"
+
+    # --- 2. P0 #2: Graceful mass_each_kg: null & AR parity with MechDfX ---
+    rkd_dir = tmp_path / "rkd_null_mass"
+    rkd_dir.mkdir()
+    fake_step = rkd_dir / "asm.step"
+    fake_step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    step_sha = sha256_file(fake_step)
+
+    null_mass_pkg = {
+        "document_header": {"designation": "ASM-NULL-1", "revision": "Rev 1"},
+        "declared_total_mass_kg": None,
+        "source_artifacts": {"cad_step": {"path": "asm.step", "sha256": step_sha}},
+        "cad_parts": [{"part_number": "P1", "qty": 2, "mass_each_kg": None, "material": "SS304L"}],
+        "bom_items": [
+            {"balloon": "1", "part_number": "P1", "qty": 2, "mass_each_kg": None, "material": "SS304L", "cad_status": "modeled"},
+            {"balloon": "2", "part_number": "G1", "qty": "AR", "uom": "g", "notes": "thermal paste", "mass_each_kg": None, "material": "Apiezon", "cad_status": "consumable"},
+        ],
+        "drawing_callouts": [
+            {"balloon": "1", "part_number": "P1", "qty": 3, "material": "SS304L"},  # deliberate qty mismatch still caught!
+            {"balloon": "2", "part_number": "G1", "qty": "AR", "material": "Apiezon"},
+        ],
+        "schematic_designators": [],
+        "bom_designators": [],
+    }
+    nm_p = rkd_dir / "ssot_null.json"
+    nm_p.write_text(json.dumps(null_mass_pkg), encoding="utf-8")
+    rec_nm, prov_nm = extract_rkd_package({"packageId": "nm", "ssotPackagePath": str(nm_p)}, base_dir=rkd_dir)
+    assert rec_nm["missingMassItems"] == ["bom_items:P1", "cad_parts:P1", "declared_total_mass_kg"], rec_nm["missingMassItems"]
+    assert prov_nm["missing_mass_items"] == rec_nm["missingMassItems"]
+
+    ch_rkd = {
+        "projectName": "RKD_NullMass_Parity",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+        "requiredModes": [{"name": "rkd", "kind": "rkd"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [{
+            "reqId": "R_RKD",
+            "type": "rkdPackage",
+            "mode": "rkd",
+            "packageId": "nm",
+            "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": True, "requireE4Schematic": False, "allowedStandards": []},
+        }],
+    }
+    ev_rkd_base = {
+        "revision": "Rev 1",
+        "cad": {"cadHash": step_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+        "runs": [], "gci": [], "rkdPackages": [rec_nm], "artifacts": [], "externalChecks": [], "workingClearances": [],
+    }
+    rep_nm = verify_package(ch_rkd, ev_rkd_base)
+    assert rep_nm["outcome"] == "REFUTED" and rep_nm["kernel_verified"] is True
+    obs_joined = "\n".join(rep_nm["open_obligations"])
+    assert "[RKD/MISSING_PART_MASS]" in obs_joined, obs_joined
+    assert "BOM <-> Drawing callouts mismatch" in obs_joined, obs_joined
+    assert check_package_outcome(ch_rkd, ev_rkd_base)[0] == "REFUTED"
+
+    # 2b. AR 1:1 parity against live MechDfX ssot_bom_check.py (AR with mass_each_kg: null + uom/notes -> PASS & PROVED!)
+    ar_ok_pkg = copy.deepcopy(null_mass_pkg)
+    ar_ok_pkg["declared_total_mass_kg"] = 2.0
+    ar_ok_pkg["cad_parts"][0]["mass_each_kg"] = 1.0
+    ar_ok_pkg["bom_items"][0]["mass_each_kg"] = 1.0
+    ar_ok_pkg["drawing_callouts"][0]["qty"] = 2
+    ar_ok_p = rkd_dir / "ssot_ar_ok.json"
+    ar_ok_p.write_text(json.dumps(ar_ok_pkg), encoding="utf-8")
+    rec_ar, _ = extract_rkd_package({"packageId": "nm", "ssotPackagePath": str(ar_ok_p)}, base_dir=rkd_dir)
+    assert rec_ar["missingMassItems"] == []
+    ev_ar_ok = copy.deepcopy(ev_rkd_base)
+    ev_ar_ok["rkdPackages"] = [rec_ar]
+    rep_ar = verify_package(ch_rkd, ev_ar_ok)
+    assert rep_ar["outcome"] == "PROVED" and rep_ar["verdict"] == "GO", rep_ar
+
+    mechdfx_ssot = Path(os.environ.get("MECHDFX_SCRIPTS_DIR", "/home/vladimir/projects/mechdfx-skill/scripts")) / "ssot_bom_check.py"
+    if mechdfx_ssot.is_file():
+        m_proc = subprocess.run(
+            [sys.executable, str(mechdfx_ssot), "--input", str(ar_ok_p), "--initial-release", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        m_json = json.loads(m_proc.stdout)
+        assert m_json["status"] == "PASS", m_json
+
+    # --- 3. P0 #3: Quantity Catalog v1.2, part_vol_mm3:<part>, zero cryo bias, local_observation & file.err ---
+    cat = json.loads(QUANTITY_CATALOG_PATH.read_text(encoding="utf-8"))
+    assert cat["schema"] == "triad.quantity_catalog.v1.2"
+    femis_cat = Path(os.environ.get("FEMIS_SCRIPTS_DIR", "/home/vladimir/projects/femis-skill/repo/scripts")) / "quantity_catalog.json"
+    if femis_cat.is_file():
+        assert QUANTITY_CATALOG_PATH.read_bytes() == femis_cat.read_bytes()
+
+    with pytest.raises(ValueError, match="dimensional mismatch"):
+        validate_triad_requirement(dict(treq_unbound_pass, criterion={"metric": "contact_area_mm2", "op": ">=", "limit": 50.0, "unit": "mm"}))
+    ok_area = validate_triad_requirement(dict(treq_unbound_pass, criterion={"metric": "contact_area_mm2", "op": ">=", "limit": 50.0, "unit": "mm2"}))
+    assert ok_area["criterion"]["unit"] == "mm2"
+    ok_dt = validate_triad_requirement(dict(treq_unbound_pass, criterion={"metric": "delta_temp_deltaK", "op": "<=", "limit": 5.0, "unit": "deltaK"}))
+    assert ok_dt["criterion"]["unit"] == "deltaK"
+
+    # Auto-population of `part_vol_mm3:<part>` in `cadLowerBound` / `cadUpperBound` on live STEP!
+    from engcert.step_extractor import extract_step_evidence
+    beam_step_p = (beam_dir / beam_mf["geometry"]["stepPath"]).resolve()
+    beam_step_rep = extract_step_evidence(beam_step_p)
+    real_part_name = next(iter(beam_step_rep["part_volumes_mm3"].keys()))
+    ch_pv = copy.deepcopy(beam_ch)
+    ch_pv["requirements"].append({
+        "reqId": "R_PART_VOL",
+        "type": "cadLowerBound",
+        "metric": f"part_vol_mm3:{real_part_name}",
+        "minVal": 1000,
+    })
+    ch_pv_p = vcrm_dir / "charter_part_vol.json"
+    ch_pv_p.write_text(json.dumps(ch_pv, indent=2), encoding="utf-8")
+    rep_pv = audit_project(ch_pv_p, beam_mf_path)
+    assert rep_pv["outcome"] == "PROVED" and rep_pv["verdict"] == "GO", rep_pv
+
+    # Zero cryo regex bias: `cryo_test` and `inverter_full_load` behave 100% identically!
+    def _thermal_charter(mode_name: str, *, with_tag: bool = False) -> dict[str, Any]:
+        ms: dict[str, Any] = {"name": mode_name, "kind": "physics"}
+        if with_tag:
+            ms["physicsTags"] = ["thermal"]
+        return {
+            "projectName": f"BiasCheck_{mode_name}",
+            "requiredModes": [ms],
+            "requirements": [
+                {"reqId": "R_H", "type": "runParity", "mode": mode_name, "runId": "r1", "metric": "heat_net_mW", "target": 0, "absTol": 10, "relTolPermille": 0},
+            ],
+        }
+
+    w_cryo = [w["code"] for w in compute_completeness_warnings(_thermal_charter("cryo_test"))]
+    w_inv = [w["code"] for w in compute_completeness_warnings(_thermal_charter("inverter_full_load"))]
+    assert w_cryo == w_inv == ["THERMAL_MODE_MISSING_TEMP_BOUND"], (w_cryo, w_inv)
+
+    imp_cryo = compute_invalidation_impact(_thermal_charter("cryo_test", with_tag=True), ["temp_limit:Q1"])
+    imp_inv = compute_invalidation_impact(_thermal_charter("inverter_full_load", with_tag=True), ["temp_limit:Q1"])
+    assert imp_cryo["affected_count"] == imp_inv["affected_count"] == 1
+    assert imp_cryo["fail_closed_full_invalidation"] is False
+    assert imp_inv["fail_closed_full_invalidation"] is False
+
+    # `local_observation` single unnamed MAPDL FSUM MUST NOT silently populate `heat_net_mW`,
+    # and isolated `file.err` IS hashed while ambiguous shared folder `file.err` is NOT!
+    iso_dir = tmp_path / "mapdl_isolated"
+    iso_dir.mkdir()
+    mapdl_out = iso_dir / "plug_thermal.out"
+    mapdl_out.write_text(
+        "ANSYS RELEASE 2026 R1\n"
+        "ANTYPE,STATIC\n"
+        "THERMAL ANALYSIS\n"
+        "LOAD STEP= 1 SUBSTEP= 1 TIME= 1.0\n"
+        "*GET Q_PLUG_FSUM FROM FSUM ITEM=ITEM HEAT VALUE= -17.000\n"
+        "NUMBER OF WARNING MESSAGES ENCOUNTERED= 0\n"
+        "NUMBER OF ERROR MESSAGES ENCOUNTERED= 0\n"
+        "***** ROUTINE COMPLETED ***** CP = 1.0\n",
+        encoding="utf-8",
+    )
+    (iso_dir / "file.err").write_text("/COM,ANSYS ERROR FILE\n", encoding="utf-8")
+    pr_iso = iso_dir / "prov.json"
+    pr_iso.write_text(json.dumps({"solver_sha256": sha256_file(mapdl_out), "step_sha256": step_sha}), encoding="utf-8")
+    rec_iso, prov_iso = extract_solver_run(
+        {"runId": "m_iso", "mode": "thermal", "unitSystem": "SI_m_kg_s", "path": str(mapdl_out), "provenanceManifestPath": str(pr_iso)},
+        base_dir=iso_dir,
+    )
+    iso_metric_keys = {m["key"] for m in rec_iso["metrics"]}
+    assert "heat_net_mW" not in iso_metric_keys, iso_metric_keys
+    assert "heat_abs_mW" in iso_metric_keys, iso_metric_keys
+    assert "err" in prov_iso["bundle_files"], prov_iso["bundle_files"]
+
+    # Shared folder with 2 `.out` files -> `file.err` is ambiguous and NOT arbitrarily hashed!
+    sh_dir = tmp_path / "mapdl_shared"
+    shutil.copytree(iso_dir, sh_dir)
+    (sh_dir / "other_job.out").write_text("ANSYS RELEASE 2026 R1\n", encoding="utf-8")
+    rec_sh, prov_sh = extract_solver_run(
+        {"runId": "m_sh", "mode": "thermal", "unitSystem": "SI_m_kg_s", "path": str(sh_dir / "plug_thermal.out"), "provenanceManifestPath": str(sh_dir / "prov.json")},
+        base_dir=sh_dir,
+    )
+    assert "err" not in prov_sh["bundle_files"], prov_sh["bundle_files"]
+
+    # --- 4. P1: Artifact-first `eng-cert init` UX ---
+    proj_dir = tmp_path / "init_ux_proj"
+    proj_dir.mkdir()
+    (proj_dir / "a.step").write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    (proj_dir / "b.step").write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    hidden_dir = proj_dir / ".hidden_local"
+    hidden_dir.mkdir()
+    (hidden_dir / "bom_rev1.csv").write_text("part_number,qty,mass,material\nP-1,2,0.5,SS304L\n", encoding="utf-8")
+    std_dir = tmp_path / "std_corpus"
+    std_dir.mkdir()
+    (std_dir / "GOST_12345.md").write_text("# GOST 12345\n", encoding="utf-8")
+
+    init_sum = scan_project_dir(
+        proj_dir,
+        out_dir=None,  # default `<project_dir>/.eng-cert-init`
+        skip_step_audit=True,
+        include_dirs=[".hidden_local"],
+        standards_dir=std_dir,
+    )
+    assert Path(init_sum["out_dir"]) == (proj_dir / ".eng-cert-init").resolve()
+    assert Path(init_sum["decisions_path"]).is_file()
+    dec = json.loads(Path(init_sum["decisions_path"]).read_text(encoding="utf-8"))
+    mf_draft = json.loads(Path(init_sum["manifest_path"]).read_text(encoding="utf-8"))
+    assert mf_draft["geometry"]["stepPath"] == CONFIRM_SENTINEL  # >1 STEP NEVER auto-selected!
+    cats = {d["category"] for d in dec["decisions"]}
+    assert "step_selection" in cats and "bom_csv_columns" in cats, dec["decisions"]
+    bom_dec = next(d for d in dec["decisions"] if d["category"] == "bom_csv_columns")
+    assert "mass" in bom_dec["ambiguous_headers"]
+    assert dec["standards_corpus"]["exists"] is True and dec["standards_corpus"]["file_count"] == 1
+    sr = json.loads(Path(init_sum["scan_report_path"]).read_text(encoding="utf-8"))
+    assert sr["bom_csv_candidates"][0]["drawing_callouts_copied"] is False

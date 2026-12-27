@@ -91,6 +91,17 @@ run_mechdfx() {
 run_engcert() {
   banner "3/3 EngCert CI ($ENGCERT_REPO)"
   cd "$ENGCERT_REPO"
+  echo "--- Triad 1.2 Shared quantity_catalog.json Byte-Identical Parity ---"
+  CAT_E="$ENGCERT_REPO/engcert/quantity_catalog.json"
+  CAT_F="$FEMIS_REPO/scripts/quantity_catalog.json"
+  CAT_M="$MECHDFX_REPO/schemas/quantity_catalog.json"
+  if [ -f "$CAT_F" ] && [ -f "$CAT_M" ]; then
+    cmp -s "$CAT_E" "$CAT_F" || { echo "ERROR: quantity_catalog.json mismatch between EngCert and FEMis!" >&2; exit 1; }
+    cmp -s "$CAT_E" "$CAT_M" || { echo "ERROR: quantity_catalog.json mismatch between EngCert and MechDfX!" >&2; exit 1; }
+    echo "  PASS quantity_catalog.json byte-identical across FEMis, MechDfX, and EngCert"
+  else
+    echo "  NOTE: skipping cross-repo catalog cmp (waiting for sibling catalogs: FEMis=$(test -f "$CAT_F" && echo yes || echo no), MechDfX=$(test -f "$CAT_M" && echo yes || echo no))"
+  fi
   echo "--- Lean 4 build & universal theorems (check-spec) ---"
   lake build
   ./bin/eng-cert check-spec

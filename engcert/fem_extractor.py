@@ -1495,14 +1495,26 @@ def _consume_femis_quantities(
         if diag.get("heat_time_mismatch"):
             integrity_errors += 1
             integrity_reasons.append("diagnostics_heat_time_mismatch")
+            poisoned_metrics.add("heat_net_mW")
+            poisoned_metrics.add("heat_abs_mW")
         else:
             try:
                 def _canonical_heat_port(q_item: dict[str, Any]) -> str:
                     loc_s = str(q_item.get("location") or "").strip()
                     qid_s = str(q_item.get("quantity_id") or "").strip()
-                    id_port = qid_s[len("heat_flow_"):].strip() if qid_s.startswith("heat_flow_") else ""
+                    if qid_s.startswith("heat_flow_obs_"):
+                        id_port = qid_s[len("heat_flow_obs_"):].strip()
+                    elif qid_s.startswith("heat_flow_"):
+                        id_port = qid_s[len("heat_flow_"):].strip()
+                    else:
+                        id_port = ""
                     if loc_s:
-                        name = loc_s[4:].strip() if loc_s.startswith("set:") else loc_s
+                        if loc_s.startswith("set:"):
+                            name = loc_s[4:].strip()
+                        elif loc_s.startswith("fsum:"):
+                            name = loc_s[5:].strip()
+                        else:
+                            name = loc_s
                         if not name:
                             raise ValueError(f"Empty heat-flow port name on quantity {qid_s!r}")
                         # U2: Verify quantity_id port name agrees with canonical location when both are present!
@@ -1529,10 +1541,34 @@ def _consume_femis_quantities(
                 explicit_net = [q for q in final_group if _is_global_net_heat_quantity(q)]
                 per_set_items = [q for q in final_group if not _is_global_net_heat_quantity(q)]
 
+                # Triad 1.2 §4.1: Detect incomplete / local_observation heat balance from FEMis extract_solver.py.
+                # NEVER silently promote a local observation to global `heat_net_mW` or fall back to legacy `heat_net_mW`!
+                diag_incomplete = (
+                    diag.get("heat_balance_complete") is False
+                    or str(diag.get("heat_balance_scope") or "").strip().lower() == "local_observation"
+                )
+                items_local_only = (
+                    not explicit_net
+                    and bool(per_set_items)
+                    and any(
+                        q.get("balance_complete") is False
+                        or str(q.get("scope") or "").strip().lower() == "local_observation"
+                        for q in per_set_items
+                    )
+                )
+                explicit_net_incomplete = any(
+                    q.get("balance_complete") is False
+                    or str(q.get("scope") or "").strip().lower() == "local_observation"
+                    for q in explicit_net
+                )
+                heat_balance_incomplete = diag_incomplete or items_local_only or explicit_net_incomplete
+                if heat_balance_incomplete:
+                    poisoned_metrics.add("heat_net_mW")
+
                 if len(explicit_net) > 1:
                     raise ValueError(f"Duplicate global heat_flow_net records in final slice {final_key}")
 
-                # T2: Canonicalize port name (`strip` + strip `set:`) BEFORE uniqueness check and summation!
+                # T2: Canonicalize port name (`strip` + strip `set:`/`fsum:`) BEFORE uniqueness check and summation!
                 by_port: dict[str, tuple[Fraction, dict[str, Any]]] = {}
                 seen_port_qids: set[str] = set()
                 for q in per_set_items:
@@ -1551,7 +1587,7 @@ def _consume_femis_quantities(
                     missing = sorted(all_port_names - set(by_port.keys()))
                     raise ValueError(f"Incomplete heat-flow port set in final slice {final_key}: missing {missing}")
 
-                if explicit_net:
+                if explicit_net and not heat_balance_incomplete:
                     q_net = explicit_net[0]
                     net_mw = _scale_explicit_unit_frac(_to_exact_fraction(q_net["value"], field="heat_flow_net"), q_net.get("unit"), "heat_mW", scales)
                     net_loc = str(q_net.get("location") or "").strip()
@@ -1593,7 +1629,7 @@ def _consume_femis_quantities(
                     abs_mw = abs(_scale_explicit_unit_frac(_to_exact_fraction(last_q["value"], field="heat_abs"), last_q.get("unit"), "heat_mW", scales))
                     metrics["heat_abs_mW"] = int(round(float(abs_mw)))
                     exact_bounds["heat_abs_mW"] = (math.floor(abs_mw), math.ceil(abs_mw))
-                    if "heat_net_mW" not in metrics:
+                    if "heat_net_mW" not in metrics and not heat_balance_incomplete:
                         net_sum = sum((v for v, _ in by_port.values()), Fraction(0))
                         metrics["heat_net_mW"] = int(round(float(net_sum)))
                         exact_bounds["heat_net_mW"] = (math.floor(net_sum), math.ceil(net_sum))
@@ -2522,6 +2558,14 @@ def _extract_qoi_scaled(
         val_mw = val_w * scales["heat_to_mW"]
         return val_mw, int(round(val_mw * 1000.0)), ln
     if qoi == "heat_net_mW":
+        diag = ev.get("diagnostics") or {}
+        if (
+            diag.get("heat_balance_complete") is False
+            or str(diag.get("heat_balance_scope") or "").strip().lower() == "local_observation"
+        ):
+            raise ValueError(
+                f"Refusing GCI QoI 'heat_net_mW' on {solver_path}: heat balance is incomplete/local_observation."
+            )
         val_w, ln = _extract_heat_value_w(ev, "net_sum", None)
         if val_w is None:
             raise ValueError(f"No heat_flows found in {solver_path}")
@@ -2565,6 +2609,13 @@ def _inspect_single_solver_bundle(
         err_cand = solver_path.with_suffix(".err")
         if err_cand.is_file():
             bundle_files.append(("err", err_cand))
+        else:
+            # Triad 1.2 §4.1: Standard Ansys MAPDL default `file.err` fallback ONLY when unambiguous
+            # in an isolated solver directory (never grab an arbitrary .err in a shared folder!).
+            dir_errs = sorted(p for p in solver_path.parent.glob("*.err") if p.is_file())
+            dir_outs = sorted(p for p in solver_path.parent.glob("*.out") if p.is_file())
+            if len(dir_errs) == 1 and dir_errs[0].name == "file.err" and len(dir_outs) <= 1:
+                bundle_files.append(("err", dir_errs[0]))
 
     # Collect *INCLUDE files if CalculiX .inp exists
     include_files: list[Path] = []
@@ -3405,12 +3456,22 @@ def extract_solver_run(
     hfs = [] if is_json_report else ev.get("results", {}).get("heat_flows", [])
     if hfs:
         try:
+            ev_diag = ev.get("diagnostics") or {}
+            ev_heat_incomplete = (
+                ev_diag.get("heat_balance_complete") is False
+                or str(ev_diag.get("heat_balance_scope") or "").strip().lower() == "local_observation"
+            )
             val_last, ln_last = _extract_heat_value_w(ev, "last_abs", None)
             if val_last is not None and math.isfinite(val_last) and "heat_abs_mW" not in poisoned:
                 metrics.setdefault("heat_abs_mW", int(round(val_last * scales["heat_to_mW"])))
                 lines["heat_abs_mW"] = ln_last
             val_net, ln_net = _extract_heat_value_w(ev, "net_sum", None)
-            if val_net is not None and math.isfinite(val_net) and "heat_net_mW" not in poisoned:
+            if (
+                not ev_heat_incomplete
+                and val_net is not None
+                and math.isfinite(val_net)
+                and "heat_net_mW" not in poisoned
+            ):
                 metrics.setdefault("heat_net_mW", int(round(val_net * scales["heat_to_mW"])))
                 lines["heat_net_mW"] = ln_net
             if spec.get("heatSet"):
@@ -3555,6 +3616,7 @@ def extract_solver_run(
         "from_raw_bundle": not is_json_report,
         "has_explicit_step_header": has_explicit_step_hdr,
         "cadHashSource": prov_source,
+        "bundle_files": {role: {"path": str(fp), "sha256": sha256_file(fp)} for role, fp in bundle_files},
         "missingCcxRoles": info["missing_ccx_roles"],
         "journalConflict": bool(ev.get("diagnostics", {}).get("journal_conflict")),
         "femisQuantities": q_meta,

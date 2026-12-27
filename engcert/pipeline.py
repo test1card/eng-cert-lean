@@ -41,9 +41,11 @@ from engcert.fem_extractor import (
 from engcert.requirements import (
     assert_no_unconfirmed_requirement_provenance,
     build_engineering_summary,
+    build_vcrm_coverage_data,
     canonical_charter_sha256,
     collect_failed_experimental_reqs,
     compute_completeness_warnings,
+    compute_hardware_test_status,
     validate_triad_charter_alignment,
     validate_triad_requirement,
 )
@@ -335,6 +337,78 @@ def _is_ascii_trimmed_token(raw: Any) -> bool:
     return all(33 <= ord(ch) <= 126 and ch not in ("*", "?") for ch in raw)
 
 
+_AXIS_RATVEC3: dict[str, tuple[int, int, int, int]] = {
+    "+x": (1, 0, 0, 1),
+    "-x": (-1, 0, 0, 1),
+    "+y": (0, 1, 0, 1),
+    "-y": (0, -1, 0, 1),
+    "+z": (0, 0, 1, 1),
+    "-z": (0, 0, -1, 1),
+}
+_NON_DIR_CLOSURE_METHODS = frozenset({"radial_xy", "radial_xz", "radial_yz", "omnidirectional"})
+
+
+def _parse_direction_to_ratvec3(raw: Any) -> tuple[int, int, int, int]:
+    """Triad 1.2 §7.2: Parse §8.1 direction token into exact reduced `(nx, ny, nz, den)` for Lean `RatVec3`.
+    Returns `(0, 0, 0, 0)` on invalid syntax (den=0 -> `RatVec3.isUnit = false` in Lean kernel)."""
+    if not isinstance(raw, str) or not raw or not _is_ascii_visible_token(raw):
+        return (0, 0, 0, 0)
+    if raw in _AXIS_RATVEC3:
+        return _AXIS_RATVEC3[raw]
+    parts = raw.split(",")
+    if len(parts) != 3:
+        return (0, 0, 0, 0)
+    fracs: list[Fraction] = []
+    for p in parts:
+        if not _CANONICAL_DEC_TOK_RE.match(p):
+            return (0, 0, 0, 0)
+        try:
+            d = Decimal(p)
+        except InvalidOperation:
+            return (0, 0, 0, 0)
+        if not d.is_finite():
+            return (0, 0, 0, 0)
+        fracs.append(Fraction(d))
+    den = math.lcm(fracs[0].denominator, fracs[1].denominator, fracs[2].denominator)
+    nx = int(fracs[0] * den)
+    ny = int(fracs[1] * den)
+    nz = int(fracs[2] * den)
+    g = math.gcd(abs(nx), abs(ny), abs(nz), den)
+    if g > 1:
+        nx //= g
+        ny //= g
+        nz //= g
+        den //= g
+    return (nx, ny, nz, den)
+
+
+def _lean_ratvec3(v: tuple[int, int, int, int]) -> str:
+    nx, ny, nz, den = v
+    return f"{{ nx := {_lean_int(nx)}, ny := {_lean_int(ny)}, nz := {_lean_int(nz)}, den := {_lean_nat(den)} }}"
+
+
+def _parse_qoi_clearance_orientation(qoi_key: Any) -> tuple[str, str, str, tuple[int, int, int, int]]:
+    """Triad 1.2 §7.2: Parse GCI `clearance_closure_<mid>_um:<nsetA>:<nsetB>` into `(method, nsetA, nsetB, RatVec3)`."""
+    if not isinstance(qoi_key, str) or not qoi_key.startswith("clearance_closure_") or "_um:" not in qoi_key:
+        return ("", "", "", (0, 0, 0, 0))
+    idx = qoi_key.find("_um:")
+    mid = qoi_key[len("clearance_closure_"):idx]
+    rest = qoi_key[idx + len("_um:"):]
+    parts = rest.split(":")
+    if len(parts) != 2:
+        return ("", "", "", (0, 0, 0, 0))
+    q_a, q_b = parts[0], parts[1]
+    if not _is_ascii_visible_token(q_a) or not _is_ascii_visible_token(q_b):
+        return ("", "", "", (0, 0, 0, 0))
+    if mid in _NON_DIR_CLOSURE_METHODS:
+        return (mid, q_a, q_b, (0, 0, 0, 0))
+    q_dir = {"x": "+x", "y": "+y", "z": "+z"}.get(mid, mid)
+    vec = _parse_direction_to_ratvec3(q_dir)
+    if vec[3] <= 0:
+        return ("", "", "", (0, 0, 0, 0))
+    return ("directional", q_a, q_b, vec)
+
+
 def _is_valid_canonical_direction(raw: Any) -> bool:
     """R3-12 + R4-12 (§8.1, 1:1 with FEMis & Lean): ONLY signed Cartesian axes `±x/±y/±z` or
     canonical unit normal `nx,ny,nz` matching `^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$` with
@@ -425,12 +499,13 @@ def _lean_requirement(req: dict[str, Any]) -> str:
         exp_nb = req.get("nsetB") if isinstance(req.get("nsetB"), str) else ""
         exp_cm = req.get("closureMode") if isinstance(req.get("closureMode"), str) else ""
         exp_dir = req.get("direction") if isinstance(req.get("direction"), str) else ""
+        exp_vec = _parse_direction_to_ratvec3(exp_dir) if exp_dir else (0, 0, 0, 0)
         return (
             f".workingClearance {rid} {_lean_str(req['mode'])} {_lean_str(req['clearanceId'])} "
             f"{_lean_str(solver_run_id)} {_lean_str_list(exp_a)} {_lean_str_list(exp_b)} "
             f"{_lean_int(req['gReqUm'])} {_lean_uncertainty_kind_list(kinds)} "
             f"{_lean_str(gci_sid)} {_lean_str(exp_na)} {_lean_str(exp_nb)} "
-            f"{_lean_str(exp_cm)} {_lean_str(exp_dir)}"
+            f"{_lean_str(exp_cm)} {_lean_str(exp_dir)} {_lean_ratvec3(exp_vec)}"
         )
     if t == "cadLowerBound":
         return f".cadLowerBound {rid} {_lean_str(req['metric'])} {_lean_int(req['minVal'])}"
@@ -501,6 +576,7 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
         for d in r.get("bomDesigs", [])
     )
     stds = ", ".join(_lean_str(str(s)) for s in r.get("citedStandards", []))
+    miss_mass = _lean_str_list(list(r.get("missingMassItems", [])))
     boms_str = ", ".join(boms)
     calls_str = ", ".join(calls)
     return (
@@ -516,7 +592,8 @@ def _lean_rkd_pkg(r: dict[str, Any]) -> str:
         f"      drawingCallouts := [{calls_str}],\n"
         f"      schematicDesigs := [{schs}],\n"
         f"      bomDesigs := [{bdes}],\n"
-        f"      citedStandards := [{stds}]\n"
+        f"      citedStandards := [{stds}],\n"
+        f"      missingMassItems := {miss_mass}\n"
         "    }"
     )
 
@@ -541,6 +618,7 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
     s_nb = f.get("sourceNsetB") if isinstance(f.get("sourceNsetB"), str) else ""
     s_cm = f.get("sourceMethod") if isinstance(f.get("sourceMethod"), str) else ""
     s_dir = f.get("sourceDirection") if isinstance(f.get("sourceDirection"), str) else ""
+    s_vec = _parse_direction_to_ratvec3(s_dir) if s_dir else (0, 0, 0, 0)
     return (
         "    {\n"
         f"      clearanceId := {_lean_str(wc['clearanceId'])},\n"
@@ -573,6 +651,7 @@ def _lean_working_clearance(wc: dict[str, Any]) -> str:
         f"        sourceNsetB := {_lean_str(s_nb)},\n"
         f"        sourceMethod := {_lean_str(s_cm)},\n"
         f"        sourceDirection := {_lean_str(s_dir)},\n"
+        f"        sourceDirVec := {_lean_ratvec3(s_vec)},\n"
         f"        liveDgVerified := {_lean_bool(live_dg_verified)},\n"
         f"        liveDgUm := {live_dg_val},\n"
         f"        dgThermalUm := {_lean_int(f['dgThermalUm'])},\n"
@@ -643,6 +722,7 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         st = str(g["status"]).lower()
         if st not in VALID_GCI_STATUSES:
             raise ValueError(f"Invalid GCI status {st!r}")
+        q_meth, q_na, q_nb, q_vec = _parse_qoi_clearance_orientation(g.get("qoiKey"))
         gci_lines.append(
             "    {\n"
             f"      studyId := {_lean_str(g['studyId'])},\n"
@@ -685,7 +765,11 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
             f"      r21PowHiNum := {_lean_nat(g.get('r21PowHiNum', 0))},\n"
             f"      r21PowHiDen := {_lean_nat(g.get('r21PowHiDen', 1))},\n"
             f"      r32PowHiNum := {_lean_nat(g.get('r32PowHiNum', 0))},\n"
-            f"      r32PowHiDen := {_lean_nat(g.get('r32PowHiDen', 1))}\n"
+            f"      r32PowHiDen := {_lean_nat(g.get('r32PowHiDen', 1))},\n"
+            f"      qoiMethod := {_lean_str(q_meth)},\n"
+            f"      qoiNsetA := {_lean_str(q_na)},\n"
+            f"      qoiNsetB := {_lean_str(q_nb)},\n"
+            f"      qoiDirVec := {_lean_ratvec3(q_vec)}\n"
             "    }"
         )
 
@@ -745,6 +829,17 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
     exts_body = ",\n".join(ext_lines)
     wcs_body = ",\n".join(wc_lines)
     failed_hw_reqs = collect_failed_experimental_reqs(charter)
+    vcrm_data = build_vcrm_coverage_data(charter)
+    vcrm_entries_lean = ",\n    ".join(
+        f"{{ reqId := {_lean_str(e['reqId'])}, mode := {_lean_str(e['mode'])}, stage := {_lean_str(e['stage'])}, "
+        f"excluded := {_lean_bool(e['excluded'])}, exclusionReason := {_lean_str(e['exclusionReason'])}, "
+        f"importedAnalysisFailed := {_lean_bool(e['importedAnalysisFailed'])}, "
+        f"experimentalFailed := {_lean_bool(e['experimentalFailed'])} }}"
+        for e in vcrm_data["vcrmEntries"]
+    )
+    vcrm_bindings_lean = ", ".join(
+        f"({_lean_str(rid)}, {_lean_str_list(cids)})" for rid, cids in vcrm_data["vcrmBindings"]
+    )
     header_comment = f"/- Frozen Charter SHA-256: {charter_sha256} -/\n" if charter_sha256 else ""
     return f"""{header_comment}import EngCert
 
@@ -763,7 +858,11 @@ def charter : Charter := {{
   requirements := [
     {reqs_lean}
   ],
-  failedExperimentalReqs := {_lean_str_list(failed_hw_reqs)}
+  failedExperimentalReqs := {_lean_str_list(failed_hw_reqs)},
+  vcrmEntries := [
+    {vcrm_entries_lean}
+  ],
+  vcrmBindings := [{vcrm_bindings_lean}]
 }}
 
 def evidence : EvidencePackage := {{
@@ -884,9 +983,18 @@ def verify_package(
     _ensure_spec_built(env)
     defs = render_lean_defs(charter, pkg, charter_sha256=charter_sha256)
     comp_warnings = compute_completeness_warnings(charter)
+    vcrm_cov = build_vcrm_coverage_data(charter)
+    hw_test_status = compute_hardware_test_status(charter)
 
     def _finalize(rep: dict[str, Any]) -> dict[str, Any]:
         rep["charter_canonical_sha256"] = canonical_charter_sha256(charter)
+        rep["coverage_status"] = vcrm_cov["coverage_status"]
+        rep["uncovered_vcrm_ids"] = vcrm_cov["uncovered_vcrm_ids"]
+        rep["excluded_vcrm_ids"] = vcrm_cov["excluded_vcrm_ids"]
+        rep["excluded_requirements"] = vcrm_cov["excluded_requirements"]
+        rep["analysis_status"] = rep["outcome"]
+        rep["hardware_test_status"] = hw_test_status
+        rep["human_signoff_status"] = "REQUIRED"
         rep["completeness_warnings"] = comp_warnings
         rep["engineering_summary"] = build_engineering_summary(charter, rep)
         return rep
@@ -1954,6 +2062,16 @@ def audit_project(
                     for pname in glist:
                         if isinstance(pname, str) and pname.strip():
                             referenced_parts.add(pname.strip())
+        elif req.get("type") in ("cadLowerBound", "cadUpperBound"):
+            m_req = str(req.get("metric") or "")
+            if m_req.startswith("part_vol_mm3:"):
+                pname = m_req[len("part_vol_mm3:"):].strip()
+                if pname:
+                    referenced_parts.add(pname)
+            elif m_req.startswith("part_vol_milli_mm3:"):
+                pname = m_req[len("part_vol_milli_mm3:"):].strip()
+                if pname:
+                    referenced_parts.add(pname)
     for pname in sorted(referenced_parts):
         if pname in part_vol_mm3_bounds:
             lo_v, hi_v = part_vol_mm3_bounds[pname]

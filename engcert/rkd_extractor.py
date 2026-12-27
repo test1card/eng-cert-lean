@@ -344,6 +344,8 @@ def extract_rkd_package(
         std_set.update(_STD_RE.findall(hdr_text))
     cited_standards = sorted(std_set)
 
+    missing_mass_items: list[str] = []
+
     bom_rows = []
     for r in bom_sorted:
         pn = str(r["part_number"])
@@ -355,11 +357,17 @@ def extract_rkd_package(
             uom=r.get("uom"),
             notes=r.get("notes"),
         )
-        mass_mg = _to_mg(
-            r.get("mass_each_kg"),
-            field=f"bom_items[{pn}].mass_each_kg",
-            allow_none_zero=(qty_kind == "asRequired"),
-        )
+        raw_mass = r.get("mass_each_kg")
+        if raw_mass is None:
+            mass_mg = 0
+            if qty_kind != "asRequired" and raw_st != "reference":
+                missing_mass_items.append(f"bom_items:{pn}")
+        else:
+            mass_mg = _to_mg(
+                raw_mass,
+                field=f"bom_items[{pn}].mass_each_kg",
+                allow_none_zero=False,
+            )
         bom_rows.append(
             {
                 "partNumber": pn,
@@ -387,22 +395,41 @@ def extract_rkd_package(
             }
         )
 
+    cad_part_rows = []
+    for r in cad_sorted:
+        pn = str(r["part_number"])
+        raw_cmass = r.get("mass_each_kg")
+        if raw_cmass is None:
+            cmass_mg = 0
+            missing_mass_items.append(f"cad_parts:{pn}")
+        else:
+            cmass_mg = _to_mg(raw_cmass, field=f"cad_parts[{pn}].mass_each_kg")
+        cad_part_rows.append(
+            {
+                "partNumber": pn,
+                "qty": _strict_discrete_qty(r["qty"], part=pn),
+                "massEachMg": cmass_mg,
+                "material": str(r.get("material", "")),
+            }
+        )
+
+    raw_decl_mass = data.get("declared_total_mass_kg")
+    if raw_decl_mass is None:
+        decl_mass_mg = 0
+        missing_mass_items.append("declared_total_mass_kg")
+    else:
+        decl_mass_mg = _to_mg(raw_decl_mass, field="declared_total_mass_kg")
+
+    missing_mass_sorted = sorted(set(missing_mass_items))
+
     record = {
         "packageId": str(spec["packageId"]),
         "packageSha256": pkg_sha,
         "embeddedCadStepSha": embedded_cad_sha,
         "revision": doc_revision,
-        "declaredTotalMassMg": _to_mg(data["declared_total_mass_kg"], field="declared_total_mass_kg"),
+        "declaredTotalMassMg": decl_mass_mg,
         "sourceDigests": source_digests,
-        "cadParts": [
-            {
-                "partNumber": str(r["part_number"]),
-                "qty": _strict_discrete_qty(r["qty"], part=str(r["part_number"])),
-                "massEachMg": _to_mg(r["mass_each_kg"], field=f"cad_parts[{r['part_number']}].mass_each_kg"),
-                "material": str(r.get("material", "")),
-            }
-            for r in cad_sorted
-        ],
+        "cadParts": cad_part_rows,
         "bomItems": bom_rows,
         "drawingCallouts": callout_rows,
         "schematicDesigs": [
@@ -414,6 +441,7 @@ def extract_rkd_package(
             for r in bdes_sorted
         ],
         "citedStandards": cited_standards,
+        "missingMassItems": missing_mass_sorted,
     }
     prov = {
         "packageId": record["packageId"],
@@ -429,5 +457,6 @@ def extract_rkd_package(
         "n_drawing_callouts": len(record["drawingCallouts"]),
         "n_schematic_desigs": len(record["schematicDesigs"]),
         "cited_standards": cited_standards,
+        "missing_mass_items": missing_mass_sorted,
     }
     return record, prov

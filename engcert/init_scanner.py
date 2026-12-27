@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Hardened artifact-first project scanner (`eng-cert init <project_dir> --out-dir <dir>`) (v4.1).
+"""Hardened artifact-first project scanner (`eng-cert init <project_dir> [--out-dir <dir>]`) (v4.5 / Triad 1.2).
 
-Emits THREE physically separated files:
+Emits FOUR physically separated files:
   1. `charter.draft.json`  — pure frozen-format Charter (with `geometryPolicy`, typed `requiredModes`,
      `__CONFIRM_FROM_TZ__` sentinels, and ZERO observed solver values).
   2. `manifest.draft.json` — discovered STEP, solver runs, 3-mesh GCI triplets (with per-mesh manifests),
      and RKD SSOT JSONs (ZERO tolerance overrides).
-  3. `scan_report.json`    — complete registry of found, skipped, and failed files + observed solver values.
+  3. `scan_report.json`    — complete registry of found, skipped, and failed files + observed solver values
+     + thin CSV BOM column inspection (NEVER copies BOM rows into drawing callouts!).
+  4. `decisions.json`      — compact human decision table (ambiguous STEP candidates, ambiguous CSV BOM
+     headers, unconfirmed TZ limits, missing mesh manifests, coverage map, starter diagnosis).
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -21,17 +25,156 @@ from engcert.step_extractor import extract_step_evidence
 
 CONFIRM_SENTINEL = "__CONFIRM_FROM_TZ__"
 
-_SKIP_DIRS = {".git", ".lake", ".pytest_cache", ".eng-cert-cache", "__pycache__", "node_modules", ".venv", "venv"}
+_SKIP_DIRS = {".git", ".lake", ".pytest_cache", ".eng-cert-cache", "__pycache__", "node_modules", ".venv", "venv", ".eng-cert-init"}
 _GCI_TOKEN_RE = re.compile(r"(coarse|medium|fine)", re.IGNORECASE)
 
+# Triad 1.2 §7.1: Unambiguous CSV BOM column aliases vs ambiguous headers requiring explicit human confirmation
+_BOM_COL_EXACT: dict[str, str] = {
+    "part_number": "part_number",
+    "partnumber": "part_number",
+    "part_no": "part_number",
+    "pn": "part_number",
+    "p/n": "part_number",
+    "обозначение": "part_number",
+    "qty": "qty",
+    "quantity": "qty",
+    "количество": "qty",
+    "кол-во": "qty",
+    "mass_each_kg": "mass_each_kg",
+    "unit_mass_kg": "mass_each_kg",
+    "material": "material",
+    "материал": "material",
+    "balloon": "balloon",
+    "pos": "balloon",
+    "position": "balloon",
+    "поз": "balloon",
+    "позиция": "balloon",
+    "uom": "uom",
+    "unit": "uom",
+    "ед_изм": "uom",
+    "cad_status": "cad_status",
+    "notes": "notes",
+    "примечание": "notes",
+    "standard_ref": "standard_ref",
+}
+_BOM_COL_AMBIGUOUS = {
+    "mass", "weight", "масса", "вес", "mass_kg", "mass_g", "total_mass",
+    "count", "num", "pcs", "item", "id", "code", "name", "desc", "description", "наименование",
+}
+_STD_CORPUS_EXTS = {".json", ".yml", ".yaml", ".md", ".txt", ".pdf"}
 
-def _walk_files(root: Path) -> list[Path]:
-    found: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
-        for fn in sorted(filenames):
-            found.append(Path(dirpath) / fn)
-    return found
+
+def _walk_files(root: Path, *, include_dirs: list[str] | None = None) -> list[Path]:
+    found_set: set[Path] = set()
+
+    def _crawl(start: Path, *, allow_root_hidden: bool = False) -> None:
+        for dirpath, dirnames, filenames in os.walk(start):
+            cur = Path(dirpath)
+            if cur == start and allow_root_hidden:
+                dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            else:
+                dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
+            for fn in sorted(filenames):
+                found_set.add((cur / fn).resolve())
+
+    _crawl(root, allow_root_hidden=False)
+    for raw_inc in (include_dirs or []):
+        inc_str = str(raw_inc).strip()
+        if not inc_str:
+            continue
+        inc_path = (root / inc_str).resolve()
+        try:
+            inc_path.relative_to(root.resolve())
+        except ValueError as exc:
+            raise ValueError(f"--include-dir {raw_inc!r} escapes project root {root}") from exc
+        if not inc_path.is_dir():
+            raise FileNotFoundError(f"--include-dir path not found or not a directory: {inc_path}")
+        if inc_path.name in _SKIP_DIRS:
+            raise ValueError(f"--include-dir refuses forbidden internal directory: {inc_path.name!r}")
+        _crawl(inc_path, allow_root_hidden=True)
+
+    return sorted(found_set)
+
+
+def _inspect_bom_csv(csv_path: Path, *, odir: Path) -> dict[str, Any] | None:
+    """Thin CSV BOM column inspector (Triad 1.2 §7.1): maps unambiguous headers, flags ambiguous
+    headers into `decisions.json` without guessing, and NEVER copies BOM rows into drawing callouts."""
+    try:
+        text = csv_path.read_text(encoding="utf-8-sig")
+    except Exception:
+        return None
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    try:
+        sample = "\n".join(lines[:10])
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        reader = csv.DictReader(lines, dialect=dialect)
+        raw_headers = [h.strip() for h in (reader.fieldnames or []) if h and h.strip()]
+    except Exception:
+        return None
+    if not raw_headers:
+        return None
+
+    mapped: dict[str, str] = {}
+    ambiguous: list[str] = []
+    unmapped: list[str] = []
+    for h in raw_headers:
+        hl = re.sub(r"\s+", "_", h.lower().strip())
+        if hl in _BOM_COL_EXACT:
+            canon = _BOM_COL_EXACT[hl]
+            if canon in mapped and mapped[canon] != h:
+                ambiguous.append(h)
+            else:
+                mapped[canon] = h
+        elif hl in _BOM_COL_AMBIGUOUS:
+            ambiguous.append(h)
+        else:
+            unmapped.append(h)
+
+    fname_l = csv_path.name.lower()
+    looks_like_bom = (
+        any(tok in fname_l for tok in ("bom", "spec", "parts", "ведомость", "перечень"))
+        or ("part_number" in mapped and "qty" in mapped)
+    )
+    if not looks_like_bom:
+        return None
+
+    row_count = 0
+    for row in reader:
+        if any((v or "").strip() for v in row.values()):
+            row_count += 1
+
+    missing_required = [k for k in ("part_number", "qty") if k not in mapped]
+    return {
+        "path": _rel_str(csv_path, odir),
+        "raw_headers": raw_headers,
+        "mapped_columns": mapped,
+        "ambiguous_headers": sorted(set(ambiguous)),
+        "unmapped_headers": sorted(set(unmapped)),
+        "missing_required_columns": missing_required,
+        "row_count": row_count,
+        "drawing_callouts_copied": False,
+    }
+
+
+def _inspect_standards_dir(standards_dir: str | Path | None) -> dict[str, Any] | None:
+    raw = str(standards_dir).strip() if standards_dir is not None else os.environ.get("TRIAD_STANDARDS_DIR", "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser().resolve()
+    if not p.is_dir():
+        return {"path": str(p), "exists": False, "file_count": 0, "source": "cli" if standards_dir else "TRIAD_STANDARDS_DIR"}
+    files = [f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in _STD_CORPUS_EXTS]
+    return {
+        "path": str(p),
+        "exists": True,
+        "file_count": len(files),
+        "source": "cli" if standards_dir else "TRIAD_STANDARDS_DIR",
+    }
 
 
 def _rel_str(target: Path, base_dir: Path) -> str:
@@ -81,20 +224,23 @@ def _detect_gci_triplets(solver_paths: list[Path], root: Path) -> list[dict[str,
 def scan_project_dir(
     project_dir: str | Path,
     *,
-    out_dir: str | Path,
+    out_dir: str | Path | None = None,
     step_override: str | Path | None = None,
     unit_system: str = "MM_N_tonne_s",
     skip_step_audit: bool = False,
     cache_dir: str | Path | None = None,
+    include_dirs: list[str] | None = None,
+    standards_dir: str | Path | None = None,
     max_runs: int = 24,
 ) -> dict[str, Any]:
     root = Path(project_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Project directory not found: {root}")
-    odir = Path(out_dir).resolve()
+    odir = Path(out_dir).resolve() if out_dir is not None else (root / ".eng-cert-init").resolve()
     odir.mkdir(parents=True, exist_ok=True)
 
-    all_files = _walk_files(root)
+    all_files = _walk_files(root, include_dirs=include_dirs)
+    std_corpus_info = _inspect_standards_dir(standards_dir)
     step_files = [p for p in all_files if p.suffix.lower() in (".step", ".stp")]
     # P1-2 fix: NEVER silently guess the largest STEP file when multiple STEP candidates exist!
     if step_override:
@@ -175,12 +321,17 @@ def scan_project_dir(
         })
 
     manifest_rkd: list[dict[str, Any]] = []
+    bom_csv_candidates: list[dict[str, Any]] = []
     for jf in all_files:
         if jf.suffix.lower() == ".json" and "ssot_package" in jf.name.lower():
             manifest_rkd.append({
                 "packageId": _sanitize_id(jf.relative_to(root).as_posix()),
                 "ssotPackagePath": _rel_str(jf, odir),
             })
+        elif jf.suffix.lower() == ".csv":
+            csv_info = _inspect_bom_csv(jf, odir=odir)
+            if csv_info is not None:
+                bom_csv_candidates.append(csv_info)
 
     reqs: list[dict[str, Any]] = []
     req_idx = 1
@@ -273,33 +424,150 @@ def scan_project_dir(
             return sum(_count_sentinels(v) for v in obj)
         return 0
 
+    decisions: list[dict[str, Any]] = []
+    if len(step_files) > 1 and not step_override:
+        decisions.append({
+            "id": "DEC-STEP-SELECT",
+            "category": "step_selection",
+            "severity": "BLOCKER",
+            "candidates": [_rel_str(p, odir) for p in step_files],
+            "question": "Multiple STEP files found (auto-select forbidden). Pass `--step <path>` or set `manifest.draft.json` geometry.stepPath.",
+        })
+    elif len(step_files) == 0 and not step_override:
+        decisions.append({
+            "id": "DEC-STEP-MISSING",
+            "category": "step_selection",
+            "severity": "BLOCKER",
+            "candidates": [],
+            "question": "No STEP file discovered. Provide `--step <path>` or `--include-dir <relpath>` if stored in a hidden directory.",
+        })
+
+    for bcsv in bom_csv_candidates:
+        if bcsv["ambiguous_headers"] or bcsv["missing_required_columns"]:
+            decisions.append({
+                "id": f"DEC-BOM-CSV-{_sanitize_id(bcsv['path'])}",
+                "category": "bom_csv_columns",
+                "severity": "BLOCKER",
+                "file": bcsv["path"],
+                "mapped_columns": bcsv["mapped_columns"],
+                "ambiguous_headers": bcsv["ambiguous_headers"],
+                "missing_required_columns": bcsv["missing_required_columns"],
+                "question": (
+                    "Confirm CSV BOM column semantics (never guessed; e.g. unit mass vs total mass). "
+                    "Drawing callouts are NEVER copied from BOM CSV and must be attested separately from drawings."
+                ),
+            })
+        else:
+            decisions.append({
+                "id": f"DEC-BOM-DRAWING-{_sanitize_id(bcsv['path'])}",
+                "category": "bom_drawing_attestation",
+                "severity": "INFO",
+                "file": bcsv["path"],
+                "mapped_columns": bcsv["mapped_columns"],
+                "row_count": bcsv["row_count"],
+                "question": "Unambiguous BOM CSV columns mapped; drawing callouts must still be independently extracted/attested from drawings.",
+            })
+
+    missing_mesh_manifests = [r["runId"] for r in manifest_runs if r.get("meshManifestPath") == CONFIRM_SENTINEL]
+    if missing_mesh_manifests:
+        decisions.append({
+            "id": "DEC-MESH-MANIFESTS",
+            "category": "provenance_binding",
+            "severity": "BLOCKER",
+            "runs": missing_mesh_manifests,
+            "question": "Bind each solver run to its STEP SHA-256 via `meshManifestPath` or `provenanceManifestPath`.",
+        })
+
+    if std_corpus_info is not None and not std_corpus_info["exists"]:
+        decisions.append({
+            "id": "DEC-STANDARDS-DIR",
+            "category": "standards_corpus",
+            "severity": "WARNING",
+            "path": std_corpus_info["path"],
+            "question": "Configured standards directory does not exist on disk; check `--standards-dir` / `TRIAD_STANDARDS_DIR`.",
+        })
+
+    unconfirmed_charter_n = _count_sentinels(charter_draft)
+    unconfirmed_manifest_n = _count_sentinels(manifest_draft)
+    if unconfirmed_charter_n > 0:
+        decisions.append({
+            "id": "DEC-TZ-LIMITS",
+            "category": "charter_limits",
+            "severity": "BLOCKER",
+            "unconfirmed_count": unconfirmed_charter_n,
+            "question": f"Replace {unconfirmed_charter_n} '{CONFIRM_SENTINEL}' placeholder(s) in charter.draft.json with frozen TZ limits.",
+        })
+
+    coverage_map = {
+        "step_files_discovered": len(step_files),
+        "step_selected": _rel_str(selected_step, odir) if selected_step else None,
+        "solver_runs_discovered": len(manifest_runs),
+        "solver_files_skipped": len(skipped_solver_files),
+        "gci_triplets_discovered": len(manifest_gcis),
+        "rkd_packages_discovered": len(manifest_rkd),
+        "bom_csv_candidates_discovered": len(bom_csv_candidates),
+        "draft_requirements_generated": len(reqs),
+        "standards_corpus": std_corpus_info,
+    }
+    blocker_count = sum(1 for d in decisions if d.get("severity") == "BLOCKER")
+    starter_diagnosis = (
+        f"Discovered STEP={len(step_files)} (selected={'yes' if selected_step else 'NO'}), "
+        f"runs={len(manifest_runs)}, gci={len(manifest_gcis)}, rkd={len(manifest_rkd)}, "
+        f"bom_csv={len(bom_csv_candidates)}; draft_reqs={len(reqs)}, "
+        f"human_decisions={len(decisions)} ({blocker_count} blocker(s))."
+    )
+
+    decisions_payload = {
+        "schema": "engcert.init_decisions.v1",
+        "project_dir": str(root),
+        "include_dirs": list(include_dirs or []),
+        "standards_corpus": std_corpus_info,
+        "starter_diagnosis": starter_diagnosis,
+        "coverage_map": coverage_map,
+        "decisions": decisions,
+    }
+
     scan_report = {
         "project_dir": str(root),
+        "include_dirs": list(include_dirs or []),
+        "standards_corpus": std_corpus_info,
         "step_candidates": [_rel_str(p, odir) for p in step_files],
         "selected_step": _rel_str(selected_step, odir) if selected_step else None,
         "step_selection_reason": step_selection_reason,
         "step_audit": step_report,
         "observed_runs": observed_runs,
         "skipped_solver_files": skipped_solver_files,
-        "unconfirmed_charter_fields": _count_sentinels(charter_draft),
-        "unconfirmed_manifest_fields": _count_sentinels(manifest_draft),
+        "bom_csv_candidates": bom_csv_candidates,
+        "coverage_map": coverage_map,
+        "starter_diagnosis": starter_diagnosis,
+        "unconfirmed_charter_fields": unconfirmed_charter_n,
+        "unconfirmed_manifest_fields": unconfirmed_manifest_n,
     }
 
     charter_file = odir / "charter.draft.json"
     manifest_file = odir / "manifest.draft.json"
     report_file = odir / "scan_report.json"
+    decisions_file = odir / "decisions.json"
     charter_file.write_text(json.dumps(charter_draft, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     manifest_file.write_text(json.dumps(manifest_draft, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     report_file.write_text(json.dumps(scan_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    decisions_file.write_text(json.dumps(decisions_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     return {
+        "out_dir": str(odir),
         "charter_path": str(charter_file),
         "manifest_path": str(manifest_file),
         "scan_report_path": str(report_file),
+        "decisions_path": str(decisions_file),
+        "decisions_count": len(decisions),
+        "blocker_decisions_count": blocker_count,
+        "coverage_map": coverage_map,
+        "starter_diagnosis": starter_diagnosis,
         "runs_found": len(manifest_runs),
         "gci_triplets_found": len(manifest_gcis),
         "rkd_packages_found": len(manifest_rkd),
+        "bom_csv_found": len(bom_csv_candidates),
         "skipped_solver_files_count": len(skipped_solver_files),
-        "unconfirmed_charter_fields": scan_report["unconfirmed_charter_fields"],
-        "unconfirmed_manifest_fields": scan_report["unconfirmed_manifest_fields"],
+        "unconfirmed_charter_fields": unconfirmed_charter_n,
+        "unconfirmed_manifest_fields": unconfirmed_manifest_n,
     }

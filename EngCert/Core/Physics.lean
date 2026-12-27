@@ -45,19 +45,23 @@ def AnalysisKind.label : AnalysisKind → String
 def strStartsWith (s pre : String) : Bool :=
   List.isPrefixOf pre.toList s.toList
 
-/-- Metric-to-analysis-kind admissibility check (Triad 1.1 §2.2, Anti-Modal-Swap):
-    - Thermal metrics (`max_temp_mK`, `min_temp_mK`, `temp_*`, `heat_*`) require `.thermal` or `.thermoMechanical`.
+/-- Metric-to-analysis-kind admissibility check (Triad 1.1 §2.2 + Triad 1.2 §2, Fail-Closed Anti-Modal-Swap):
+    - General mesh metrics (`mesh_mass_g`, `single_layer_pct`) require any known non-`.unknown` kind.
+    - Thermal metrics (`max_temp_mK`, `min_temp_mK`, `temp_*`, `heat_*`, `energy_*`, `thermal_*`, `delta_temp_*`)
+      require `.thermal` or `.thermoMechanical`.
     - Modal metrics (`mode_*`) require `.modal`.
-    - Buckling metrics (`buckling_*`, `has_negative_buckling`, `min_signed_buckling_*`) require `.buckling`.
-    - Reaction forces (`reaction_*`) strictly require `.static` or `.thermoMechanical` (§2.2, E3).
-    - Structural response metrics (`max_disp_um`, `max_mises_kPa`, `stress_elset_coverage_permille`,
-      `rf_boundary_coverage_permille`, `applied_pressure_kPa*`) require `.static` or `.thermoMechanical`.
-    - Mass and general mesh checks (`mesh_mass_g`, etc.) require any known non-`.unknown` kind. -/
+    - Buckling metrics (`buckling_*`, `has_negative_buckling`, `min_signed_buckling*`) require `.buckling`.
+    - Reaction forces (`reaction_*`) and structural response (`max_disp_um`, `max_mises_kPa`,
+      `stress_elset_coverage_permille`, `rf_boundary_coverage_permille`, `applied_pressure_kPa*`,
+      `contact_area_*`) strictly require `.static` or `.thermoMechanical`.
+    - Unregistered metric names FAIL CLOSED (`false`, no catch-all `_ => true`!). -/
 def metricAllowedForAnalysisKind (metric : String) (ak : AnalysisKind) : Bool :=
   if ak == .unknown then false
-  else if metric == "mesh_mass_g" then true
+  else if metric == "mesh_mass_g" || metric == "single_layer_pct" then true
   else if metric == "max_temp_mK" || metric == "min_temp_mK" ||
-          strStartsWith metric "temp_" || strStartsWith metric "heat_" then
+          strStartsWith metric "temp_" || strStartsWith metric "heat_" ||
+          strStartsWith metric "energy_" || strStartsWith metric "thermal_" ||
+          strStartsWith metric "delta_temp_" then
     ak == .thermal || ak == .thermoMechanical
   else if strStartsWith metric "mode_" then
     ak == .modal
@@ -69,10 +73,45 @@ def metricAllowedForAnalysisKind (metric : String) (ak : AnalysisKind) : Bool :=
   else if metric == "max_disp_um" || metric == "max_mises_kPa" ||
           metric == "stress_elset_coverage_permille" ||
           metric == "rf_boundary_coverage_permille" ||
-          strStartsWith metric "applied_pressure_kPa" then
+          strStartsWith metric "applied_pressure_kPa" ||
+          strStartsWith metric "contact_area_" then
     ak == .static || ak == .thermoMechanical
   else
-    true
+    false
+
+/-- Triad 1.2 §7.2: Pure-integer rational 3D direction vector `(nx/den, ny/den, nz/den)`.
+    Python validates §8.1 decimal syntax and passes exact integers `(nx, ny, nz, den)`;
+    Lean verifies pure integer norm-squared bounds `(1 ± 10^-6)^2`, rational equivalence,
+    and simultaneous negation with ZERO decimal-string parsing in the kernel!
+    `den = 0` denotes an unset, non-directional, or syntactically invalid direction. -/
+structure RatVec3 where
+  nx  : Int := 0
+  ny  : Int := 0
+  nz  : Int := 0
+  den : Nat := 0
+  deriving Repr, DecidableEq
+
+/-- Exact pure-integer check: `(1 - 10^-6)^2 <= (nx^2 + ny^2 + nz^2)/den^2 <= (1 + 10^-6)^2`. -/
+def RatVec3.isUnit (v : RatVec3) : Bool :=
+  let normSq : Nat := Int.natAbs (v.nx * v.nx + v.ny * v.ny + v.nz * v.nz)
+  let dSq : Nat := v.den * v.den
+  v.den > 0 &&
+    999998000001 * dSq ≤ normSq * 1000000000000 &&
+    normSq * 1000000000000 ≤ 1000002000001 * dSq
+
+/-- Exact rational equality `u == v` in `Q^3` (`0.60,0.80,-0.00 == 0.6,0.8,0` automatically!). -/
+def RatVec3.sameDir (u v : RatVec3) : Bool :=
+  u.den > 0 && v.den > 0 &&
+    u.nx * Int.ofNat v.den == v.nx * Int.ofNat u.den &&
+    u.ny * Int.ofNat v.den == v.ny * Int.ofNat u.den &&
+    u.nz * Int.ofNat v.den == v.nz * Int.ofNat u.den
+
+/-- Exact rational negation `u == -v` in `Q^3`. -/
+def RatVec3.oppositeDir (u v : RatVec3) : Bool :=
+  u.den > 0 && v.den > 0 &&
+    u.nx * Int.ofNat v.den == -(v.nx * Int.ofNat u.den) &&
+    u.ny * Int.ofNat v.den == -(v.ny * Int.ofNat u.den) &&
+    u.nz * Int.ofNat v.den == -(v.nz * Int.ofNat u.den)
 
 /-- Check whether a single character is an ASCII hexadecimal digit. -/
 def isHexChar (c : Char) : Bool :=
@@ -188,6 +227,11 @@ structure GciRawStudy where
   r21PowHiDen        : Nat := 1
   r32PowHiNum        : Nat := 0
   r32PowHiDen        : Nat := 1
+  -- Triad 1.2 §7.2: Parsed clearance QoI orientation (pure integer RatVec3, zero decimal parsing in Lean!)
+  qoiMethod          : String := ""
+  qoiNsetA           : String := ""
+  qoiNsetB           : String := ""
+  qoiDirVec          : RatVec3 := {}
   deriving Repr, DecidableEq
 
 def GciStatusAllowed (allowMarginal : Bool) (st : GciStatus) : Prop :=

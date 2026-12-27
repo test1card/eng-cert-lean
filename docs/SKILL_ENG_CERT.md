@@ -2,25 +2,26 @@
 name: eng-cert
 description: >-
   Formal Lean 4 engineering & RKD/ESKD CI verification gate (3rd pillar
-  alongside `mechdfx` and `femis`, Triad 1.1). Evaluates a separately frozen
+  alongside `mechdfx` and `femis`, Triad 1.2). Evaluates a separately frozen
   `charter.json` against raw facts + SHA-256 provenance extracted from 3D STEP
   files, CalculiX/MAPDL solver bundles (`femis.quantity.v1`, raw `analysis_kind`),
-  raw-table RKD/ESKD SSOT packages (`ssot_package.json` with `QtyKind`),
-  content-verified `triad_envelope.v1` tool reports, and cross-disciplinary
-  `working_clearance.v1` stacks (bound to verified `SolverRun` + STEP part pairs),
-  emitting a Lean 4 kernel-checked `PROVED` (`GO`), `INDETERMINATE`, or
-  `REFUTED` (`NO-GO`) verdict (`0` sorryAx, `0` ofReduceBool). Blocks
-  `experimental_status == "FAILED"`, checks `triad_requirement.v1` completeness,
-  and provides fail-closed `impact` selective invalidation. Use as an additional
+  raw-table RKD/ESKD SSOT packages (`ssot_package.json` with `QtyKind` and
+  graceful `missingMassItems`), content-verified `triad_envelope.v1` tool reports,
+  and cross-disciplinary `working_clearance.v1` stacks (bound to verified
+  `SolverRun` + STEP part pairs + pure-integer `RatVec3`), emitting a Lean 4
+  kernel-checked `PROVED` (`GO`), `INDETERMINATE`, or `REFUTED` (`NO-GO`) verdict
+  (`0` sorryAx, `0` ofReduceBool). Enforces mandatory VCRM <-> Charter ID coverage,
+  shared `quantity_catalog.v1.2` dimensional checks, blocks `experimental_status == "FAILED"`,
+  and provides domain-neutral `impact` selective invalidation. Use as an additional
   CI/audit gate for mechanical/CAE/RKD packages or when extending `EngCert/Core/`.
   Do NOT use to design CAD/DFM/tolerances (use `mechdfx`) or to set up/solve
   FEA/CFD models (use `femis`).
 license: Apache-2.0
 metadata:
-  version: "4.4.0"
+  version: "4.5.0"
 ---
 
-# `eng-cert` — Formal Lean 4 Engineering & RKD/ESKD CI Gate (v4.4 / Triad 1.1)
+# `eng-cert` — Formal Lean 4 Engineering & RKD/ESKD CI Gate (v4.5.0 / Triad 1.2)
 
 > **Third pillar of the engineering triad (`mechdfx` · `femis` · `eng-cert`):**
 > - **`mechdfx`** owns hardware reality (CAD, DFA/kinematics, tool access, tolerances, DFM, COTS, BOM/drawings).
@@ -31,9 +32,9 @@ metadata:
 > `PASS ≠ QUALIFIED ≠ PROVED ≠ RELEASE-CANDIDATE ≠ APPROVED`.
 > `eng-cert` `GO (QUALIFIED/PROVED)` proves **only** that the presented extracted facts satisfy the encoded Charter predicates. It NEVER automatically grants `APPROVED` (human engineer sign-off), never validates physical modeling assumptions, never OCRs PDF drawings, and never replaces hardware bench testing.
 
-## Locating the `eng-cert` CLI (v4.4 / Triad 1.1)
+## Locating the `eng-cert` CLI (v4.5.0 / Triad 1.2)
 
-Resolve `ENGCERT_ROOT` in this order (confirm `check-spec` reports `EngCert v4.4 (Triad 1.1)` and 33 universal theorems):
+Resolve `ENGCERT_ROOT` in this order (confirm `check-spec` reports `EngCert v4.5.0 (Triad 1.2)` and 34 universal theorems):
 1. `$ENGCERT_ROOT` if set,
 2. `/home/vladimir/projects/eng-cert-lean`.
 
@@ -42,7 +43,7 @@ export PATH="$HOME/.elan/bin:$PATH"
 "$ENGCERT_ROOT/bin/eng-cert" check-spec
 ```
 
-## Non-Negotiable Rules (Anti-Gaming & Triad 1.1 TCB Contract)
+## Non-Negotiable Rules (Anti-Gaming & Triad 1.2 TCB Contract)
 
 1. **Physical Separation of Goals (`charter.json`) vs Paths (`manifest.json`):**
    - **`charter.json`** owns ALL targets, bounds, `geometryPolicy` (`volTolMm3`, `contactTolMm`), `artifactPolicies` (`extractMetrics`), `runAuditPolicies` (`singleLayerAuditKey`), typed `requiredModes` (`physics | rkd | artifact`), `allowedDetachedParts`, `allowedCollisions`, `rkdCharter`, `workingClearance` (`solverRunId`, `expectedGroupA`, `expectedGroupB`), and optional canonical `triadRequirements` (`triad_requirement.v1`). Pin it in CI with `--expected-charter-sha256 <64-hex>`.
@@ -54,11 +55,13 @@ export PATH="$HOME/.elan/bin:$PATH"
    - Any non-empty unwhitelisted `skipped_checks`, any `agent_assumption` provenance inside the report, any `DIAGNOSTIC` status, or any mismatch between top-level `status` and `triad_envelope.status` fails closed (`REFUTED`).
 3. **Whole-Run Provenance, `analysisKind` Physics Discipline, and RKD `QtyKind`:**
    - Live CalculiX runs verify BOTH live `inp_sha256` AND `dat_sha256` (plus `*INCLUDE` files), require sibling `.inp`, `.sta`, `.log`, record `primaryFileSha256`, and deterministically extract `analysisKind` (`static | thermal | thermo_mechanical | modal | buckling | unknown`) from raw solver decks/outputs (never from manifest).
-   - Lean 4 enforces `metricAllowedForAnalysisKind` on every solver-run requirement (e.g. thermal metrics require `thermal`/`thermoMechanical`, modal metrics require `modal`, buckling requires `buckling`, stress/disp require `static`/`thermoMechanical`, blocking modal-run spoofing).
-   - `fem_extractor.py` consumes standardized `quantities[]` (`femis.quantity.v1`) from `FEMis` and groups multi-step thermal flows strictly by `(step, increment, time)`.
-   - Coherent `UnitSystem` enum ONLY (`"SI_m_kg_s"`/`"SI-m"`, `"MM_N_tonne_s"`/`"mm-t-s"`, `"MM_N_kg_ms"`/`"mm-kg-ms"`).
-   - RKD `document_header` resolves `designation` / `doc_id` / `document_id` (fail-closed on conflict) and supports `QtyKind` (`discrete | continuousMilli | asRequired`): `modeled` strictly requires integer `qty >= 1`; `consumable`/`bulk_consumable`/`reference` support fractional floats (`continuousMilli`) and `"AR"` (`asRequired`, requiring `uom`, `notes`, or explicit mass allowance).
-4. **Hardware Test Fail-Closed Gate (`experimental_status == "FAILED"`):**
+   - Lean 4 enforces strict fail-closed `metricAllowedForAnalysisKind` (`else false` on unregistered metrics!) on every solver-run requirement (e.g. thermal metrics require `thermal`/`thermoMechanical`, modal metrics require `modal`, buckling requires `buckling`, stress/disp/contact_area require `static`/`thermoMechanical`, blocking modal-run spoofing and unknown metrics).
+   - `fem_extractor.py` consumes standardized `quantities[]` (`femis.quantity.v1`) from `FEMis`, honors `local_observation` / incomplete heat balance (never silently falls back to `heat_net_mW`), supports unambiguous isolated MAPDL `file.err` fallback, and groups multi-step thermal flows strictly by `(step, increment, time)`.
+   - Coherent `UnitSystem` enum ONLY (`"SI_m_kg_s"`/`"SI-m"`, `"MM_N_tonne_s"`/`"mm-t-s"`, `"MM_N_kg_ms"`/`"mm-kg-ms"`), plus shared `engcert/quantity_catalog.json` (`triad.quantity_catalog.v1.2`, byte-identical across all 3 repos) for fail-closed dimensional checks.
+   - RKD `document_header` resolves `designation` / `doc_id` / `document_id` (fail-closed on conflict), supports `QtyKind` (`discrete | continuousMilli | asRequired`) with `AR` parity to `MechDfX`, and handles `mass_each_kg: null` / `declared_total_mass_kg: null` gracefully via `missingMassItems` (`[RKD/MISSING_PART_MASS]` open obligation without crashing).
+4. **Mandatory VCRM ↔ Charter Coverage & Hardware Test Gate (`qualified_covers_all_mandatory_vcrm_ids`):**
+   - When `triadRequirements` is non-empty, EVERY mandatory (non-excluded) VCRM entry MUST be covered by ≥ 1 executable Charter requirement (`reqId` or 1-to-many `coversVcrmIds`) AND have `analysis_status ∉ {FAIL, REFUTED}` and `experimental_status ∉ {FAIL, FAILED}`; excluded entries require a non-blank `exclusion_reason` and are reported separately in `excluded_vcrm_ids`.
+   - Output reports & engineering summaries explicitly separate 5 status fields: `coverage_status`, `analysis_status`, `kernel_verified`, `hardware_test_status`, and `human_signoff_status` (`"REQUIRED"`, never `"APPROVED"`).
    - Any requirement (in `triadRequirements` or `requirements`) with `experimental_status` equal to `"FAILED"` or `"FAIL"` emits `EXPERIMENTAL_VERIFICATION_FAILED` (`severity: "ERROR"`) in `completeness_warnings` AND populates `Charter.failedExperimentalReqs`, forcing a hard Lean 4 kernel `NO-GO / REFUTED` across `audit`, `verify`, and `python_gate` (`qualified_forbids_failed_hardware_test`).
    - `PENDING_HARDWARE` / `IN_PROGRESS` remain non-blocking `EXPERIMENTAL_VERIFICATION_OPEN` warnings.
 5. **3-Valued Exit Codes & Stale Certificate Hygiene:**
@@ -68,12 +71,12 @@ export PATH="$HOME/.elan/bin:$PATH"
 
 ---
 
-## Standard Workflow (Triad 1.1 Execution)
+## Standard Workflow (Triad 1.2 Execution)
 
 ### Step 1 — Freeze `charter.json` (with the engineer / TZ)
 ```bash
-"$ENGCERT_ROOT/bin/eng-cert" init <project_dir> --out-dir <audit_dir>
-# Writes: charter.draft.json (zero _observed numbers), manifest.draft.json, scan_report.json
+"$ENGCERT_ROOT/bin/eng-cert" init <project_dir> [--out-dir <audit_dir>] [--include-dir <relpath>] [--standards-dir <dir>]
+# Writes: charter.draft.json (zero _observed numbers), manifest.draft.json, scan_report.json, decisions.json
 ```
 Replace every `"__CONFIRM_FROM_TZ__"` with engineer-confirmed values and save as `charter.json`.
 
@@ -112,7 +115,7 @@ python "$ENGCERT_ROOT/examples/triad_cryo_shield_demo/run_demo.py"
 
 ---
 
-## Complete Schema Reference (v4.4 / Triad 1.1)
+## Complete Schema Reference (v4.5.0 / Triad 1.2)
 
 ### Supported `Requirement` types inside `charter.json.requirements`
 - `runUnitSystem` (covers NO mode): `{"reqId", "type": "runUnitSystem", "mode", "runId", "expectedUnits": "SI_m_kg_s"|"MM_N_tonne_s"|"MM_N_kg_ms"}`
@@ -136,8 +139,8 @@ python "$ENGCERT_ROOT/examples/triad_cryo_shield_demo/run_demo.py"
 
 ### Completeness Warnings & Selective Invalidation (`impact`)
 - **Failed hardware test (`EXPERIMENTAL_VERIFICATION_FAILED`, `severity: "ERROR"`):** emitted and hard-blocked inside Lean 4 (`NO-GO / REFUTED`) whenever any requirement has `experimental_status` in `{"FAILED", "FAIL"}`.
-- **Thermal completeness warning (`THERMAL_MODE_MISSING_TEMP_BOUND`):** if a `cryo*` / `thermal*` / `hot*` mode checks only heat flux (`heat_*`) with zero temperature bounds (`temp_*` / `max_temp_*`), `audit`/`verify` explicitly warns the engineer in JSON and human output.
-- **`bin/eng-cert impact` facets:** `material:<obj>`, `wall_thickness:<obj>`, `sensor_pn:<pn>`, `torque:<joint>`, `load_case:<mode>`, `temp_limit:<obj>`, `drawing_designation:<doc>` (plus explicit `dependsOn` / `triadRequirements[].depends_on`). Unknown facets fail closed and invalidate ALL requirements and checks.
+- **Thermal completeness warning (`THERMAL_MODE_MISSING_TEMP_BOUND`):** domain-neutral — ANY mode checking heat flux (`heat_*`) with zero temperature bounds (`temp_*` / `max_temp_*`) emits a warning (zero `cryo|thermal|hot` mode-name regex bias).
+- **`bin/eng-cert impact` facets:** `material:<obj>`, `wall_thickness:<obj>`, `sensor_pn:<pn>`, `torque:<joint>`, `load_case:<mode>`, `temp_limit:<obj>` (driven by explicit `ModeSpec.physicsTags` or presence of heat/temp metrics), `drawing_designation:<doc>` (plus explicit `dependsOn` / `triadRequirements[].depends_on`). Unknown facets fail closed and invalidate ALL requirements and checks.
 
 ## Extending `EngCert/Core/`
 Read `$ENGCERT_ROOT/VERIFIER_AUTHORING_GUIDE.md` first. Keep zero Mathlib, zero `sorryAx`, zero `ofReduceBool`, preserve `diagnose_iff_qualified` and `package_indeterminate_implies_not_qualified`, and prove non-trivial domain invariants rather than wrapping Python booleans.

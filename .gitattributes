@@ -1,0 +1,4 @@
+*.step -whitespace
+*.stp -whitespace
+*.dat -whitespace
+*.log -whitespace

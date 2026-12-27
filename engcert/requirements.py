@@ -22,9 +22,37 @@ import math
 import re
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 TRIAD_REQUIREMENT_SCHEMA = "triad_requirement.v1"
+QUANTITY_CATALOG_PATH = Path(__file__).resolve().parent / "quantity_catalog.json"
+
+
+def _load_quantity_catalog() -> dict[str, Any]:
+    raw = json.loads(QUANTITY_CATALOG_PATH.read_text(encoding="utf-8"))
+    if raw.get("schema") != "triad.quantity_catalog.v1.2":
+        raise RuntimeError(f"Unexpected quantity catalog schema: {raw.get('schema')!r}")
+    return raw
+
+
+QUANTITY_CATALOG: dict[str, Any] = _load_quantity_catalog()
+UNIT_TO_DIMENSION: dict[str, str] = {}
+UNIT_SCALE_TO_BASE: dict[str, Fraction] = {}
+UNIT_OFFSET_TO_BASE: dict[str, Fraction] = {}
+for _dim_name, _dim_spec in QUANTITY_CATALOG["dimensions"].items():
+    for _uname, _uspec in _dim_spec["units"].items():
+        UNIT_TO_DIMENSION[_uname] = _dim_name
+        UNIT_SCALE_TO_BASE[_uname] = Fraction(Decimal(str(_uspec["scale_to_base"])))
+        UNIT_OFFSET_TO_BASE[_uname] = Fraction(Decimal(str(_uspec.get("offset_to_base", "0"))))
+
+CANONICAL_UNITS: set[str] = set(UNIT_TO_DIMENSION.keys())
+METRIC_SUFFIX_DIMENSIONS: list[tuple[str, str]] = sorted(
+    ((str(k), str(v)) for k, v in QUANTITY_CATALOG["metric_suffix_dimensions"].items()),
+    key=lambda kv: len(kv[0]),
+    reverse=True,
+)
+VALID_VCRM_STAGES = {"analysis", "hardware", "release"}
 
 
 def canonical_charter_sha256(charter: dict[str, Any]) -> str:
@@ -79,24 +107,65 @@ VALID_PROVENANCES = {
     "confirmed_engineer",
     "agent_assumption",
 }
-CANONICAL_UNITS = {
-    "m", "mm", "um",
-    "N", "mN",
-    "Pa", "kPa", "MPa",
-    "W", "mW",
-    "K", "degC",
-    "Hz", "mHz",
-    "kg", "g",
-    "dimensionless",
-}
-
-_THERMAL_MODE_RE = re.compile(r"(?:^|[_\-\s])(cryo|thermal|hot)|^(cryo|thermal|hot)", re.IGNORECASE)
 _HEAT_METRIC_RE = re.compile(r"(?:^|_)heat(?:_|$)|flux", re.IGNORECASE)
 _TEMP_METRIC_RE = re.compile(r"(?:^|_)temp(?:_|$)|temperature|^t_max|^t_min", re.IGNORECASE)
 _TEMP_BOUND_REQ_TYPES = {
     "runUpperBound", "runLowerBound", "runParity",
     "intervalUpperBound", "intervalLowerBound", "artifactBound",
 }
+
+
+def infer_metric_dimension(metric: str) -> str | None:
+    """Triad 1.2 §2: Infer physical dimension of a metric name from canonical prefixes and `quantity_catalog.json` suffixes."""
+    m = metric.strip()
+    if not m:
+        return None
+    base_m = m.split(":", 1)[0]
+    ml = base_m.lower()
+    if base_m in ("g_work_min_um", "g_work_min_mm", "g_work_min_m", "working_clearance", "disp_max", "displacement_max"):
+        return "length"
+    if base_m in ("temp_max", "temperature_max", "temp_min", "temperature_min"):
+        return "temperature_abs"
+    if ml.startswith("delta_temp"):
+        return "temperature_delta"
+    if ml.startswith("contact_area"):
+        return "area"
+    if ml.startswith("part_vol_") or ml.startswith("total_volume") or ml.startswith("min_solid_volume"):
+        return "volume"
+    if base_m in ("mises_max", "stress_mises_max") or ml.startswith("applied_pressure"):
+        return "pressure_stress"
+    if base_m in ("mode_1", "modal_freq_1"):
+        return "frequency"
+    if base_m in ("total_mass",):
+        return "mass"
+    if base_m in ("buckling_sf_milli", "min_signed_buckling_sf_milli", "buckling_factor_1", "gci_fine_ratio"):
+        return "dimensionless"
+    if ml.startswith("heat_flow") or ml.startswith("heat_set_abs_") or ml.startswith("heat_abs") or ml.startswith("heat_net"):
+        return "power"
+    if ml.startswith("reaction_"):
+        return "force"
+    if ml.startswith("energy_"):
+        return "energy"
+    for suffix, dim in METRIC_SUFFIX_DIMENSIONS:
+        if base_m.endswith(suffix):
+            return dim
+    return None
+
+
+def validate_metric_unit_dimension(metric: str, unit: str, *, context: str = "") -> None:
+    """Triad 1.2 §2: Fail-closed dimensional check against `quantity_catalog.v1.2`."""
+    u = unit.strip()
+    if u not in CANONICAL_UNITS:
+        raise ValueError(
+            f"{context}invalid unit {unit!r}; expected one of {sorted(CANONICAL_UNITS)}"
+        )
+    exp_dim = infer_metric_dimension(metric)
+    got_dim = UNIT_TO_DIMENSION[u]
+    if exp_dim is not None and got_dim != exp_dim:
+        raise ValueError(
+            f"{context}dimensional mismatch for metric {metric!r}: "
+            f"expected dimension {exp_dim!r}, got unit {u!r} (dimension {got_dim!r})"
+        )
 
 
 def _to_exact_frac(val: Any, *, field: str) -> Fraction:
@@ -173,6 +242,11 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
             f"expected one of {sorted(CANONICAL_UNITS)}"
         )
     unit_clean = unit_raw.strip()
+    validate_metric_unit_dimension(
+        crit["metric"].strip(),
+        unit_clean,
+        context=f"triad_requirement[{req['id']}] ",
+    )
 
     crit_out: dict[str, Any] = {
         "metric": crit["metric"].strip(),
@@ -234,6 +308,27 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
             )
         prov_clean = pr.strip()
 
+    stage_clean: str | None = None
+    if "stage" in req and req["stage"] is not None:
+        st_raw = req["stage"]
+        if not isinstance(st_raw, str) or st_raw.strip().lower() not in VALID_VCRM_STAGES:
+            raise ValueError(
+                f"triad_requirement[{req['id']}] invalid stage {st_raw!r}; expected one of {sorted(VALID_VCRM_STAGES)}"
+            )
+        stage_clean = st_raw.strip().lower()
+
+    excluded_val: bool | None = None
+    if "excluded" in req and req["excluded"] is not None:
+        if not isinstance(req["excluded"], bool):
+            raise ValueError(f"triad_requirement[{req['id']}] excluded must be boolean, got {req['excluded']!r}")
+        excluded_val = req["excluded"]
+
+    excl_reason_val: str | None = None
+    if "exclusion_reason" in req and req["exclusion_reason"] is not None:
+        if not isinstance(req["exclusion_reason"], str):
+            raise ValueError(f"triad_requirement[{req['id']}] exclusion_reason must be string, got {req['exclusion_reason']!r}")
+        excl_reason_val = req["exclusion_reason"].strip()
+
     out = {
         "schema": TRIAD_REQUIREMENT_SCHEMA,
         "id": req["id"].strip(),
@@ -251,6 +346,12 @@ def validate_triad_requirement(req: Any, *, idx: int = 0) -> dict[str, Any]:
     }
     if prov_clean is not None:
         out["provenance"] = prov_clean
+    if stage_clean is not None:
+        out["stage"] = stage_clean
+    if excluded_val is not None:
+        out["excluded"] = excluded_val
+    if excl_reason_val is not None:
+        out["exclusion_reason"] = excl_reason_val
     return out
 
 
@@ -348,7 +449,7 @@ def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tu
 
     # 3. Heat / power -> milliwatts (`mW`)
     if m in ("heat_abs_W", "heat_abs_mW", "heat_net_W", "heat_net_mW") or m.startswith("heat_set_abs_") or m.startswith("heat_flow"):
-        scales = {"mW": Fraction(1), "W": Fraction(1000)}
+        scales = {"uW": Fraction(1, 1000), "mW": Fraction(1), "W": Fraction(1000), "kW": Fraction(1_000_000)}
         if u not in scales:
             raise ValueError(f"Incompatible unit {u!r} for heat/power metric {m!r}; expected one of {sorted(scales)}")
         if m in ("heat_abs_W", "heat_abs_mW"):
@@ -366,7 +467,7 @@ def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tu
 
     # 5. Force / reaction -> millinewtons (`mN`)
     if m.startswith("reaction_"):
-        scales = {"mN": Fraction(1), "N": Fraction(1000)}
+        scales = {"mN": Fraction(1), "N": Fraction(1000), "kN": Fraction(1_000_000)}
         if u not in scales:
             raise ValueError(f"Incompatible unit {u!r} for force metric {m!r}; expected one of {sorted(scales)}")
         target = m[:-2] + "_mN" if m.endswith("_N") else (m if m.endswith("_mN") else m + "_mN")
@@ -374,24 +475,67 @@ def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tu
 
     # 6. Frequency -> millihertz (`mHz`)
     if m in ("mode_1_Hz", "mode_1_mHz", "mode_1", "modal_freq_1"):
-        scales = {"mHz": Fraction(1), "Hz": Fraction(1000)}
+        scales = {"mHz": Fraction(1), "Hz": Fraction(1000), "kHz": Fraction(1_000_000)}
         if u not in scales:
             raise ValueError(f"Incompatible unit {u!r} for frequency metric {m!r}; expected one of {sorted(scales)}")
         return "mode_1_mHz", v * scales[u]
 
     # 7. Mass -> grams (`g`)
     if m in ("mesh_mass_g", "mesh_mass_kg", "total_mass", "total_mass_kg", "mass_g", "mass_kg"):
-        scales = {"g": Fraction(1), "kg": Fraction(1000)}
+        scales = {"mg": Fraction(1, 1000), "g": Fraction(1), "kg": Fraction(1000)}
         if u not in scales:
             raise ValueError(f"Incompatible unit {u!r} for mass metric {m!r}; expected one of {sorted(scales)}")
         return "mesh_mass_g", v * scales[u]
 
     # 8. Buckling / dimensionless -> milli-ratio
     if m in ("buckling_sf_milli", "min_signed_buckling_sf_milli", "buckling_factor_1", "gci_fine_ratio"):
-        if u != "dimensionless":
-            raise ValueError(f"Incompatible unit {u!r} for dimensionless metric {m!r}; expected 'dimensionless'")
+        scales = {"dimensionless": Fraction(1000), "percent": Fraction(10), "permille": Fraction(1)}
+        if u not in scales:
+            raise ValueError(f"Incompatible unit {u!r} for dimensionless metric {m!r}; expected one of {sorted(scales)}")
         target = "buckling_sf_milli" if m == "buckling_factor_1" else m
-        return target, v * 1000
+        return target, v * scales[u]
+
+    # 9. Triad 1.2 §2 extended catalog dimensions (area, volume, energy, deltaT, time, electrical)
+    dim = infer_metric_dimension(m)
+    if dim is not None:
+        validate_metric_unit_dimension(m, u)
+        if dim == "area":
+            scales = {"mm2": Fraction(1), "m2": Fraction(1_000_000)}
+            target = m[:-3] + "_mm2" if m.endswith("_m2") else (m if m.endswith("_mm2") else m + "_mm2")
+            return target, v * scales[u]
+        if dim == "volume":
+            if m.startswith("part_vol_milli_mm3:"):
+                scales = {"mm3": Fraction(1000), "cm3": Fraction(1_000_000), "m3": Fraction(10**12)}
+                return m, v * scales[u]
+            scales = {"mm3": Fraction(1), "cm3": Fraction(1000), "m3": Fraction(10**9)}
+            if m.startswith("part_vol_mm3:"):
+                return m, v * scales[u]
+            target = m[:-4] + "_mm3" if m.endswith("_cm3") else (m[:-3] + "_mm3" if m.endswith("_m3") else (m if m.endswith("_mm3") else m + "_mm3"))
+            return target, v * scales[u]
+        if dim == "energy":
+            scales = {"mJ": Fraction(1), "J": Fraction(1000), "kJ": Fraction(1_000_000)}
+            target = m[:-3] + "_mJ" if m.endswith("_kJ") else (m[:-2] + "_mJ" if m.endswith("_J") else (m if m.endswith("_mJ") else m + "_mJ"))
+            return target, v * scales[u]
+        if dim == "temperature_delta":
+            scales = {"deltaK": Fraction(1000), "deltaC": Fraction(1000)}
+            target = m if m.endswith("_mK") else (m.rsplit("_", 1)[0] + "_mK" if (m.endswith("_deltaK") or m.endswith("_deltaC")) else m + "_mK")
+            return target, v * scales[u]
+        if dim == "time":
+            scales = {"ms": Fraction(1), "s": Fraction(1000), "min": Fraction(60_000), "h": Fraction(3_600_000)}
+            target = m[:-2] + "_ms" if m.endswith("_s") else (m if m.endswith("_ms") else m + "_ms")
+            return target, v * scales[u]
+        if dim == "voltage":
+            scales = {"mV": Fraction(1), "V": Fraction(1000)}
+            target = m[:-2] + "_mV" if m.endswith("_V") else (m if m.endswith("_mV") else m + "_mV")
+            return target, v * scales[u]
+        if dim == "current":
+            scales = {"mA": Fraction(1), "A": Fraction(1000)}
+            target = m[:-2] + "_mA" if m.endswith("_A") else (m if m.endswith("_mA") else m + "_mA")
+            return target, v * scales[u]
+        if dim == "resistance":
+            scales = {"mOhm": Fraction(1), "Ohm": Fraction(1000), "kOhm": Fraction(1_000_000)}
+            target = m[:-5] + "_mOhm" if m.endswith("_kOhm") else (m[:-4] + "_mOhm" if m.endswith("_Ohm") else (m if m.endswith("_mOhm") else m + "_mOhm"))
+            return target, v * scales[u]
 
     raise ValueError(
         f"Unrecognized metric/unit pair ({m!r}, {u!r}); register explicit dimensional conversion before use."
@@ -454,6 +598,16 @@ def _export_charter_metric_to_canonical(metric: str, value_int: int, *, abs_tol_
         return m, float(value_int), "g", (float(abs_tol_int) if abs_tol_int > 0 else None)
     if m in ("buckling_sf_milli", "min_signed_buckling_sf_milli"):
         return m, float(Fraction(value_int, 1000)), "dimensionless", (float(Fraction(abs_tol_int, 1000)) if abs_tol_int > 0 else None)
+    if m.endswith("_mm2") or m.startswith("contact_area"):
+        return m, float(value_int), "mm2", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m.startswith("part_vol_mm3:") or m.endswith("_mm3"):
+        return m, float(value_int), "mm3", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m.startswith("part_vol_milli_mm3:"):
+        return m, float(Fraction(value_int, 1000)), "mm3", (float(Fraction(abs_tol_int, 1000)) if abs_tol_int > 0 else None)
+    if m.endswith("_mJ"):
+        return m, float(value_int), "mJ", (float(abs_tol_int) if abs_tol_int > 0 else None)
+    if m.startswith("delta_temp") and m.endswith("_mK"):
+        return m, float(Fraction(value_int, 1000)), "deltaK", (float(Fraction(abs_tol_int, 1000)) if abs_tol_int > 0 else None)
     raise ValueError(
         f"Unrepresentable Charter metric {m!r} for triad_requirement.v1 export (no canonical §9.2 physical unit; 'raw' is forbidden)."
     )
@@ -1073,6 +1227,115 @@ def export_charter_to_triad_requirements(
     return out
 
 
+def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
+    """Triad 1.2 §1: Build Lean-ready `vcrmEntries`, `vcrmBindings`, and explicit coverage metadata."""
+    raw_treqs = list(charter.get("triadRequirements") or [])
+    raw_creqs = list(charter.get("requirements") or [])
+    validated_treqs = [validate_triad_requirement(raw, idx=i) for i, raw in enumerate(raw_treqs)]
+    failed_exp_ids = set(collect_failed_experimental_reqs(charter))
+
+    vcrm_bindings: list[tuple[str, list[str]]] = []
+    covered_ids: set[str] = set()
+    for idx, req in enumerate(raw_creqs):
+        if not isinstance(req, dict):
+            continue
+        rid = str(req.get("reqId") or "").strip()
+        if rid:
+            covered_ids.add(rid)
+        raw_covers = req.get("coversVcrmIds")
+        if raw_covers is not None:
+            if not isinstance(raw_covers, list):
+                raise ValueError(f"Charter requirements[{idx}].coversVcrmIds must be a list of strings")
+            cleaned: list[str] = []
+            for j, cid in enumerate(raw_covers):
+                if not isinstance(cid, str) or not cid.strip() or cid != cid.strip():
+                    raise ValueError(
+                        f"Charter requirements[{idx}].coversVcrmIds[{j}] must be non-empty trimmed string, got {cid!r}"
+                    )
+                if cid not in cleaned:
+                    cleaned.append(cid)
+                covered_ids.add(cid)
+            if cleaned and rid:
+                vcrm_bindings.append((rid, cleaned))
+
+    vcrm_entries: list[dict[str, Any]] = []
+    uncovered_ids: list[str] = []
+    excluded_ids: list[str] = []
+    excluded_blank_reason_ids: list[str] = []
+    excluded_reqs: list[dict[str, Any]] = []
+
+    for treq in validated_treqs:
+        tid = treq["id"]
+        stage = str(treq.get("stage") or "analysis")
+        excluded = bool(treq.get("excluded", False))
+        excl_reason = str(treq.get("exclusion_reason") or "")
+        imp_failed = treq["analysis_status"] in ("FAIL", "REFUTED")
+        exp_failed = (tid in failed_exp_ids) or (treq["experimental_status"] in FAILED_EXPERIMENTAL_STATUSES)
+        vcrm_entries.append(
+            {
+                "reqId": tid,
+                "mode": treq["mode"],
+                "stage": stage,
+                "excluded": excluded,
+                "exclusionReason": excl_reason,
+                "importedAnalysisFailed": imp_failed,
+                "experimentalFailed": exp_failed,
+            }
+        )
+        if excluded:
+            excluded_ids.append(tid)
+            excluded_reqs.append(
+                {
+                    "id": tid,
+                    "mode": treq["mode"],
+                    "stage": stage,
+                    "exclusion_reason": excl_reason,
+                }
+            )
+            if not excl_reason.strip():
+                excluded_blank_reason_ids.append(tid)
+        elif tid not in covered_ids:
+            uncovered_ids.append(tid)
+
+    coverage_complete = (len(uncovered_ids) == 0) and (len(excluded_blank_reason_ids) == 0)
+    return {
+        "vcrmEntries": vcrm_entries,
+        "vcrmBindings": vcrm_bindings,
+        "coverage_status": "COMPLETE" if coverage_complete else "INCOMPLETE",
+        "uncovered_vcrm_ids": sorted(uncovered_ids),
+        "excluded_vcrm_ids": sorted(excluded_ids),
+        "excluded_requirements": excluded_reqs,
+    }
+
+
+def compute_hardware_test_status(charter: dict[str, Any]) -> str:
+    """Triad 1.2 §1: Classify overall hardware/physical verification status independently of formal analysis.
+    Returns one of: 'FAILED', 'OPEN', 'PASSED', 'NOT_REQUIRED'."""
+    if collect_failed_experimental_reqs(charter):
+        return "FAILED"
+    has_open = False
+    has_pass = False
+    for coll in (charter.get("triadRequirements") or [], charter.get("requirements") or []):
+        for entry in coll:
+            if not isinstance(entry, dict):
+                continue
+            vals = _extract_entry_exp_statuses(entry)
+            vm = str(entry.get("verification_method") or entry.get("verificationMethod") or "").lower()
+            if any(v in FAILED_EXPERIMENTAL_STATUSES for v in vals):
+                return "FAILED"
+            if any(v in ("PENDING_HARDWARE", "IN_PROGRESS", "INCONCLUSIVE") for v in vals):
+                has_open = True
+            elif not vals and "test" in vm:
+                has_open = True
+            if "PASS" in vals:
+                has_pass = True
+    if has_open:
+        return "OPEN"
+    if has_pass:
+        return "PASSED"
+    return "NOT_REQUIRED"
+
+
 def collect_failed_experimental_reqs(charter: dict[str, Any]) -> list[str]:
     """Triad 1.1 §3 + E4: Collect sorted unique requirement IDs with failed OR conflicting hardware tests
     across BOTH `triadRequirements` and `requirements` and BOTH aliases (`experimental_status`, `experimentalStatus`)."""
@@ -1139,11 +1402,15 @@ def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str
         else:
             rec["saw_empty"] = True
 
+    thermal_tagged_modes: set[str] = set()
     for ms in charter.get("requiredModes", []):
         if isinstance(ms, dict) and ms.get("name"):
             m = str(ms["name"])
             mode_heat_metrics.setdefault(m, set())
             mode_temp_bound_metrics.setdefault(m, set())
+            raw_tags = ms.get("physicsTags") or ms.get("physics_tags") or []
+            if isinstance(raw_tags, list) and any(str(t).strip().lower() == "thermal" for t in raw_tags):
+                thermal_tagged_modes.add(m)
 
     for req in charter.get("requirements", []):
         if not isinstance(req, dict):
@@ -1231,9 +1498,9 @@ def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str
                 }
             )
 
+    # Triad 1.2 §7.1: Domain-neutral check — ANY mode checking heat flows (or tagged physicsTags=['thermal'] with heat)
+    # without temperature bounds emits THERMAL_MODE_MISSING_TEMP_BOUND (zero cryo/hot mode-name regex bias!).
     for mode in sorted(mode_heat_metrics):
-        if not _THERMAL_MODE_RE.search(mode):
-            continue
         heat_metrics = sorted(mode_heat_metrics[mode])
         temp_metrics = sorted(mode_temp_bound_metrics.get(mode, set()))
         if heat_metrics and not temp_metrics:
@@ -1243,7 +1510,7 @@ def compute_completeness_warnings(charter: dict[str, Any]) -> list[dict[str, str
                     "severity": "WARNING",
                     "mode": mode,
                     "message": (
-                        f"Thermal/cryogenic mode '{mode}' checks heat flow ({', '.join(heat_metrics)}) "
+                        f"Mode '{mode}' checks heat flow ({', '.join(heat_metrics)}) "
                         "with ZERO temperature-bound requirements (temp_* / max_temp_mK / min_temp_mK); "
                         "heat-flux parity alone does not prove temperature limits."
                     ),
@@ -1257,7 +1524,7 @@ def build_engineering_summary(
     charter: dict[str, Any],
     report: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build concise §10 engineering summary (confirmed N of M, open blockers, completeness warnings)."""
+    """Build concise §10 + Triad 1.2 §1 engineering summary with 5 separated status fields."""
     reqs = charter.get("requirements", [])
     total = len(reqs)
     obs = list(report.get("open_obligations") or [])
@@ -1294,31 +1561,46 @@ def build_engineering_summary(
     project = str(report.get("project", charter.get("projectName", "")))
     comp_warnings = list(report.get("completeness_warnings") or [])
 
+    coverage_status = str(report.get("coverage_status") or "COMPLETE")
+    uncovered_vcrm_ids = list(report.get("uncovered_vcrm_ids") or [])
+    excluded_vcrm_ids = list(report.get("excluded_vcrm_ids") or [])
+    hardware_test_status = str(report.get("hardware_test_status") or compute_hardware_test_status(charter))
+    human_signoff_status = "REQUIRED"
+
     if outcome == "PROVED" and kernel_verified:
         headline = (
-            f"Revision {revision} ({project}): Lean 4 PROVED ({confirmed}/{total} requirements confirmed; "
-            "formal check complete — human engineer sign-off still required for APPROVED)."
+            f"Revision {revision} ({project}): Lean 4 PROVED ({confirmed}/{total} requirements confirmed, "
+            f"coverage={coverage_status}, hardware={hardware_test_status}, signoff={human_signoff_status})."
         )
     elif outcome == "INDETERMINATE" and not kernel_verified:
         headline = (
             f"Revision {revision} ({project}): INDETERMINATE (kernel NOT verified / timeout) — "
-            f"0/{total} requirements confirmed."
+            f"0/{total} requirements confirmed (coverage={coverage_status}, hardware={hardware_test_status}, signoff={human_signoff_status})."
         )
     elif outcome == "INDETERMINATE":
         headline = (
             f"Revision {revision} ({project}): INDETERMINATE — insufficient numerical precision "
-            f"({confirmed}/{total} requirements confirmed, {len(req_indet_ids)} indeterminate)."
+            f"({confirmed}/{total} requirements confirmed, {len(req_indet_ids)} indeterminate, "
+            f"coverage={coverage_status}, hardware={hardware_test_status}, signoff={human_signoff_status})."
         )
     else:
         headline = (
             f"Revision {revision} ({project}): NOT READY (REFUTED / NO-GO) — "
-            f"{confirmed}/{total} requirements confirmed, {len(obs)} open obligation(s)."
+            f"{confirmed}/{total} requirements confirmed, {len(obs)} open obligation(s) "
+            f"(coverage={coverage_status}, hardware={hardware_test_status}, signoff={human_signoff_status})."
         )
 
     return {
         "project": project,
         "revision": revision,
         "outcome": outcome,
+        "coverage_status": coverage_status,
+        "uncovered_vcrm_ids": uncovered_vcrm_ids,
+        "excluded_vcrm_ids": excluded_vcrm_ids,
+        "analysis_status": outcome,
+        "kernel_verified": kernel_verified,
+        "hardware_test_status": hardware_test_status,
+        "human_signoff_status": human_signoff_status,
         "confirmed_requirements": confirmed,
         "total_requirements": total,
         "indeterminate_requirements": len(req_indet_ids),
