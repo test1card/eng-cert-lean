@@ -106,6 +106,7 @@ run_engcert() {
   lake build
   ./bin/eng-cert check-spec
   echo "--- Full EngCert pytest suite (live OCCT STEP + live 3-repo Triad E2E) ---"
+  TRIAD_INTEGRATION_CI=1 \
   FEMIS_SCRIPTS_DIR="$FEMIS_REPO/scripts" \
   MECHDFX_SCRIPTS_DIR="$MECHDFX_REPO/scripts" \
     uv run --python 3.12 --with pytest --with pyyaml --with jsonschema --with build123d \

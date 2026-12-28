@@ -154,10 +154,22 @@ def Requirement.coversMode (ms : ModeSpec) : Requirement → Prop
 instance (ms : ModeSpec) (r : Requirement) : Decidable (r.coversMode ms) := by
   cases r <;> (unfold Requirement.coversMode; infer_instance)
 
-/-- Triad 1.2 §1: Stage-aware VCRM entry mirrored from `triadRequirements` into the Lean Charter.
-    Every mandatory (non-excluded) entry MUST be covered by ≥ 1 executable Lean `Requirement`
-    (by exact `reqId` OR `vcrmBindings` 1-to-many decomposition) and MUST have `importedAnalysisFailed = false`
-    and `experimentalFailed = false`. Excluded entries MUST provide a non-blank `exclusionReason`. -/
+/-- Addendum 1.2.1 §A4: Normalized VCRM criterion operator checked directly inside the Lean 4 kernel. -/
+inductive VcrmOp where
+  | le
+  | lt
+  | ge
+  | gt
+  | eq
+  | within
+  | nonNumeric
+  deriving Repr, DecidableEq
+
+/-- Triad 1.2 §1 + Addendum 1.2.1 §A4: Stage-aware VCRM entry mirrored from `triadRequirements` into the Lean Charter.
+    Every mandatory (non-excluded) entry MUST be semantically implied by its bound executable Lean
+    `Requirement`(s) (matching mode, compatible metric, and equal-or-tighter operator/bound) AND MUST
+    have `importedAnalysisFailed = false` and `experimentalFailed = false`. Excluded entries MUST provide
+    a non-blank `exclusionReason`. -/
 structure VcrmEntry where
   reqId                  : String
   mode                   : String
@@ -166,14 +178,142 @@ structure VcrmEntry where
   exclusionReason        : String := ""
   importedAnalysisFailed : Bool := false
   experimentalFailed     : Bool := false
+  criterionMetric        : String := ""
+  criterionOp            : VcrmOp := .nonNumeric
+  criterionLimitNum      : Int := 0
+  criterionLimitDen      : Nat := 1
+  criterionTolNum        : Nat := 0
+  criterionTolDen        : Nat := 1
+  ownerTool              : String := ""
   deriving Repr, DecidableEq
 
-/-- True iff Charter `Requirement r` covers VCRM ID `vcrmId` (direct ID match or explicit `vcrmBindings`). -/
+/-- True iff Charter `Requirement r` is bound to VCRM ID `vcrmId` (direct ID match or explicit `vcrmBindings`). -/
 def reqCoversVcrmId (bindings : List (String × List String)) (r : Requirement) (vcrmId : String) : Bool :=
   r.id == vcrmId ||
   bindings.any (fun p => p.1 == r.id && p.2.contains vcrmId)
 
-/-- Triad 1.2 §1 mandatory VCRM coverage predicate (closes Astra §1.2 unbound-FAIL/PASS loophole!). -/
+/-- True iff `Requirement r` checks a compatible mode and metric for `VcrmEntry e` (forbids smuggling
+    wrong-mode or `runUnitSystem` predicates into `coversVcrmIds`). -/
+def reqCompatibleWithVcrm (r : Requirement) (e : VcrmEntry) : Bool :=
+  match r with
+  | .runUpperBound _ m _ met _
+  | .runLowerBound _ m _ met _
+  | .runParity _ m _ met _ _ _
+  | .intervalUpperBound _ m _ met _ _
+  | .intervalLowerBound _ m _ met _ _
+  | .artifactBound _ m _ met _ _ =>
+      e.criterionOp != .nonNumeric && m == e.mode && met == e.criterionMetric
+  | .cadUpperBound _ met _
+  | .cadLowerBound _ met _ =>
+      e.criterionOp != .nonNumeric && met == e.criterionMetric
+  | .workingClearance _ m _ _ _ _ _ _ _ _ _ _ _ _ =>
+      e.criterionOp != .nonNumeric && m == e.mode && e.criterionMetric == "g_work_min_um"
+  | .gciConverged _ m _ _ _ _ _ _ =>
+      e.criterionOp != .nonNumeric && m == e.mode && e.criterionMetric == "gci_fine_ratio"
+  | .rkdPackage _ m _ _ =>
+      e.criterionOp == .nonNumeric && m == e.mode && e.ownerTool == "mechdfx"
+  | .externalCheckPassed _ m _ owner scope _ _ _ _ =>
+      e.criterionOp == .nonNumeric &&
+      owner == e.ownerTool &&
+      (m == e.mode || scope == "ssot_bom" || scope == "dfm_inspection" || scope == "tolerance_bearing")
+  | .runUnitSystem _ _ _ _ => false
+  | .submodelMassParity _ _ _ _ _ => false
+  | .crossSolver _ _ _ _ _ _ _ => false
+
+/-- True iff `r` proves a lower bound `x >= L - T` (for `eq`/`within`, or `>= L` / `> L`) compatible with `e`. -/
+def reqImpliesLowerForVcrm (r : Requirement) (e : VcrmEntry) : Bool :=
+  if !reqCompatibleWithVcrm r e || e.criterionLimitDen == 0 || e.criterionTolDen == 0 then false
+  else
+    let lDen : Int := Int.ofNat e.criterionLimitDen
+    let tDen : Int := Int.ofNat e.criterionTolDen
+    let tolScaled : Int := if e.criterionOp == .within then Int.ofNat e.criterionTolNum * lDen else 0
+    let lowNum : Int := e.criterionLimitNum * tDen - tolScaled
+    let lowDen : Int := lDen * tDen
+    match r with
+    | .runLowerBound _ _ _ _ minVal
+    | .cadLowerBound _ _ minVal
+    | .intervalLowerBound _ _ _ _ minVal _
+    | .workingClearance _ _ _ _ _ _ minVal _ _ _ _ _ _ _ =>
+        match e.criterionOp with
+        | .gt => decide (minVal * lDen > e.criterionLimitNum)
+        | .ge | .eq | .within => decide (minVal * lowDen ≥ lowNum)
+        | _ => false
+    | .artifactBound _ _ _ _ lo hi =>
+        if lo > hi then false
+        else match e.criterionOp with
+        | .gt => decide (lo * lDen > e.criterionLimitNum)
+        | .ge | .eq | .within => decide (lo * lowDen ≥ lowNum)
+        | _ => false
+    | .runParity _ _ _ _ target absTol relTol =>
+        let wNum : Int := Int.ofNat (Nat.max (absTol * 1000) (Int.natAbs target * relTol))
+        let rLow : Int := target * 1000 - wNum
+        match e.criterionOp with
+        | .gt => decide (rLow * lDen > e.criterionLimitNum * 1000)
+        | .ge | .eq | .within => decide (rLow * lowDen ≥ lowNum * 1000)
+        | _ => false
+    | _ => false
+
+/-- True iff `r` proves an upper bound `x <= L + T` (for `eq`/`within`, or `<= L` / `< L`) compatible with `e`. -/
+def reqImpliesUpperForVcrm (r : Requirement) (e : VcrmEntry) : Bool :=
+  if !reqCompatibleWithVcrm r e || e.criterionLimitDen == 0 || e.criterionTolDen == 0 then false
+  else
+    let lDen : Int := Int.ofNat e.criterionLimitDen
+    let tDen : Int := Int.ofNat e.criterionTolDen
+    let tolScaled : Int := if e.criterionOp == .within then Int.ofNat e.criterionTolNum * lDen else 0
+    let hiNum : Int := e.criterionLimitNum * tDen + tolScaled
+    let hiDen : Int := lDen * tDen
+    match r with
+    | .runUpperBound _ _ _ _ maxVal
+    | .cadUpperBound _ _ maxVal
+    | .intervalUpperBound _ _ _ _ maxVal _ =>
+        match e.criterionOp with
+        | .lt => decide (maxVal * lDen < e.criterionLimitNum)
+        | .le | .eq | .within => decide (maxVal * hiDen ≤ hiNum)
+        | _ => false
+    | .gciConverged _ _ _ _ _ _ maxGci _ =>
+        let mg : Int := Int.ofNat maxGci
+        match e.criterionOp with
+        | .lt => decide (mg * lDen < e.criterionLimitNum)
+        | .le => decide (mg * lDen ≤ e.criterionLimitNum)
+        | _ => false
+    | .artifactBound _ _ _ _ lo hi =>
+        if lo > hi then false
+        else match e.criterionOp with
+        | .lt => decide (hi * lDen < e.criterionLimitNum)
+        | .le | .eq | .within => decide (hi * hiDen ≤ hiNum)
+        | _ => false
+    | .runParity _ _ _ _ target absTol relTol =>
+        let wNum : Int := Int.ofNat (Nat.max (absTol * 1000) (Int.natAbs target * relTol))
+        let rHi : Int := target * 1000 + wNum
+        match e.criterionOp with
+        | .lt => decide (rHi * lDen < e.criterionLimitNum * 1000)
+        | .le | .eq | .within => decide (rHi * hiDen ≤ hiNum * 1000)
+        | _ => false
+    | _ => false
+
+/-- True iff a single Charter `Requirement r` mathematically implies `VcrmEntry e`. -/
+def reqSemanticallyImpliesVcrm (r : Requirement) (e : VcrmEntry) : Bool :=
+  if !reqCompatibleWithVcrm r e then false
+  else match e.criterionOp with
+  | .nonNumeric => true
+  | .le | .lt => reqImpliesUpperForVcrm r e
+  | .ge | .gt => reqImpliesLowerForVcrm r e
+  | .eq | .within => reqImpliesLowerForVcrm r e && reqImpliesUpperForVcrm r e
+
+/-- Addendum 1.2.1 §A4: True iff `reqs` bound to `e.reqId` are non-empty, ALL compatible in mode & metric,
+    and their conjunction mathematically implies `e`'s criterion (supports single-predicate tightening
+    and genuine 1-to-many lower+upper conjunction for `==`/`within`!). -/
+def vcrmCoveredSemantically (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) : Bool :=
+  let bound := reqs.filter (fun r => reqCoversVcrmId bindings r e.reqId)
+  (!bound.isEmpty) &&
+  bound.all (fun r => reqCompatibleWithVcrm r e) &&
+  (bound.any (fun r => reqSemanticallyImpliesVcrm r e) ||
+   ((e.criterionOp == .eq || e.criterionOp == .within) &&
+    bound.any (fun r => reqImpliesLowerForVcrm r e) &&
+    bound.any (fun r => reqImpliesUpperForVcrm r e)))
+
+/-- Triad 1.2 §1 + Addendum 1.2.1 §A4 mandatory semantic VCRM coverage predicate
+    (closes Astra §1.2 unbound VCRM loophole AND Astra E1 wrong-mode/weakened-limit binding loophole!). -/
 def VcrmEntryValid (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) : Prop :=
   e.reqId ≠ "" ∧
   e.experimentalFailed = false ∧
@@ -181,6 +321,7 @@ def VcrmEntryValid (reqs : List Requirement) (bindings : List (String × List St
     hasNonBlankChar e.exclusionReason = true
   else
     e.importedAnalysisFailed = false ∧
+    vcrmCoveredSemantically reqs bindings e = true ∧
     (∃ r ∈ reqs, reqCoversVcrmId bindings r e.reqId = true)
 
 instance (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) :
@@ -1056,22 +1197,24 @@ theorem qualified_forbids_failed_hardware_test (c : Charter) (p : EvidencePackag
     c.failedExperimentalReqs = [] :=
   h.2.2.1
 
-/-- Triad 1.2 §1 universal theorem: every mandatory (non-excluded) VCRM entry in a qualified package
-    has zero imported/experimental failures AND is covered by at least one actually kernel-satisfied
-    executable Charter `Requirement` (closing the Astra §1.2 unbound VCRM loophole!). -/
+/-- Triad 1.2 §1 + Addendum 1.2.1 §A4 universal theorem: every mandatory (non-excluded) VCRM entry
+    in a qualified package has zero imported/experimental failures, is semantically implied by its
+    bound executable Charter `Requirement`(s) (matching mode, metric, and equal-or-tighter limit),
+    and is backed by at least one kernel-satisfied `Requirement`. -/
 theorem qualified_covers_all_mandatory_vcrm_ids (c : Charter) (p : EvidencePackage)
     (h : QualifiedPackage c p) (e : VcrmEntry) (he : e ∈ c.vcrmEntries)
     (hmand : e.excluded = false) :
     e.importedAnalysisFailed = false ∧
     e.experimentalFailed = false ∧
+    vcrmCoveredSemantically c.requirements c.vcrmBindings e = true ∧
     ∃ r ∈ c.requirements, reqCoversVcrmId c.vcrmBindings r e.reqId = true ∧ RequirementSatisfied p r := by
   have hv := h.2.2.2.2.1 e he
   unfold VcrmEntryValid at hv
   rw [hmand] at hv
   simp only [Bool.false_eq_true, ↓reduceIte] at hv
-  rcases hv with ⟨_, hExp, hImp, r, hrMem, hCov⟩
+  rcases hv with ⟨_, hExp, hImp, hSem, r, hrMem, hCov⟩
   have hSat := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 r hrMem
-  exact ⟨hImp, hExp, r, hrMem, hCov, hSat⟩
+  exact ⟨hImp, hExp, hSem, r, hrMem, hCov, hSat⟩
 
 /-- Every required `.physics` mode MUST be backed by an actually satisfied physical FEM/clearance requirement (never RKD/unit/CAD!). -/
 theorem qualified_physics_modes_backed_by_solver_physics (c : Charter) (p : EvidencePackage)

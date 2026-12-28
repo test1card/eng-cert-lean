@@ -834,7 +834,14 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         f"{{ reqId := {_lean_str(e['reqId'])}, mode := {_lean_str(e['mode'])}, stage := {_lean_str(e['stage'])}, "
         f"excluded := {_lean_bool(e['excluded'])}, exclusionReason := {_lean_str(e['exclusionReason'])}, "
         f"importedAnalysisFailed := {_lean_bool(e['importedAnalysisFailed'])}, "
-        f"experimentalFailed := {_lean_bool(e['experimentalFailed'])} }}"
+        f"experimentalFailed := {_lean_bool(e['experimentalFailed'])}, "
+        f"criterionMetric := {_lean_str(e['criterionMetric'])}, "
+        f"criterionOp := .{e['criterionOp']}, "
+        f"criterionLimitNum := {_lean_int(e['criterionLimitNum'])}, "
+        f"criterionLimitDen := {_lean_nat(e['criterionLimitDen'])}, "
+        f"criterionTolNum := {_lean_nat(e['criterionTolNum'])}, "
+        f"criterionTolDen := {_lean_nat(e['criterionTolDen'])}, "
+        f"ownerTool := {_lean_str(e['ownerTool'])} }}"
         for e in vcrm_data["vcrmEntries"]
     )
     vcrm_bindings_lean = ", ".join(

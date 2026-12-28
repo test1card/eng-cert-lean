@@ -1154,45 +1154,38 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
     failed_hw = _collect_failed_experimental_reqs(charter)
     if failed_hw:
         errs.append(f"[CHARTER/HARDWARE] Failed physical hardware test(s): {failed_hw}")
-    # Triad 1.2 §1: 1:1 mirror of Lean `VcrmEntryValid` + `vcrmBindings`
+    # Triad 1.2 §1 + Addendum 1.2.1 §A4: 1:1 mirror of Lean `VcrmEntryValid` + `vcrmCoveredSemantically`
     treqs = list(charter.get("triadRequirements") or [])
     if treqs:
-        covered_vcrm: set[str] = set()
-        for r in reqs:
-            rid = str(r.get("reqId") or "").strip()
-            if rid:
-                covered_vcrm.add(rid)
-            for cid in (r.get("coversVcrmIds") or []):
-                if isinstance(cid, str) and cid.strip():
-                    covered_vcrm.add(cid.strip())
-        seen_tids: list[str] = []
-        failed_hw_set = set(failed_hw)
-        for tr in treqs:
-            if not isinstance(tr, dict):
-                errs.append("[VCRM] Non-object triadRequirement")
-                continue
-            tid = str(tr.get("id") or "").strip()
-            seen_tids.append(tid)
-            if not tid:
-                errs.append("[VCRM] Empty triadRequirement id")
-                continue
-            excl = bool(tr.get("excluded", False))
-            excl_reason = str(tr.get("exclusion_reason") or "").strip().strip("\ufeff").strip()
-            a_st = str(tr.get("analysis_status", "PENDING")).strip().upper()
-            imp_fail = a_st in ("FAIL", "REFUTED")
-            exp_fail = tid in failed_hw_set
-            if excl:
-                if not excl_reason:
-                    errs.append(f"[VCRM/{tid}] Excluded entry lacks non-blank exclusionReason")
-            else:
-                if imp_fail:
-                    errs.append(f"[VCRM/{tid}] Imported analysis_status={a_st}")
-                if exp_fail:
+        _root_dir = str(Path(__file__).resolve().parent.parent)
+        if _root_dir not in sys.path:
+            sys.path.insert(0, _root_dir)
+        from engcert.requirements import build_vcrm_coverage_data, vcrm_entry_semantically_covered
+
+        try:
+            vcrm_cov = build_vcrm_coverage_data(charter)
+        except Exception as exc:
+            errs.append(f"[VCRM/SCHEMA] {exc}")
+        else:
+            seen_tids: list[str] = []
+            for ve in vcrm_cov["vcrmEntries"]:
+                tid = ve["reqId"]
+                seen_tids.append(tid)
+                if not tid:
+                    errs.append("[VCRM] Empty triadRequirement id")
+                    continue
+                if ve["experimentalFailed"]:
                     errs.append(f"[VCRM/{tid}] Failed hardware/experimental status")
-                if tid not in covered_vcrm:
-                    errs.append(f"[VCRM/{tid}] Mandatory VCRM entry not covered by any Charter requirement")
-        if not _all_distinct(seen_tids):
-            errs.append("[VCRM] Duplicate triadRequirements id")
+                if ve["excluded"]:
+                    if not str(ve["exclusionReason"]).strip().strip("\ufeff").strip():
+                        errs.append(f"[VCRM/{tid}] Excluded entry lacks non-blank exclusionReason")
+                else:
+                    if ve["importedAnalysisFailed"]:
+                        errs.append(f"[VCRM/{tid}] Imported analysis_status failed")
+                    if not vcrm_entry_semantically_covered(reqs, vcrm_cov["vcrmBindings"], ve):
+                        errs.append(f"[VCRM/{tid}] Mandatory VCRM entry not semantically implied by bound Charter requirement(s)")
+            if not _all_distinct(seen_tids):
+                errs.append("[VCRM] Duplicate triadRequirements id")
     for ms in charter.get("requiredModes", []):
         if not any(_req_covers_mode(r, ms) for r in reqs):
             errs.append(f"[CHARTER/MODE] Uncovered {ms['kind']} mode: {ms['name']}")

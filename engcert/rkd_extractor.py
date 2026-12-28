@@ -443,6 +443,12 @@ def extract_rkd_package(
         "citedStandards": cited_standards,
         "missingMassItems": missing_mass_sorted,
     }
+    known_partial_bom_ug = sum(
+        (b["qty"] * b["massEachMg"] * 1000 if b["qtyKind"] == "discrete"
+         else (b["qty"] * b["massEachMg"] if b["qtyKind"] == "continuousMilli"
+               else b["massEachMg"] * 1000))
+        for b in bom_rows
+    )
     prov = {
         "packageId": record["packageId"],
         "document_designation": doc_designation,
@@ -458,5 +464,7 @@ def extract_rkd_package(
         "n_schematic_desigs": len(record["schematicDesigs"]),
         "cited_standards": cited_standards,
         "missing_mass_items": missing_mass_sorted,
+        "mass_rollup_complete": len(missing_mass_sorted) == 0,
+        "known_partial_bom_mass_mg": known_partial_bom_ug // 1000,
     }
     return record, prov

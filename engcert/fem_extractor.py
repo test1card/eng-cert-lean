@@ -2589,11 +2589,35 @@ def _inspect_single_solver_bundle(
     *,
     extract_solver: Any,
 ) -> dict[str, Any]:
-    """Stream one solver file + mandatory siblings and compute complete bundle SHA-256."""
+    """Stream one solver file + mandatory siblings and compute complete bundle SHA-256 (Addendum 1.2.1 §A2)."""
     is_spoofed_json = _is_json_disguised_as_raw(solver_path)
-    ev = extract_solver.extract_solver_evidence(solver_path, include_siblings=True)
+
+    # Addendum 1.2.1 §A2: Resolve MAPDL `.err` sibling BEFORE reading solver so a foreign `file.err`
+    # in a shared directory (`>=2` `.out` files or `>=2` `.err` files without `<stem>.err`) is NEVER read!
+    is_mapdl_out = solver_path.suffix.lower() == ".out"
+    chosen_mapdl_err: Path | None = None
+    err_file_ambiguous = False
+    include_sibs = True
+    if is_mapdl_out:
+        stem_err = solver_path.with_suffix(".err")
+        if stem_err.is_file():
+            chosen_mapdl_err = stem_err
+            include_sibs = True
+        else:
+            dir_errs = sorted(p for p in solver_path.parent.glob("*.err") if p.is_file())
+            dir_outs = sorted(p for p in solver_path.parent.glob("*.out") if p.is_file())
+            if len(dir_errs) == 1 and dir_errs[0].name.lower() == "file.err" and len(dir_outs) == 1:
+                chosen_mapdl_err = dir_errs[0]
+                include_sibs = True
+            else:
+                include_sibs = False
+                if dir_errs:
+                    err_file_ambiguous = True
+
+    ev = extract_solver.extract_solver_evidence(solver_path, include_siblings=include_sibs)
     solver = str(ev["solver"])
     bundle_files: list[tuple[str, Path]] = [("primary", solver_path)]
+    hashed_paths: set[Path] = {solver_path.resolve()}
     inp_path: Path | None = None
     missing_ccx_roles: list[str] = []
     if solver == "CalculiX":
@@ -2601,21 +2625,27 @@ def _inspect_single_solver_bundle(
             cand = solver_path.with_suffix(ext)
             if cand.is_file():
                 bundle_files.append((ext.lstrip("."), cand))
+                hashed_paths.add(cand.resolve())
                 if ext == ".inp":
                     inp_path = cand
             else:
                 missing_ccx_roles.append(ext)
     else:
-        err_cand = solver_path.with_suffix(".err")
-        if err_cand.is_file():
-            bundle_files.append(("err", err_cand))
-        else:
-            # Triad 1.2 §4.1: Standard Ansys MAPDL default `file.err` fallback ONLY when unambiguous
-            # in an isolated solver directory (never grab an arbitrary .err in a shared folder!).
-            dir_errs = sorted(p for p in solver_path.parent.glob("*.err") if p.is_file())
-            dir_outs = sorted(p for p in solver_path.parent.glob("*.out") if p.is_file())
-            if len(dir_errs) == 1 and dir_errs[0].name == "file.err" and len(dir_outs) <= 1:
-                bundle_files.append(("err", dir_errs[0]))
+        if chosen_mapdl_err is not None and chosen_mapdl_err.is_file():
+            bundle_files.append(("err", chosen_mapdl_err))
+            hashed_paths.add(chosen_mapdl_err.resolve())
+        elif not is_mapdl_out:
+            stem_err = solver_path.with_suffix(".err")
+            if stem_err.is_file():
+                bundle_files.append(("err", stem_err))
+                hashed_paths.add(stem_err.resolve())
+        # §A2 invariant: ANY `.err` file actually read by `extract_solver` MUST be hashed into `bundle_files`!
+        for inf in (ev.get("input_files") or []):
+            if isinstance(inf, dict) and inf.get("path"):
+                ip = Path(str(inf["path"])).resolve()
+                if ip.suffix.lower() == ".err" and ip.is_file() and ip not in hashed_paths:
+                    bundle_files.append(("err", ip))
+                    hashed_paths.add(ip)
 
     # Collect *INCLUDE files if CalculiX .inp exists
     include_files: list[Path] = []
@@ -2648,6 +2678,7 @@ def _inspect_single_solver_bundle(
         "include_files": include_files,
         "bundle_files": bundle_files,
         "missing_ccx_roles": missing_ccx_roles,
+        "err_file_ambiguous": err_file_ambiguous or bool(ev["diagnostics"].get("err_file_ambiguous", False)),
         "journal_conflict": journal_conflict,
         "is_spoofed_json": is_spoofed_json,
         "run_completed": run_completed,
@@ -3617,6 +3648,7 @@ def extract_solver_run(
         "has_explicit_step_header": has_explicit_step_hdr,
         "cadHashSource": prov_source,
         "bundle_files": {role: {"path": str(fp), "sha256": sha256_file(fp)} for role, fp in bundle_files},
+        "errFileAmbiguous": bool(info.get("err_file_ambiguous", False)),
         "missingCcxRoles": info["missing_ccx_roles"],
         "journalConflict": bool(ev.get("diagnostics", {}).get("journal_conflict")),
         "femisQuantities": q_meta,

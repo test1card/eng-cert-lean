@@ -52,6 +52,10 @@ METRIC_SUFFIX_DIMENSIONS: list[tuple[str, str]] = sorted(
     key=lambda kv: len(kv[0]),
     reverse=True,
 )
+SEMANTIC_DIMENSION_RULES: list[tuple[str, re.Pattern[str], str]] = [
+    (str(r["id"]), re.compile(str(r["pattern"]), re.IGNORECASE), str(r["dimension"]))
+    for r in QUANTITY_CATALOG.get("semantic_dimension_rules", [])
+]
 VALID_VCRM_STAGES = {"analysis", "hardware", "release"}
 
 
@@ -115,51 +119,50 @@ _TEMP_BOUND_REQ_TYPES = {
 }
 
 
-def infer_metric_dimension(metric: str) -> str | None:
-    """Triad 1.2 §2: Infer physical dimension of a metric name from canonical prefixes and `quantity_catalog.json` suffixes."""
+def _metric_suffix_and_semantic_dims(metric: str) -> tuple[str | None, str | None]:
+    """Addendum 1.2.1 §A1: Exact shared `(suffix_dim, semantic_dim)` resolution from `quantity_catalog.json`."""
     m = metric.strip()
     if not m:
-        return None
-    base_m = m.split(":", 1)[0]
-    ml = base_m.lower()
-    if base_m in ("g_work_min_um", "g_work_min_mm", "g_work_min_m", "working_clearance", "disp_max", "displacement_max"):
-        return "length"
-    if base_m in ("temp_max", "temperature_max", "temp_min", "temperature_min"):
-        return "temperature_abs"
-    if ml.startswith("delta_temp"):
-        return "temperature_delta"
-    if ml.startswith("contact_area"):
-        return "area"
-    if ml.startswith("part_vol_") or ml.startswith("total_volume") or ml.startswith("min_solid_volume"):
-        return "volume"
-    if base_m in ("mises_max", "stress_mises_max") or ml.startswith("applied_pressure"):
-        return "pressure_stress"
-    if base_m in ("mode_1", "modal_freq_1"):
-        return "frequency"
-    if base_m in ("total_mass",):
-        return "mass"
-    if base_m in ("buckling_sf_milli", "min_signed_buckling_sf_milli", "buckling_factor_1", "gci_fine_ratio"):
-        return "dimensionless"
-    if ml.startswith("heat_flow") or ml.startswith("heat_set_abs_") or ml.startswith("heat_abs") or ml.startswith("heat_net"):
-        return "power"
-    if ml.startswith("reaction_"):
-        return "force"
-    if ml.startswith("energy_"):
-        return "energy"
+        return None, None
+    base_m = m.split(":", 1)[0].strip()
+    suffix_dim: str | None = None
     for suffix, dim in METRIC_SUFFIX_DIMENSIONS:
         if base_m.endswith(suffix):
-            return dim
-    return None
+            suffix_dim = dim
+            break
+    semantic_dim: str | None = None
+    for _rid, pat, dim in SEMANTIC_DIMENSION_RULES:
+        if pat.search(base_m):
+            semantic_dim = dim
+            break
+    return suffix_dim, semantic_dim
+
+
+def infer_metric_dimension(metric: str) -> str | None:
+    """Triad 1.2 §2 + Addendum 1.2.1 §A1: Infer physical dimension of a metric name; raises ValueError on internal suffix/semantic conflict!"""
+    suffix_dim, semantic_dim = _metric_suffix_and_semantic_dims(metric)
+    if suffix_dim is not None and semantic_dim is not None and suffix_dim != semantic_dim:
+        raise ValueError(
+            f"Conflicting internal dimensions in metric name {metric!r}: "
+            f"suffix implies {suffix_dim!r} while semantic rule implies {semantic_dim!r}"
+        )
+    return suffix_dim or semantic_dim
 
 
 def validate_metric_unit_dimension(metric: str, unit: str, *, context: str = "") -> None:
-    """Triad 1.2 §2: Fail-closed dimensional check against `quantity_catalog.v1.2`."""
+    """Triad 1.2 §2 + Addendum 1.2.1 §A1: Fail-closed dimensional check against `quantity_catalog.v1.2`."""
     u = unit.strip()
     if u not in CANONICAL_UNITS:
         raise ValueError(
             f"{context}invalid unit {unit!r}; expected one of {sorted(CANONICAL_UNITS)}"
         )
-    exp_dim = infer_metric_dimension(metric)
+    suffix_dim, semantic_dim = _metric_suffix_and_semantic_dims(metric)
+    if suffix_dim is not None and semantic_dim is not None and suffix_dim != semantic_dim:
+        raise ValueError(
+            f"{context}conflicting internal dimensions in metric name {metric!r}: "
+            f"suffix implies {suffix_dim!r} while semantic rule implies {semantic_dim!r}"
+        )
+    exp_dim = suffix_dim or semantic_dim
     got_dim = UNIT_TO_DIMENSION[u]
     if exp_dim is not None and got_dim != exp_dim:
         raise ValueError(
@@ -495,10 +498,18 @@ def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tu
         target = "buckling_sf_milli" if m == "buckling_factor_1" else m
         return target, v * scales[u]
 
-    # 9. Triad 1.2 §2 extended catalog dimensions (area, volume, energy, deltaT, time, electrical)
+    # 9. Triad 1.2 §2 + Addendum 1.2.1 §A1 extended catalog dimensions
     dim = infer_metric_dimension(m)
     if dim is not None:
         validate_metric_unit_dimension(m, u)
+        if dim == "power":
+            scales = {"uW": Fraction(1, 1000), "mW": Fraction(1), "W": Fraction(1000), "kW": Fraction(1_000_000)}
+            target = m if m.endswith("_mW") else (m.rsplit("_", 1)[0] + "_mW" if m.endswith(("_uW", "_W", "_kW")) else m + "_mW")
+            return target, v * scales[u]
+        if dim == "length":
+            scales = {"um": Fraction(1), "mm": Fraction(1000), "m": Fraction(1_000_000)}
+            target = m if m.endswith("_um") else (m.rsplit("_", 1)[0] + "_um" if m.endswith(("_mm", "_m")) else m + "_um")
+            return target, v * scales[u]
         if dim == "area":
             scales = {"mm2": Fraction(1), "m2": Fraction(1_000_000)}
             target = m[:-3] + "_mm2" if m.endswith("_m2") else (m if m.endswith("_mm2") else m + "_mm2")
@@ -520,6 +531,10 @@ def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tu
             scales = {"deltaK": Fraction(1000), "deltaC": Fraction(1000)}
             target = m if m.endswith("_mK") else (m.rsplit("_", 1)[0] + "_mK" if (m.endswith("_deltaK") or m.endswith("_deltaC")) else m + "_mK")
             return target, v * scales[u]
+        if dim == "thermal_resistance":
+            return (m if m.endswith("_K_per_W") else m + "_K_per_W"), v
+        if dim == "thermal_contact_resistance":
+            return (m if m.endswith("_m2K_per_W") else m + "_m2K_per_W"), v
         if dim == "time":
             scales = {"ms": Fraction(1), "s": Fraction(1000), "min": Fraction(60_000), "h": Fraction(3_600_000)}
             target = m[:-2] + "_ms" if m.endswith("_s") else (m if m.endswith("_ms") else m + "_ms")
@@ -536,6 +551,32 @@ def _convert_criterion_to_charter_frac(metric: str, unit: str, value: Any) -> tu
             scales = {"mOhm": Fraction(1), "Ohm": Fraction(1000), "kOhm": Fraction(1_000_000)}
             target = m[:-5] + "_mOhm" if m.endswith("_kOhm") else (m[:-4] + "_mOhm" if m.endswith("_Ohm") else (m if m.endswith("_mOhm") else m + "_mOhm"))
             return target, v * scales[u]
+        if dim == "mass":
+            scales = {"mg": Fraction(1, 1000), "g": Fraction(1), "kg": Fraction(1000)}
+            target = m if m.endswith("_g") else (m.rsplit("_", 1)[0] + "_g" if m.endswith(("_mg", "_kg")) else m + "_g")
+            return target, v * scales[u]
+        if dim == "force":
+            scales = {"mN": Fraction(1), "N": Fraction(1000), "kN": Fraction(1_000_000)}
+            target = m if m.endswith("_mN") else (m.rsplit("_", 1)[0] + "_mN" if m.endswith(("_N", "_kN")) else m + "_mN")
+            return target, v * scales[u]
+        if dim == "pressure_stress":
+            scales = {"Pa": Fraction(1, 1000), "kPa": Fraction(1), "MPa": Fraction(1000)}
+            target = m if m.endswith("_kPa") else (m.rsplit("_", 1)[0] + "_kPa" if m.endswith(("_Pa", "_MPa")) else m + "_kPa")
+            return target, v * scales[u]
+        if dim == "frequency":
+            scales = {"mHz": Fraction(1), "Hz": Fraction(1000), "kHz": Fraction(1_000_000)}
+            target = m if m.endswith("_mHz") else (m.rsplit("_", 1)[0] + "_mHz" if m.endswith(("_Hz", "_kHz")) else m + "_mHz")
+            return target, v * scales[u]
+        if dim == "temperature_abs":
+            if u == "K":
+                target = m if m.endswith("_mK") else (m.rsplit("_", 1)[0] + "_mK" if m.endswith(("_K", "_degC")) else m + "_mK")
+                return target, v * 1000
+            if u == "degC":
+                target = m if m.endswith("_mK") else (m.rsplit("_", 1)[0] + "_mK" if m.endswith(("_K", "_degC")) else m + "_mK")
+                return target, (v + Fraction(27315, 100)) * 1000
+        if dim == "dimensionless":
+            scales = {"dimensionless": Fraction(1000), "percent": Fraction(10), "permille": Fraction(1)}
+            return m, v * scales[u]
 
     raise ValueError(
         f"Unrecognized metric/unit pair ({m!r}, {u!r}); register explicit dimensional conversion before use."
@@ -1227,21 +1268,252 @@ def export_charter_to_triad_requirements(
     return out
 
 
+_VCRM_OP_TO_LEAN = {
+    "<=": "le",
+    "<": "lt",
+    ">=": "ge",
+    ">": "gt",
+    "==": "eq",
+    "within": "within",
+}
+
+
+def _normalize_vcrm_criterion_for_lean(treq: dict[str, Any]) -> dict[str, Any]:
+    """Addendum 1.2.1 §A4: Convert a validated `triad_requirement.v1` criterion into exact rational
+    `(criterionMetric, criterionOp, criterionLimitNum, criterionLimitDen, criterionTolNum, criterionTolDen)`
+    for Lean 4 kernel & Python oracle verification."""
+    crit = treq["criterion"]
+    m_raw = str(crit["metric"]).strip()
+    u_raw = str(crit["unit"]).strip()
+    op_raw = str(crit["op"])
+    lim_raw = crit["limit"]
+    try:
+        m_key, lim_frac = _convert_criterion_to_charter_frac(m_raw, u_raw, lim_raw)
+    except ValueError:
+        # Only generic dimensionless inspection metrics without a physical unit may fall back to `nonNumeric`.
+        if u_raw == "dimensionless" and m_raw not in ("buckling_sf_milli", "min_signed_buckling_sf_milli", "buckling_factor_1", "gci_fine_ratio"):
+            return {
+                "criterionMetric": m_raw,
+                "criterionOp": "nonNumeric",
+                "criterionLimitNum": 0,
+                "criterionLimitDen": 1,
+                "criterionTolNum": 0,
+                "criterionTolDen": 1,
+            }
+        raise
+    tol_frac = Fraction(0)
+    if op_raw == "within":
+        exp_abs = Fraction(0)
+        if crit.get("abs_tol") is not None:
+            _, exp_abs = _convert_tolerance_to_charter_frac(m_raw, u_raw, crit["abs_tol"])
+        exp_rel = Fraction(0)
+        if crit.get("rel_tol") is not None:
+            exp_rel = abs(lim_frac) * _to_exact_frac(crit["rel_tol"], field=f"triadRequirement[{treq['id']}].rel_tol")
+        tol_frac = max(exp_abs, exp_rel)
+    return {
+        "criterionMetric": m_key,
+        "criterionOp": _VCRM_OP_TO_LEAN[op_raw],
+        "criterionLimitNum": int(lim_frac.numerator),
+        "criterionLimitDen": int(lim_frac.denominator),
+        "criterionTolNum": int(tol_frac.numerator),
+        "criterionTolDen": int(tol_frac.denominator),
+    }
+
+
+def _req_compatible_with_vcrm_entry(req: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """1:1 Python mirror of Lean `EngCert.reqCompatibleWithVcrm`."""
+    t = req.get("type")
+    op = entry["criterionOp"]
+    m_v = entry["mode"]
+    met_v = entry["criterionMetric"]
+    if t in ("runUpperBound", "runLowerBound", "runParity", "intervalUpperBound", "intervalLowerBound", "artifactBound"):
+        return op != "nonNumeric" and str(req.get("mode") or "") == m_v and str(req.get("metric") or "") == met_v
+    if t in ("cadUpperBound", "cadLowerBound"):
+        return op != "nonNumeric" and str(req.get("metric") or "") == met_v
+    if t == "workingClearance":
+        return op != "nonNumeric" and str(req.get("mode") or "") == m_v and met_v == "g_work_min_um"
+    if t == "gciConverged":
+        return op != "nonNumeric" and str(req.get("mode") or "") == m_v and met_v == "gci_fine_ratio"
+    if t == "rkdPackage":
+        return op == "nonNumeric" and str(req.get("mode") or "") == m_v and entry.get("ownerTool") == "mechdfx"
+    if t == "externalCheckPassed":
+        scope = str(req.get("expectedScope") or "")
+        owner = str(req.get("expectedOwner") or "")
+        return (
+            op == "nonNumeric"
+            and owner == entry.get("ownerTool")
+            and (str(req.get("mode") or "") == m_v or scope in ("ssot_bom", "dfm_inspection", "tolerance_bearing"))
+        )
+    return False
+
+
+def _req_implies_lower_for_vcrm(req: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """1:1 Python mirror of Lean `EngCert.reqImpliesLowerForVcrm`."""
+    if not _req_compatible_with_vcrm_entry(req, entry):
+        return False
+    l_den = int(entry["criterionLimitDen"])
+    t_den = int(entry["criterionTolDen"])
+    if l_den <= 0 or t_den <= 0:
+        return False
+    l_num = int(entry["criterionLimitNum"])
+    t_num = int(entry["criterionTolNum"])
+    op = entry["criterionOp"]
+    tol_scaled = (t_num * l_den) if op == "within" else 0
+    low_num = l_num * t_den - tol_scaled
+    low_den = l_den * t_den
+    t = req.get("type")
+    if t in ("runLowerBound", "cadLowerBound", "intervalLowerBound", "workingClearance"):
+        val_key = "minVal" if t in ("runLowerBound", "cadLowerBound") else ("limit" if t == "intervalLowerBound" else "gReqUm")
+        raw_v = req.get(val_key)
+        if not isinstance(raw_v, int) or isinstance(raw_v, bool):
+            return False
+        if op == "gt":
+            return raw_v * l_den > l_num
+        if op in ("ge", "eq", "within"):
+            return raw_v * low_den >= low_num
+        return False
+    if t == "artifactBound":
+        lo, hi = req.get("minVal"), req.get("maxVal")
+        if not isinstance(lo, int) or isinstance(lo, bool) or not isinstance(hi, int) or isinstance(hi, bool) or lo > hi:
+            return False
+        if op == "gt":
+            return lo * l_den > l_num
+        if op in ("ge", "eq", "within"):
+            return lo * low_den >= low_num
+        return False
+    if t == "runParity":
+        target = req.get("target")
+        abs_tol = req.get("absTol", 0)
+        rel_tol = req.get("relTolPermille", 0)
+        if any(not isinstance(x, int) or isinstance(x, bool) for x in (target, abs_tol, rel_tol)) or abs_tol < 0 or rel_tol < 0:
+            return False
+        w_num = max(abs_tol * 1000, abs(target) * rel_tol)
+        r_low = target * 1000 - w_num
+        if op == "gt":
+            return r_low * l_den > l_num * 1000
+        if op in ("ge", "eq", "within"):
+            return r_low * low_den >= low_num * 1000
+        return False
+    return False
+
+
+def _req_implies_upper_for_vcrm(req: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """1:1 Python mirror of Lean `EngCert.reqImpliesUpperForVcrm`."""
+    if not _req_compatible_with_vcrm_entry(req, entry):
+        return False
+    l_den = int(entry["criterionLimitDen"])
+    t_den = int(entry["criterionTolDen"])
+    if l_den <= 0 or t_den <= 0:
+        return False
+    l_num = int(entry["criterionLimitNum"])
+    t_num = int(entry["criterionTolNum"])
+    op = entry["criterionOp"]
+    tol_scaled = (t_num * l_den) if op == "within" else 0
+    hi_num = l_num * t_den + tol_scaled
+    hi_den = l_den * t_den
+    t = req.get("type")
+    if t in ("runUpperBound", "cadUpperBound", "intervalUpperBound"):
+        val_key = "maxVal" if t in ("runUpperBound", "cadUpperBound") else "limit"
+        raw_v = req.get(val_key)
+        if not isinstance(raw_v, int) or isinstance(raw_v, bool):
+            return False
+        if op == "lt":
+            return raw_v * l_den < l_num
+        if op in ("le", "eq", "within"):
+            return raw_v * hi_den <= hi_num
+        return False
+    if t == "gciConverged":
+        mg = req.get("maxGciPermille")
+        if not isinstance(mg, int) or isinstance(mg, bool) or mg < 0:
+            return False
+        if op == "lt":
+            return mg * l_den < l_num
+        if op == "le":
+            return mg * l_den <= l_num
+        return False
+    if t == "artifactBound":
+        lo, hi = req.get("minVal"), req.get("maxVal")
+        if not isinstance(lo, int) or isinstance(lo, bool) or not isinstance(hi, int) or isinstance(hi, bool) or lo > hi:
+            return False
+        if op == "lt":
+            return hi * l_den < l_num
+        if op in ("le", "eq", "within"):
+            return hi * hi_den <= hi_num
+        return False
+    if t == "runParity":
+        target = req.get("target")
+        abs_tol = req.get("absTol", 0)
+        rel_tol = req.get("relTolPermille", 0)
+        if any(not isinstance(x, int) or isinstance(x, bool) for x in (target, abs_tol, rel_tol)) or abs_tol < 0 or rel_tol < 0:
+            return False
+        w_num = max(abs_tol * 1000, abs(target) * rel_tol)
+        r_hi = target * 1000 + w_num
+        if op == "lt":
+            return r_hi * l_den < l_num * 1000
+        if op in ("le", "eq", "within"):
+            return r_hi * hi_den <= hi_num * 1000
+        return False
+    return False
+
+
+def _req_semantically_implies_vcrm(req: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """1:1 Python mirror of Lean `EngCert.reqSemanticallyImpliesVcrm`."""
+    if not _req_compatible_with_vcrm_entry(req, entry):
+        return False
+    op = entry["criterionOp"]
+    if op == "nonNumeric":
+        return True
+    if op in ("le", "lt"):
+        return _req_implies_upper_for_vcrm(req, entry)
+    if op in ("ge", "gt"):
+        return _req_implies_lower_for_vcrm(req, entry)
+    if op in ("eq", "within"):
+        return _req_implies_lower_for_vcrm(req, entry) and _req_implies_upper_for_vcrm(req, entry)
+    return False
+
+
+def vcrm_entry_semantically_covered(
+    charter_reqs: list[dict[str, Any]],
+    vcrm_bindings: list[tuple[str, list[str]]],
+    entry: dict[str, Any],
+) -> bool:
+    """Addendum 1.2.1 §A4: 1:1 Python mirror of Lean `EngCert.vcrmCoveredSemantically`."""
+    tid = entry["reqId"]
+    bind_map = {rid: set(cids) for rid, cids in vcrm_bindings}
+    bound = [
+        r for r in charter_reqs
+        if isinstance(r, dict)
+        and (
+            str(r.get("reqId") or "") == tid
+            or tid in bind_map.get(str(r.get("reqId") or ""), set())
+        )
+    ]
+    if not bound:
+        return False
+    if not all(_req_compatible_with_vcrm_entry(r, entry) for r in bound):
+        return False
+    if any(_req_semantically_implies_vcrm(r, entry) for r in bound):
+        return True
+    if entry["criterionOp"] in ("eq", "within"):
+        return (
+            any(_req_implies_lower_for_vcrm(r, entry) for r in bound)
+            and any(_req_implies_upper_for_vcrm(r, entry) for r in bound)
+        )
+    return False
+
+
 def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
-    """Triad 1.2 §1: Build Lean-ready `vcrmEntries`, `vcrmBindings`, and explicit coverage metadata."""
+    """Triad 1.2 §1 + Addendum 1.2.1 §A4: Build Lean-ready `vcrmEntries`, `vcrmBindings`, and semantic coverage metadata."""
     raw_treqs = list(charter.get("triadRequirements") or [])
     raw_creqs = list(charter.get("requirements") or [])
     validated_treqs = [validate_triad_requirement(raw, idx=i) for i, raw in enumerate(raw_treqs)]
     failed_exp_ids = set(collect_failed_experimental_reqs(charter))
 
     vcrm_bindings: list[tuple[str, list[str]]] = []
-    covered_ids: set[str] = set()
     for idx, req in enumerate(raw_creqs):
         if not isinstance(req, dict):
             continue
         rid = str(req.get("reqId") or "").strip()
-        if rid:
-            covered_ids.add(rid)
         raw_covers = req.get("coversVcrmIds")
         if raw_covers is not None:
             if not isinstance(raw_covers, list):
@@ -1254,7 +1526,6 @@ def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
                     )
                 if cid not in cleaned:
                     cleaned.append(cid)
-                covered_ids.add(cid)
             if cleaned and rid:
                 vcrm_bindings.append((rid, cleaned))
 
@@ -1271,17 +1542,19 @@ def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
         excl_reason = str(treq.get("exclusion_reason") or "")
         imp_failed = treq["analysis_status"] in ("FAIL", "REFUTED")
         exp_failed = (tid in failed_exp_ids) or (treq["experimental_status"] in FAILED_EXPERIMENTAL_STATUSES)
-        vcrm_entries.append(
-            {
-                "reqId": tid,
-                "mode": treq["mode"],
-                "stage": stage,
-                "excluded": excluded,
-                "exclusionReason": excl_reason,
-                "importedAnalysisFailed": imp_failed,
-                "experimentalFailed": exp_failed,
-            }
-        )
+        crit_norm = _normalize_vcrm_criterion_for_lean(treq)
+        entry_obj = {
+            "reqId": tid,
+            "mode": treq["mode"],
+            "stage": stage,
+            "excluded": excluded,
+            "exclusionReason": excl_reason,
+            "importedAnalysisFailed": imp_failed,
+            "experimentalFailed": exp_failed,
+            "ownerTool": treq["owner_tool"],
+            **crit_norm,
+        }
+        vcrm_entries.append(entry_obj)
         if excluded:
             excluded_ids.append(tid)
             excluded_reqs.append(
@@ -1294,7 +1567,7 @@ def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
             )
             if not excl_reason.strip():
                 excluded_blank_reason_ids.append(tid)
-        elif tid not in covered_ids:
+        elif not vcrm_entry_semantically_covered(raw_creqs, vcrm_bindings, entry_obj):
             uncovered_ids.append(tid)
 
     coverage_complete = (len(uncovered_ids) == 0) and (len(excluded_blank_reason_ids) == 0)

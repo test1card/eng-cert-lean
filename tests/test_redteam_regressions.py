@@ -5399,6 +5399,7 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
     treq_parent = dict(
         treq_unbound_pass,
         id="VCRM-PARENT-01",
+        criterion={"metric": "max_disp_um", "op": "<=", "limit": 4000.0, "unit": "um"},
         analysis_status="PENDING",
         experimental_status="PENDING_HARDWARE",
         verification_method="analysis+test",
@@ -5419,7 +5420,7 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
     )
     ch_cov = copy.deepcopy(beam_ch)
     ch_cov["triadRequirements"] = [treq_parent, treq_excl_ok]
-    ch_cov["requirements"][1]["coversVcrmIds"] = ["VCRM-PARENT-01"]
+    ch_cov["requirements"][3]["coversVcrmIds"] = ["VCRM-PARENT-01"]
     ch_cov_p = vcrm_dir / "charter_covered.json"
     ev_cov_p = vcrm_dir / "ev_covered.json"
     ch_cov_p.write_text(json.dumps(ch_cov, indent=2), encoding="utf-8")
@@ -5495,6 +5496,8 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
     assert rep_nm["outcome"] == "REFUTED" and rep_nm["kernel_verified"] is True
     obs_joined = "\n".join(rep_nm["open_obligations"])
     assert "[RKD/MISSING_PART_MASS]" in obs_joined, obs_joined
+    assert "full mass rollup incomplete" in obs_joined, obs_joined
+    assert "BOM total mass 0ug vs declared" not in obs_joined, obs_joined
     assert "BOM <-> Drawing callouts mismatch" in obs_joined, obs_joined
     assert check_package_outcome(ch_rkd, ev_rkd_base)[0] == "REFUTED"
 
@@ -5513,7 +5516,12 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
     rep_ar = verify_package(ch_rkd, ev_ar_ok)
     assert rep_ar["outcome"] == "PROVED" and rep_ar["verdict"] == "GO", rep_ar
 
-    mechdfx_ssot = Path(os.environ.get("MECHDFX_SCRIPTS_DIR", "/home/vladimir/projects/mechdfx-skill/scripts")) / "ssot_bom_check.py"
+    # E2: Resolve sibling tool paths strictly from env vars or relative sibling checkout (ZERO hardcoded user paths!)
+    mechdfx_env = os.environ.get("MECHDFX_SCRIPTS_DIR")
+    mechdfx_dir = Path(mechdfx_env) if mechdfx_env else (ROOT.parent / "mechdfx-skill" / "scripts")
+    mechdfx_ssot = mechdfx_dir / "ssot_bom_check.py"
+    if os.environ.get("TRIAD_INTEGRATION_CI") == "1":
+        assert mechdfx_ssot.is_file(), f"Missing MechDfX scripts in integration CI: {mechdfx_ssot}"
     if mechdfx_ssot.is_file():
         m_proc = subprocess.run(
             [sys.executable, str(mechdfx_ssot), "--input", str(ar_ok_p), "--initial-release", "--json"],
@@ -5525,7 +5533,11 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
     # --- 3. P0 #3: Quantity Catalog v1.2, part_vol_mm3:<part>, zero cryo bias, local_observation & file.err ---
     cat = json.loads(QUANTITY_CATALOG_PATH.read_text(encoding="utf-8"))
     assert cat["schema"] == "triad.quantity_catalog.v1.2"
-    femis_cat = Path(os.environ.get("FEMIS_SCRIPTS_DIR", "/home/vladimir/projects/femis-skill/repo/scripts")) / "quantity_catalog.json"
+    femis_env = os.environ.get("FEMIS_SCRIPTS_DIR")
+    femis_dir = Path(femis_env) if femis_env else (ROOT.parent / "femis-skill" / "repo" / "scripts")
+    femis_cat = femis_dir / "quantity_catalog.json"
+    if os.environ.get("TRIAD_INTEGRATION_CI") == "1":
+        assert femis_cat.is_file(), f"Missing FEMis quantity_catalog.json in integration CI: {femis_cat}"
     if femis_cat.is_file():
         assert QUANTITY_CATALOG_PATH.read_bytes() == femis_cat.read_bytes()
 
@@ -5533,7 +5545,7 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
         validate_triad_requirement(dict(treq_unbound_pass, criterion={"metric": "contact_area_mm2", "op": ">=", "limit": 50.0, "unit": "mm"}))
     ok_area = validate_triad_requirement(dict(treq_unbound_pass, criterion={"metric": "contact_area_mm2", "op": ">=", "limit": 50.0, "unit": "mm2"}))
     assert ok_area["criterion"]["unit"] == "mm2"
-    ok_dt = validate_triad_requirement(dict(treq_unbound_pass, criterion={"metric": "delta_temp_deltaK", "op": "<=", "limit": 5.0, "unit": "deltaK"}))
+    ok_dt = validate_triad_requirement(dict(treq_unbound_pass, criterion={"metric": "temp_rise_deltaK", "op": "<=", "limit": 5.0, "unit": "deltaK"}))
     assert ok_dt["criterion"]["unit"] == "deltaK"
 
     # Auto-population of `part_vol_mm3:<part>` in `cadLowerBound` / `cadUpperBound` on live STEP!
@@ -5589,6 +5601,7 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
         "*GET Q_PLUG_FSUM FROM FSUM ITEM=ITEM HEAT VALUE= -17.000\n"
         "NUMBER OF WARNING MESSAGES ENCOUNTERED= 0\n"
         "NUMBER OF ERROR MESSAGES ENCOUNTERED= 0\n"
+        "RUN COMPLETED\n"
         "***** ROUTINE COMPLETED ***** CP = 1.0\n",
         encoding="utf-8",
     )
@@ -5645,3 +5658,259 @@ def test_rt44_triad12_vcrm_catalog_nullmass_cryo_init_ratvec(tmp_path: Path):
     assert dec["standards_corpus"]["exists"] is True and dec["standards_corpus"]["file_count"] == 1
     sr = json.loads(Path(init_sum["scan_report_path"]).read_text(encoding="utf-8"))
     assert sr["bom_csv_candidates"][0]["drawing_callouts_copied"] is False
+
+
+def test_rt45_astra_triad12_signoff_e1_e2_x1_f2_p1(tmp_path: Path):
+    """RT45 (Addendum 1.2.1): Direct regressions for ALL Astra Triad 1.2 signoff findings (E1, X1, F2, P1 #2)."""
+    from bridge.python_gate import check_package_outcome
+    from engcert.fem_extractor import extract_solver_run
+    from engcert.pipeline import audit_project, verify_package
+    from engcert.requirements import validate_metric_unit_dimension, validate_triad_requirement
+    from engcert.rkd_extractor import extract_rkd_package
+    from engcert.step_extractor import sha256_file
+
+    # --- E1 (§A4): Semantic binding for coversVcrmIds (exact Astra bind.py reproducer!) ---
+    beam_dir = ROOT / "cases" / "cantilever_beam"
+    beam_ch = json.loads((beam_dir / "charter.json").read_text(encoding="utf-8"))
+    beam_mf_path = beam_dir / "manifest_ok.json"
+
+    for tag, idx, limit_um, want_out, want_cov in (
+        ("wrong_mode", 1, 1.0, "REFUTED", "INCOMPLETE"),   # R0b_modal_units on modal_free CANNOT cover static_500N disp <= 1!
+        ("weak", 3, 1.0, "REFUTED", "INCOMPLETE"),          # max_disp_um <= 4000 CANNOT cover max_disp_um <= 1!
+        ("matched", 3, 4000.0, "PROVED", "COMPLETE"),       # max_disp_um <= 4000 implies <= 4000 -> PROVED!
+    ):
+        ch_t = copy.deepcopy(beam_ch)
+        ch_t["triadRequirements"] = [{
+            "schema": "triad_requirement.v1",
+            "id": "EXTRA",
+            "statement": "Beam tip displacement limit",
+            "source_ref": "TZ",
+            "mode": "static_500N",
+            "target_object": "Beam",
+            "verification_method": "analysis",
+            "owner_tool": "femis",
+            "criterion": {"metric": "max_disp_um", "op": "<=", "limit": limit_um, "unit": "um"},
+            "depends_on": [],
+            "analysis_status": "PENDING",
+            "experimental_status": "NOT_REQUIRED",
+        }]
+        ch_t["requirements"][idx]["coversVcrmIds"] = ["EXTRA"]
+        ch_p = tmp_path / f"e1_{tag}.json"
+        ev_p = tmp_path / f"e1_{tag}_ev.json"
+        ch_p.write_text(json.dumps(ch_t, indent=2), encoding="utf-8")
+        rep_a = audit_project(ch_p, beam_mf_path, out_evidence=ev_p)
+        assert rep_a["outcome"] == want_out and rep_a["kernel_verified"] is True, (tag, rep_a)
+        assert rep_a["coverage_status"] == want_cov, (tag, rep_a)
+        if want_cov == "INCOMPLETE":
+            assert rep_a["uncovered_vcrm_ids"] == ["EXTRA"], (tag, rep_a)
+        ev_obj = json.loads(ev_p.read_text(encoding="utf-8"))["evidence"]
+        rep_v = verify_package(ch_t, ev_obj)
+        assert rep_v["outcome"] == want_out and rep_v["kernel_verified"] is True, (tag, rep_v)
+        assert check_package_outcome(ch_t, ev_obj)[0] == want_out, tag
+
+    # E1 1-to-many genuine two-sided conjunction for `within`: [>= 3500, <= 4000] implies 3750 ± 250!
+    ch_2s = copy.deepcopy(beam_ch)
+    ch_2s["triadRequirements"] = [{
+        "schema": "triad_requirement.v1",
+        "id": "EXTRA_BAND",
+        "statement": "Tip displacement inside 3750 +/- 250 um",
+        "source_ref": "TZ",
+        "mode": "static_500N",
+        "target_object": "Beam",
+        "verification_method": "analysis",
+        "owner_tool": "femis",
+        "criterion": {"metric": "max_disp_um", "op": "within", "limit": 3750.0, "abs_tol": 250.0, "unit": "um"},
+        "depends_on": [],
+        "analysis_status": "PENDING",
+        "experimental_status": "NOT_REQUIRED",
+    }]
+    ch_2s["requirements"][3]["coversVcrmIds"] = ["EXTRA_BAND"]  # <= 4000
+    ch_2s["requirements"].append({
+        "reqId": "R2b_disp_lower",
+        "type": "runLowerBound",
+        "mode": "static_500N",
+        "runId": "beam_static_fine",
+        "metric": "max_disp_um",
+        "minVal": 3500,
+        "coversVcrmIds": ["EXTRA_BAND"],
+    })
+    rep_2s_ok = verify_package(ch_2s, ev_obj)
+    assert rep_2s_ok["outcome"] == "PROVED" and rep_2s_ok["coverage_status"] == "COMPLETE", rep_2s_ok
+    assert check_package_outcome(ch_2s, ev_obj)[0] == "PROVED"
+
+    # Weakening lower child to 3400 breaks implication of [3500, 4000] -> REFUTED!
+    ch_2s_weak = copy.deepcopy(ch_2s)
+    ch_2s_weak["requirements"][-1]["minVal"] = 3400
+    rep_2s_weak = verify_package(ch_2s_weak, ev_obj)
+    assert rep_2s_weak["outcome"] == "REFUTED" and rep_2s_weak["coverage_status"] == "INCOMPLETE", rep_2s_weak
+    assert check_package_outcome(ch_2s_weak, ev_obj)[0] == "REFUTED"
+
+    # --- X1 (§A1): Unified semantic_dimension_rules positive & negative matrix ---
+    base_tr = {
+        "schema": "triad_requirement.v1",
+        "id": "X1_TEST",
+        "statement": "Dimensional test",
+        "source_ref": "TZ",
+        "mode": "m1",
+        "target_object": "Obj",
+        "verification_method": "analysis",
+        "owner_tool": "femis",
+        "depends_on": [],
+        "analysis_status": "PENDING",
+        "experimental_status": "NOT_REQUIRED",
+    }
+    for bad_metric, bad_unit in (
+        ("heat_load", "J"),
+        ("energy_total", "W"),
+        ("contact_area_mm", "mm"),
+        ("contact_area_mm", "mm2"),
+        ("contact_area_mm2", "mm"),
+        ("temp_max_K", "deltaK"),
+        ("temp_rise_deltaK", "K"),
+        ("thermal_resistance", "m2*K/W"),
+        ("thermal_contact_resistance", "K/W"),
+    ):
+        with pytest.raises(ValueError):
+            validate_metric_unit_dimension(bad_metric, bad_unit)
+        with pytest.raises(ValueError):
+            validate_triad_requirement(dict(base_tr, criterion={"metric": bad_metric, "op": "<=", "limit": 10.0, "unit": bad_unit}))
+
+    for ok_metric, ok_unit in (
+        ("heat_load", "W"),
+        ("energy_total", "J"),
+        ("contact_area_mm2", "mm2"),
+        ("temp_max_K", "K"),
+        ("temp_rise_deltaK", "deltaK"),
+        ("thermal_resistance", "K/W"),
+        ("thermal_contact_resistance", "m2*K/W"),
+    ):
+        validate_metric_unit_dimension(ok_metric, ok_unit)
+        assert validate_triad_requirement(dict(base_tr, criterion={"metric": ok_metric, "op": "<=", "limit": 10.0, "unit": ok_unit}))["criterion"]["unit"] == ok_unit
+
+    # --- F2 (§A2): Shared folder with 2 .out + 1 file.err MUST NOT read foreign file.err! ---
+    fake_step = tmp_path / "f2.step"
+    fake_step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    step_sha = sha256_file(fake_step)
+    mapdl_body = (
+        "ANSYS RELEASE 2026 R1\n"
+        "ANTYPE,STATIC\n"
+        "THERMAL ANALYSIS\n"
+        "LOAD STEP= 1 SUBSTEP= 1 TIME= 1.0\n"
+        "*GET Q_PLUG_FSUM FROM FSUM ITEM=ITEM HEAT VALUE= -17.000\n"
+        "NUMBER OF WARNING MESSAGES ENCOUNTERED= 0\n"
+        "NUMBER OF ERROR MESSAGES ENCOUNTERED= 0\n"
+        "RUN COMPLETED\n"
+        "***** ROUTINE COMPLETED ***** CP = 1.0\n"
+    )
+    sh_f2 = tmp_path / "f2_shared"
+    sh_f2.mkdir()
+    out_a = sh_f2 / "run_a.out"
+    out_a.write_text(mapdl_body, encoding="utf-8")
+    (sh_f2 / "run_b.out").write_text("ANSYS RELEASE 2026 R1\n", encoding="utf-8")
+    (sh_f2 / "file.err").write_text("*** ERROR *** CP = 1.0\nforeign job error\n", encoding="utf-8")
+    pr_f2 = sh_f2 / "prov.json"
+    pr_f2.write_text(json.dumps({"solver_sha256": sha256_file(out_a), "step_sha256": step_sha}), encoding="utf-8")
+    rec_sh, prov_sh = extract_solver_run(
+        {"runId": "f2_sh", "mode": "thermal", "unitSystem": "SI_m_kg_s", "path": str(out_a), "provenanceManifestPath": str(pr_f2)},
+        base_dir=sh_f2,
+    )
+    assert prov_sh["errFileAmbiguous"] is True
+    assert "err" not in prov_sh["bundle_files"]
+    assert rec_sh["solverErrors"] == 0 and rec_sh["runCompleted"] is True, rec_sh
+
+    # Isolated dir (1 .out + 1 file.err) MUST read AND hash file.err!
+    iso_f2 = tmp_path / "f2_isolated"
+    iso_f2.mkdir()
+    out_iso = iso_f2 / "run_a.out"
+    out_iso.write_text(mapdl_body, encoding="utf-8")
+    (iso_f2 / "file.err").write_text("*** ERROR *** CP = 1.0\nisolated job error\n", encoding="utf-8")
+    pr_iso = iso_f2 / "prov.json"
+    pr_iso.write_text(json.dumps({"solver_sha256": sha256_file(out_iso), "step_sha256": step_sha}), encoding="utf-8")
+    rec_iso, prov_iso = extract_solver_run(
+        {"runId": "f2_iso", "mode": "thermal", "unitSystem": "SI_m_kg_s", "path": str(out_iso), "provenanceManifestPath": str(pr_iso)},
+        base_dir=iso_f2,
+    )
+    assert prov_iso["errFileAmbiguous"] is False
+    assert "err" in prov_iso["bundle_files"] and prov_iso["bundle_files"]["err"]["path"].endswith("file.err")
+    assert rec_iso["solverErrors"] > 0 and rec_iso["runCompleted"] is False, rec_iso
+
+    # --- P1 #2 + §A3: Partial mass reporting + quantitative consumable null mass + numeric AR allowance ---
+    rkd_d = tmp_path / "p1_rkd"
+    rkd_d.mkdir()
+    shutil.copy(fake_step, rkd_d / "asm.step")
+    ch_rkd = {
+        "projectName": "P1_RKD",
+        "geometryPolicy": {"volTolMm3": 0.001, "contactTolMm": 0.2},
+        "requiredModes": [{"name": "rkd", "kind": "rkd"}],
+        "allowedDetachedParts": [],
+        "allowedCollisions": [],
+        "requirements": [{
+            "reqId": "R_RKD",
+            "type": "rkdPackage",
+            "mode": "rkd",
+            "packageId": "p1",
+            "rkdCharter": {"massRollupTolPermille": 5, "requireMaterialOnDraws": True, "requireE4Schematic": False, "allowedStandards": []},
+        }],
+    }
+    ev_rkd = {
+        "revision": "Rev 1",
+        "cad": {"cadHash": step_sha, "volTolMilliMm3": 1, "contactTolUm": 200, "totalSolids": 1, "invalidSolids": 0, "booleanErrors": 0, "reportedCollisionCount": 0, "collisions": [], "detachedParts": [], "totalVolumeMm3": 1000, "measurements": []},
+        "runs": [], "gci": [], "rkdPackages": [], "artifacts": [], "externalChecks": [], "workingClearances": [],
+    }
+    # 1. Quantitative consumable with mass_each_kg=None -> MISSING_PART_MASS, partial mass reported cleanly (no fake exact 0-mismatch!)
+    q_null_pkg = {
+        "document_header": {"designation": "ASM-P1", "revision": "Rev 1"},
+        "declared_total_mass_kg": 1.0,
+        "source_artifacts": {"cad_step": {"path": "asm.step", "sha256": step_sha}},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1.0, "material": "SS304L"}],
+        "bom_items": [
+            {"balloon": "1", "part_number": "P1", "qty": 1, "mass_each_kg": 1.0, "material": "SS304L", "cad_status": "modeled"},
+            {"balloon": "2", "part_number": "Q1", "qty": 1, "mass_each_kg": None, "material": "Tape", "cad_status": "consumable"},
+        ],
+        "drawing_callouts": [
+            {"balloon": "1", "part_number": "P1", "qty": 1, "material": "SS304L"},
+            {"balloon": "2", "part_number": "Q1", "qty": 1, "material": "Tape"},
+        ],
+        "schematic_designators": [],
+        "bom_designators": [],
+    }
+    p_qn = rkd_d / "q_null.json"
+    p_qn.write_text(json.dumps(q_null_pkg), encoding="utf-8")
+    rec_qn, prov_qn = extract_rkd_package({"packageId": "p1", "ssotPackagePath": str(p_qn)}, base_dir=rkd_d)
+    assert rec_qn["missingMassItems"] == ["bom_items:Q1"]
+    assert prov_qn["mass_rollup_complete"] is False and prov_qn["known_partial_bom_mass_mg"] == 1_000_000
+    ev1 = copy.deepcopy(ev_rkd)
+    ev1["rkdPackages"] = [rec_qn]
+    rep_qn = verify_package(ch_rkd, ev1)
+    assert rep_qn["outcome"] == "REFUTED" and check_package_outcome(ch_rkd, ev1)[0] == "REFUTED"
+    obs_qn = "\n".join(rep_qn["open_obligations"])
+    assert "[RKD/MISSING_PART_MASS]" in obs_qn and "known_partial_bom_mass_ug=1000000000" in obs_qn
+    assert "BOM total mass" not in obs_qn
+
+    # 2. One-sided proved lower bound breach when partial known mass ALREADY exceeds declared!
+    q_over_pkg = copy.deepcopy(q_null_pkg)
+    q_over_pkg["declared_total_mass_kg"] = 0.5
+    p_qo = rkd_d / "q_over.json"
+    p_qo.write_text(json.dumps(q_over_pkg), encoding="utf-8")
+    rec_qo, _ = extract_rkd_package({"packageId": "p1", "ssotPackagePath": str(p_qo)}, base_dir=rkd_d)
+    ev2 = copy.deepcopy(ev_rkd)
+    ev2["rkdPackages"] = [rec_qo]
+    rep_qo = verify_package(ch_rkd, ev2)
+    obs_qo = "\n".join(rep_qo["open_obligations"])
+    assert "[RKD/MISSING_PART_MASS]" in obs_qo and "already exceeds declared" in obs_qo, obs_qo
+
+    # 3. Numeric AR allowance (2*1.0 + 0.1 = 2.1 kg) counted ONCE -> PROVED!
+    ar_num_pkg = copy.deepcopy(q_null_pkg)
+    ar_num_pkg["declared_total_mass_kg"] = 2.1
+    ar_num_pkg["cad_parts"][0]["qty"] = 2
+    ar_num_pkg["bom_items"][0]["qty"] = 2
+    ar_num_pkg["bom_items"][1] = {"balloon": "2", "part_number": "G1", "qty": "AR", "uom": "g", "mass_each_kg": 0.1, "material": "Grease", "cad_status": "consumable"}
+    ar_num_pkg["drawing_callouts"][0]["qty"] = 2
+    ar_num_pkg["drawing_callouts"][1] = {"balloon": "2", "part_number": "G1", "qty": "AR", "material": "Grease"}
+    p_an = rkd_d / "ar_num.json"
+    p_an.write_text(json.dumps(ar_num_pkg), encoding="utf-8")
+    rec_an, _ = extract_rkd_package({"packageId": "p1", "ssotPackagePath": str(p_an)}, base_dir=rkd_d)
+    ev3 = copy.deepcopy(ev_rkd)
+    ev3["rkdPackages"] = [rec_an]
+    rep_an = verify_package(ch_rkd, ev3)
+    assert rep_an["outcome"] == "PROVED" and rep_an["verdict"] == "GO" and check_package_outcome(ch_rkd, ev3)[0] == "PROVED"

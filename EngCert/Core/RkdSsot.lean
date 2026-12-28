@@ -427,9 +427,22 @@ def diagnoseRkd (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : L
   let e11 := if isStrictlySorted schDesigs then [] else [s!"[RKD/{pkg.packageId}] Schematic designators not strictly sorted / contain duplicates"]
   let e12 := if desigsAligned pkg.schematicDesigs pkg.bomDesigs then [] else [s!"[RKD/{pkg.packageId}] Schematic <-> BOM designators mismatch"]
   let e13 := if allDesigsInBom bomPns pkg.schematicDesigs then [] else [s!"[RKD/{pkg.packageId}] Schematic designator references part absent from BOM"]
-  let e14 := if relWithinBool (bomTotalMassMicroG pkg.bomItems) (pkg.declaredTotalMassMg * 1000) rc.massRollupTolPermille then []
+  let e14 :=
+    if !pkg.missingMassItems.isEmpty then
+      -- P1 #2 / Addendum 1.2.1 §A3: When mass items are unknown, do NOT report a deceptive exact
+      -- `0ug != declared` mismatch; only flag a proved one-sided lower-bound breach if declared mass is known!
+      if pkg.missingMassItems.contains "declared_total_mass_kg" then []
+      else
+        let partialUg := bomTotalMassMicroG pkg.bomItems
+        let declUg := pkg.declaredTotalMassMg * 1000
+        if partialUg > declUg && !relWithinBool partialUg declUg rc.massRollupTolPermille then
+          [s!"[RKD/{pkg.packageId}] Known partial BOM mass lower bound {partialUg}ug already exceeds declared {declUg}ug (> {rc.massRollupTolPermille}‰)"]
+        else []
+    else if relWithinBool (bomTotalMassMicroG pkg.bomItems) (pkg.declaredTotalMassMg * 1000) rc.massRollupTolPermille then []
     else [s!"[RKD/{pkg.packageId}] BOM total mass {bomTotalMassMicroG pkg.bomItems}ug vs declared {pkg.declaredTotalMassMg * 1000}ug exceeds {rc.massRollupTolPermille}‰"]
-  let e15 := if relWithinBool (bomModeledMassMicroG pkg.bomItems) (cadTotalMassMg pkg.cadParts * 1000) rc.massRollupTolPermille then []
+  let e15 :=
+    if !pkg.missingMassItems.isEmpty then []
+    else if relWithinBool (bomModeledMassMicroG pkg.bomItems) (cadTotalMassMg pkg.cadParts * 1000) rc.massRollupTolPermille then []
     else [s!"[RKD/{pkg.packageId}] Modeled BOM mass {bomModeledMassMicroG pkg.bomItems}ug vs CAD mass {cadTotalMassMg pkg.cadParts * 1000}ug exceeds {rc.massRollupTolPermille}‰"]
   let e16 := if standardsAllowed rc.requireStandardsChecked rc.allowedStandards pkg.citedStandards then []
     else [s!"[RKD/{pkg.packageId}] Standards check failed (missing whitelist/citations or standard outside Charter.allowedStandards)"]
@@ -437,7 +450,7 @@ def diagnoseRkd (rc : RkdCharter) (cadStepHash : String) (pkg : RkdEvidence) : L
     if bomRowQtyValid b then none
     else some s!"[RKD/{pkg.packageId}] Invalid qty/qtyKind for part '{b.partNumber}' (status={repr b.cadStatus}, qtyKind={repr b.qtyKind}, qty={b.qty}, arJustification='{b.arJustification}')"
   let e18 := if pkg.missingMassItems.isEmpty then []
-    else [s!"[RKD/MISSING_PART_MASS] {pkg.packageId}: missing mass_each_kg/declared_total_mass_kg for {pkg.missingMassItems}"]
+    else [s!"[RKD/MISSING_PART_MASS] {pkg.packageId}: missing mass_each_kg/declared_total_mass_kg for {pkg.missingMassItems} (known_partial_bom_mass_ug={bomTotalMassMicroG pkg.bomItems}; full mass rollup incomplete)"]
   e1 ++ e2 ++ e3 ++ e4 ++ e5 ++ e6 ++ e7 ++ e8 ++ e9 ++ e10 ++ e11 ++ e12 ++ e13 ++ e14 ++ e15 ++ e16 ++ e17 ++ e18
 
 /-! ### Universal RKD meta-theorems (proved once for ALL possible RKD packages) -/
