@@ -55,18 +55,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout sibling FEMis repo for live Triad 1.1 E2E
+      - name: Checkout sibling FEMis repo for live Triad 1.2 E2E
         uses: actions/checkout@v4
         with:
           repository: test1card/femis-skill
-          ref: v1.5.0
+          ref: v1.6.0
           path: _deps/femis-skill
 
-      - name: Checkout sibling MechDfX repo for live Triad 1.1 E2E
+      - name: Checkout sibling MechDfX repo for live Triad 1.2 E2E
         uses: actions/checkout@v4
         with:
           repository: test1card/mechdfx-skill
-          ref: v0.6.0
+          ref: v0.7.0
           path: _deps/mechdfx-skill
 
       - name: Install headless OpenGL runtime libraries for OCCT/FreeCAD
@@ -118,12 +118,15 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
 
-      - name: Build Lean 4 and run full pytest suite + public Triad 1.1 E2E demo
+      - name: Build Lean 4 and run full pytest suite + public Triad 1.2 E2E demo
         env:
           FEMIS_SCRIPTS_DIR: ${{ github.workspace }}/_deps/femis-skill/scripts
           MECHDFX_SCRIPTS_DIR: ${{ github.workspace }}/_deps/mechdfx-skill/scripts
+          TRIAD_INTEGRATION_CI: "1"
           QT_QPA_PLATFORM: offscreen
         run: |
+          cmp -s engcert/quantity_catalog.json _deps/femis-skill/scripts/quantity_catalog.json
+          cmp -s engcert/quantity_catalog.json _deps/mechdfx-skill/schemas/quantity_catalog.json
           lake build
           python -m pytest tests/ -rs -v
           python examples/triad_cryo_shield_demo/run_demo.py
