@@ -163,13 +163,14 @@ inductive VcrmOp where
   | eq
   | within
   | nonNumeric
+  | unsupported
   deriving Repr, DecidableEq
 
 /-- Triad 1.2 §1 + Addendum 1.2.1 §A4: Stage-aware VCRM entry mirrored from `triadRequirements` into the Lean Charter.
     Every mandatory (non-excluded) entry MUST be semantically implied by its bound executable Lean
-    `Requirement`(s) (matching mode, compatible metric, and equal-or-tighter operator/bound) AND MUST
-    have `importedAnalysisFailed = false` and `experimentalFailed = false`. Excluded entries MUST provide
-    a non-blank `exclusionReason`. -/
+    `Requirement`(s) (matching mode, target object, compatible metric, and equal-or-tighter operator/bound)
+    AND MUST have `importedAnalysisFailed = false` and `experimentalFailed = false`. Excluded entries MUST
+    provide a non-blank `exclusionReason`. -/
 structure VcrmEntry where
   reqId                  : String
   mode                   : String
@@ -185,6 +186,7 @@ structure VcrmEntry where
   criterionTolNum        : Nat := 0
   criterionTolDen        : Nat := 1
   ownerTool              : String := ""
+  targetObject           : String := ""
   deriving Repr, DecidableEq
 
 /-- True iff Charter `Requirement r` is bound to VCRM ID `vcrmId` (direct ID match or explicit `vcrmBindings`). -/
@@ -192,10 +194,43 @@ def reqCoversVcrmId (bindings : List (String × List String)) (r : Requirement) 
   r.id == vcrmId ||
   bindings.any (fun p => p.1 == r.id && p.2.contains vcrmId)
 
+/-- Helper: extract solver `(mode, runId)` from a solver-run Charter requirement. -/
+def reqModeRunOpt : Requirement → Option (String × String)
+  | .runParity _ m rid _ _ _ _
+  | .runLowerBound _ m rid _ _
+  | .runUpperBound _ m rid _ _
+  | .runUnitSystem _ m rid _
+  | .submodelMassParity _ m rid _ _
+  | .intervalUpperBound _ m rid _ _ _
+  | .intervalLowerBound _ m rid _ _ _
+  | .gciConverged _ m _ rid _ _ _ _ => some (m, rid)
+  | _ => none
+
+/-- Helper: extract `(mode, clearanceId)` from a workingClearance Charter requirement. -/
+def reqModeWcOpt : Requirement → Option (String × String)
+  | .workingClearance _ m cid _ _ _ _ _ _ _ _ _ _ _ => some (m, cid)
+  | _ => none
+
+/-- Helper: extract `(mode, packageId)` from an rkdPackage Charter requirement. -/
+def reqModeRkdOpt : Requirement → Option (String × String)
+  | .rkdPackage _ m pid _ => some (m, pid)
+  | _ => none
+
+/-- Helper: extract `(mode, artifactId)` from an artifactBound Charter requirement. -/
+def reqModeArtOpt : Requirement → Option (String × String)
+  | .artifactBound _ m aid _ _ _ => some (m, aid)
+  | _ => none
+
+/-- Helper: extract `(mode, checkId)` from an externalCheckPassed Charter requirement. -/
+def reqModeExtOpt : Requirement → Option (String × String)
+  | .externalCheckPassed _ m cid _ _ _ _ _ _ => some (m, cid)
+  | _ => none
+
 /-- True iff `Requirement r` checks a compatible mode and metric for `VcrmEntry e` (forbids smuggling
-    wrong-mode or `runUnitSystem` predicates into `coversVcrmIds`). -/
+    wrong-mode, `unsupported`, or `runUnitSystem` predicates into `coversVcrmIds`). -/
 def reqCompatibleWithVcrm (r : Requirement) (e : VcrmEntry) : Bool :=
-  match r with
+  if e.criterionOp == .unsupported then false
+  else match r with
   | .runUpperBound _ m _ met _
   | .runLowerBound _ m _ met _
   | .runParity _ m _ met _ _ _
@@ -296,37 +331,10 @@ def reqSemanticallyImpliesVcrm (r : Requirement) (e : VcrmEntry) : Bool :=
   if !reqCompatibleWithVcrm r e then false
   else match e.criterionOp with
   | .nonNumeric => true
+  | .unsupported => false
   | .le | .lt => reqImpliesUpperForVcrm r e
   | .ge | .gt => reqImpliesLowerForVcrm r e
   | .eq | .within => reqImpliesLowerForVcrm r e && reqImpliesUpperForVcrm r e
-
-/-- Addendum 1.2.1 §A4: True iff `reqs` bound to `e.reqId` are non-empty, ALL compatible in mode & metric,
-    and their conjunction mathematically implies `e`'s criterion (supports single-predicate tightening
-    and genuine 1-to-many lower+upper conjunction for `==`/`within`!). -/
-def vcrmCoveredSemantically (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) : Bool :=
-  let bound := reqs.filter (fun r => reqCoversVcrmId bindings r e.reqId)
-  (!bound.isEmpty) &&
-  bound.all (fun r => reqCompatibleWithVcrm r e) &&
-  (bound.any (fun r => reqSemanticallyImpliesVcrm r e) ||
-   ((e.criterionOp == .eq || e.criterionOp == .within) &&
-    bound.any (fun r => reqImpliesLowerForVcrm r e) &&
-    bound.any (fun r => reqImpliesUpperForVcrm r e)))
-
-/-- Triad 1.2 §1 + Addendum 1.2.1 §A4 mandatory semantic VCRM coverage predicate
-    (closes Astra §1.2 unbound VCRM loophole AND Astra E1 wrong-mode/weakened-limit binding loophole!). -/
-def VcrmEntryValid (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) : Prop :=
-  e.reqId ≠ "" ∧
-  e.experimentalFailed = false ∧
-  if e.excluded = true then
-    hasNonBlankChar e.exclusionReason = true
-  else
-    e.importedAnalysisFailed = false ∧
-    vcrmCoveredSemantically reqs bindings e = true ∧
-    (∃ r ∈ reqs, reqCoversVcrmId bindings r e.reqId = true)
-
-instance (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) :
-    Decidable (VcrmEntryValid reqs bindings e) := by
-  unfold VcrmEntryValid; infer_instance
 
 /-- Stage 1: Frozen Charter (stored & hashed separately from evidence/extraction manifests). -/
 structure Charter where
@@ -971,13 +979,97 @@ def ModeHasRequirement (reqs : List Requirement) (ms : ModeSpec) : Prop :=
 instance (reqs : List Requirement) (ms : ModeSpec) : Decidable (ModeHasRequirement reqs ms) := by
   unfold ModeHasRequirement; infer_instance
 
+/-- Addendum 1.2.1 §A4 (Round 2 E1): Verify target-object identity between a VCRM row and a covering
+    Charter `Requirement` across both `reqs` and `p` (`EvidencePackage`):
+    - If `e.targetObject` matches any known ID in that entity family -> require exact ID match (`objId == e.targetObject`).
+    - If `e.targetObject` is a free-text label AND `>1` distinct IDs exist in `e.mode` -> fail closed (ambiguous target!). -/
+def reqTargetMatchesVcrm (p : EvidencePackage) (reqs : List Requirement) (r : Requirement) (e : VcrmEntry) : Bool :=
+  let tgt := e.targetObject
+  if tgt == "" then false
+  else
+    let allRuns : List String := (p.runs.map (·.runId)) ++ (reqs.filterMap (fun q => (reqModeRunOpt q).map Prod.snd))
+    let modeRuns : List String :=
+      ((p.runs.filter (fun rn => rn.mode == e.mode)).map (·.runId)) ++
+      (reqs.filterMap (fun q => match reqModeRunOpt q with | some (m, rid) => if m == e.mode then some rid else none | none => none))
+    let allWcs : List String := (p.workingClearances.map (·.clearanceId)) ++ (reqs.filterMap (fun q => (reqModeWcOpt q).map Prod.snd))
+    let modeWcs : List String :=
+      ((p.workingClearances.filter (fun w => w.fem.mode == e.mode)).map (·.clearanceId)) ++
+      (reqs.filterMap (fun q => match reqModeWcOpt q with | some (m, cid) => if m == e.mode then some cid else none | none => none))
+    let allRkds : List String := (p.rkdPackages.map (·.packageId)) ++ (reqs.filterMap (fun q => (reqModeRkdOpt q).map Prod.snd))
+    let modeRkds : List String :=
+      (reqs.filterMap (fun q => match reqModeRkdOpt q with | some (m, pid) => if m == e.mode then some pid else none | none => none)) ++
+      (p.rkdPackages.map (·.packageId))
+    let allArts : List String := (p.artifacts.map (·.artifactId)) ++ (reqs.filterMap (fun q => (reqModeArtOpt q).map Prod.snd))
+    let modeArts : List String :=
+      ((p.artifacts.filter (fun a => a.mode == e.mode)).map (·.artifactId)) ++
+      (reqs.filterMap (fun q => match reqModeArtOpt q with | some (m, aid) => if m == e.mode then some aid else none | none => none))
+    let allExts : List String := (p.externalChecks.map (·.checkId)) ++ (reqs.filterMap (fun q => (reqModeExtOpt q).map Prod.snd))
+    let modeExts : List String :=
+      (reqs.filterMap (fun q => match reqModeExtOpt q with | some (m, cid) => if m == e.mode then some cid else none | none => none))
+    match r with
+    | .runUpperBound _ _ rid _ _
+    | .runLowerBound _ _ rid _ _
+    | .runParity _ _ rid _ _ _ _
+    | .intervalUpperBound _ _ rid _ _ _
+    | .intervalLowerBound _ _ rid _ _ _
+    | .gciConverged _ _ _ rid _ _ _ _ =>
+        if rid == tgt then true
+        else if allRuns.contains tgt then false
+        else !(modeRuns.any (fun other => other != rid))
+    | .workingClearance _ _ cid srid _ _ _ _ _ _ _ _ _ _ =>
+        if cid == tgt || (srid != "" && srid == tgt) then true
+        else if allWcs.contains tgt || allRuns.contains tgt then false
+        else !(modeWcs.any (fun other => other != cid))
+    | .rkdPackage _ _ pid _ =>
+        if pid == tgt then true
+        else if allRkds.contains tgt then false
+        else !(modeRkds.any (fun other => other != pid))
+    | .artifactBound _ _ aid _ _ _ =>
+        if aid == tgt then true
+        else if allArts.contains tgt then false
+        else !(modeArts.any (fun other => other != aid))
+    | .externalCheckPassed _ _ cid _ _ _ _ _ _ =>
+        if cid == tgt then true
+        else if allExts.contains tgt then false
+        else !(modeExts.any (fun other => other != cid))
+    | .cadUpperBound _ _ _
+    | .cadLowerBound _ _ _ => true
+    | _ => false
+
+/-- Addendum 1.2.1 §A4 (Round 2 E1): True iff `reqs` bound to `e.reqId` are non-empty, ALL match mode,
+    target object, and metric, and their conjunction mathematically implies `e`'s criterion. -/
+def vcrmCoveredSemantically (p : EvidencePackage) (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) : Bool :=
+  let bound := reqs.filter (fun r => reqCoversVcrmId bindings r e.reqId)
+  (!bound.isEmpty) &&
+  bound.all (fun r => reqCompatibleWithVcrm r e && reqTargetMatchesVcrm p reqs r e) &&
+  (bound.any (fun r => reqSemanticallyImpliesVcrm r e) ||
+   ((e.criterionOp == .eq || e.criterionOp == .within) &&
+    bound.any (fun r => reqImpliesLowerForVcrm r e) &&
+    bound.any (fun r => reqImpliesUpperForVcrm r e)))
+
+/-- Triad 1.2 §1 + Addendum 1.2.1 §A4 mandatory semantic VCRM coverage predicate
+    (closes unbound VCRM, wrong-mode/weakened-limit, AND wrong-target-object loopholes!). -/
+def VcrmEntryValid (p : EvidencePackage) (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) : Prop :=
+  e.reqId ≠ "" ∧
+  e.experimentalFailed = false ∧
+  if e.excluded = true then
+    hasNonBlankChar e.exclusionReason = true
+  else
+    e.importedAnalysisFailed = false ∧
+    vcrmCoveredSemantically p reqs bindings e = true ∧
+    (∃ r ∈ reqs, reqCoversVcrmId bindings r e.reqId = true)
+
+instance (p : EvidencePackage) (reqs : List Requirement) (bindings : List (String × List String)) (e : VcrmEntry) :
+    Decidable (VcrmEntryValid p reqs bindings e) := by
+  unfold VcrmEntryValid; infer_instance
+
 /-- MASTER QUALIFICATION PROPOSITION (v4.5 / Triad 1.2). -/
 def QualifiedPackage (c : Charter) (p : EvidencePackage) : Prop :=
   c.requirements ≠ [] ∧
   allDistinctList (c.requirements.map Requirement.id) ∧
   c.failedExperimentalReqs = [] ∧
   allDistinctList (c.vcrmEntries.map (·.reqId)) ∧
-  (∀ e ∈ c.vcrmEntries, VcrmEntryValid c.requirements c.vcrmBindings e) ∧
+  (∀ e ∈ c.vcrmEntries, VcrmEntryValid p c.requirements c.vcrmBindings e) ∧
   (∀ ms ∈ c.requiredModes, ModeHasRequirement c.requirements ms) ∧
   CadIntegrity c p.cad ∧
   allDistinctList (p.runs.map (·.runId)) ∧
@@ -1005,7 +1097,7 @@ def PackageIndeterminate (c : Charter) (p : EvidencePackage) : Prop :=
   allDistinctList (c.requirements.map Requirement.id) ∧
   c.failedExperimentalReqs = [] ∧
   allDistinctList (c.vcrmEntries.map (·.reqId)) ∧
-  (∀ e ∈ c.vcrmEntries, VcrmEntryValid c.requirements c.vcrmBindings e) ∧
+  (∀ e ∈ c.vcrmEntries, VcrmEntryValid p c.requirements c.vcrmBindings e) ∧
   (∀ ms ∈ c.requiredModes, ModeHasRequirement c.requirements ms) ∧
   CadIntegrity c p.cad ∧
   allDistinctList (p.runs.map (·.runId)) ∧
@@ -1142,8 +1234,8 @@ def diagnosePackage (c : Charter) (p : EvidencePackage) : List String :=
     (checkObligation (c.failedExperimentalReqs = [])
       s!"[CHARTER/HARDWARE] Failed physical hardware test(s): {c.failedExperimentalReqs}") ++
     (checkObligation (allDistinctList (c.vcrmEntries.map (·.reqId))) "[CHARTER/VCRM] Duplicate VCRM requirement IDs") ++
-    (checkAll c.vcrmEntries (VcrmEntryValid c.requirements c.vcrmBindings) fun e =>
-      s!"[CHARTER/VCRM/{e.reqId}] Uncovered, invalidly excluded, or failed VCRM requirement (mode={e.mode}, stage={e.stage}, excluded={e.excluded}, importedFail={e.importedAnalysisFailed}, expFail={e.experimentalFailed})") ++
+    (checkAll c.vcrmEntries (VcrmEntryValid p c.requirements c.vcrmBindings) fun e =>
+      s!"[CHARTER/VCRM/{e.reqId}] Uncovered, mismatched target/criterion, unsupported metric, invalidly excluded, or failed VCRM requirement (mode={e.mode}, target={e.targetObject}, op={repr e.criterionOp}, stage={e.stage}, excluded={e.excluded}, importedFail={e.importedAnalysisFailed}, expFail={e.experimentalFailed})") ++
     (checkAll c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
       s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   let cadErrs :=
@@ -1206,7 +1298,7 @@ theorem qualified_covers_all_mandatory_vcrm_ids (c : Charter) (p : EvidencePacka
     (hmand : e.excluded = false) :
     e.importedAnalysisFailed = false ∧
     e.experimentalFailed = false ∧
-    vcrmCoveredSemantically c.requirements c.vcrmBindings e = true ∧
+    vcrmCoveredSemantically p c.requirements c.vcrmBindings e = true ∧
     ∃ r ∈ c.requirements, reqCoversVcrmId c.vcrmBindings r e.reqId = true ∧ RequirementSatisfied p r := by
   have hv := h.2.2.2.2.1 e he
   unfold VcrmEntryValid at hv
@@ -1597,8 +1689,8 @@ theorem diagnose_iff_qualified (c : Charter) (p : EvidencePackage) :
             (checkObligation_nil_iff (c.failedExperimentalReqs = [])
               s!"[CHARTER/HARDWARE] Failed physical hardware test(s): {c.failedExperimentalReqs}"))
           (checkObligation_nil_iff (allDistinctList (c.vcrmEntries.map (·.reqId))) "[CHARTER/VCRM] Duplicate VCRM requirement IDs"))
-        (checkAll_nil_iff c.vcrmEntries (VcrmEntryValid c.requirements c.vcrmBindings) fun e =>
-          s!"[CHARTER/VCRM/{e.reqId}] Uncovered, invalidly excluded, or failed VCRM requirement (mode={e.mode}, stage={e.stage}, excluded={e.excluded}, importedFail={e.importedAnalysisFailed}, expFail={e.experimentalFailed})"))
+        (checkAll_nil_iff c.vcrmEntries (VcrmEntryValid p c.requirements c.vcrmBindings) fun e =>
+          s!"[CHARTER/VCRM/{e.reqId}] Uncovered, mismatched target/criterion, unsupported metric, invalidly excluded, or failed VCRM requirement (mode={e.mode}, target={e.targetObject}, op={repr e.criterionOp}, stage={e.stage}, excluded={e.excluded}, importedFail={e.importedAnalysisFailed}, expFail={e.experimentalFailed})"))
       (checkAll_nil_iff c.requiredModes (ModeHasRequirement c.requirements) fun ms =>
         s!"[CHARTER/MODE] Required {repr ms.kind} mode '{ms.name}' has no matching verification requirement")
   have hcad :=

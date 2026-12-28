@@ -5914,3 +5914,84 @@ def test_rt45_astra_triad12_signoff_e1_e2_x1_f2_p1(tmp_path: Path):
     ev3["rkdPackages"] = [rec_an]
     rep_an = verify_package(ch_rkd, ev3)
     assert rep_an["outcome"] == "PROVED" and rep_an["verdict"] == "GO" and check_package_outcome(ch_rkd, ev3)[0] == "PROVED"
+
+    # --- Round-2 E1 (exact Astra target.py reproducer): target_object <-> runId disambiguation! ---
+    import subprocess
+    mf_2run = json.loads(beam_mf_path.read_text(encoding="utf-8"))
+    mf_2run["runs"].append({k: (v.replace("fine", "coarse") if isinstance(v, str) else v) for k, v in mf_2run["runs"][0].items()})
+    for grp in [mf_2run["geometry"], *mf_2run["runs"], *mf_2run["gciStudies"]]:
+        for k, v in list(grp.items()):
+            if isinstance(v, str) and v.startswith(".."):
+                grp[k] = str((beam_dir / v).resolve())
+    mf_2run_p = tmp_path / "objs_mf.json"
+    mf_2run_p.write_text(json.dumps(mf_2run, indent=2), encoding="utf-8")
+
+    # 1. target_object="beam_static_fine", limit=3786, bound to beam_static_coarse (3784 um) -> INCOMPLETE / REFUTED!
+    # 2. target_object="beam_static_fine", limit=3786, bound to beam_static_fine (3792 um) -> COMPLETE / REFUTED (3792 > 3786)!
+    # 3. target_object="beam_static_fine", limit=4000, bound to beam_static_fine (3792 um) -> COMPLETE / PROVED / GO!
+    # 4. Free-text target_object="Beam" with 2 distinct runs in static_500N -> ambiguous -> INCOMPLETE / REFUTED!
+    for tag_r2, tgt_obj, run_id_bind, lim_r2, want_out_r2, want_cov_r2 in (
+        ("wrong_run_coarse", "beam_static_fine", "beam_static_coarse", 3786, "REFUTED", "INCOMPLETE"),
+        ("right_run_fine_fail", "beam_static_fine", "beam_static_fine", 3786, "REFUTED", "COMPLETE"),
+        ("right_run_fine_go", "beam_static_fine", "beam_static_fine", 4000, "PROVED", "COMPLETE"),
+        ("ambiguous_free_text", "Beam", "beam_static_coarse", 4000, "REFUTED", "INCOMPLETE"),
+    ):
+        ch_r2 = copy.deepcopy(beam_ch)
+        ch_r2["requirements"][3].update({"runId": run_id_bind, "maxVal": lim_r2, "coversVcrmIds": ["EXTRA"]})
+        ch_r2["triadRequirements"] = [{
+            "schema": "triad_requirement.v1",
+            "id": "EXTRA",
+            "statement": "Fine mesh tip deflection limit",
+            "source_ref": "TZ",
+            "mode": "static_500N",
+            "target_object": tgt_obj,
+            "verification_method": "analysis",
+            "owner_tool": "femis",
+            "criterion": {"metric": "max_disp_um", "op": "<=", "limit": float(lim_r2), "unit": "um"},
+            "depends_on": [],
+            "analysis_status": "PENDING",
+            "experimental_status": "NOT_REQUIRED",
+        }]
+        ch_r2_p = tmp_path / f"r2_{tag_r2}.json"
+        ev_r2_p = tmp_path / f"r2_{tag_r2}_ev.json"
+        ch_r2_p.write_text(json.dumps(ch_r2, indent=2), encoding="utf-8")
+        rep_r2 = audit_project(ch_r2_p, mf_2run_p, out_evidence=ev_r2_p)
+        assert rep_r2["outcome"] == want_out_r2 and rep_r2["kernel_verified"] is True, (tag_r2, rep_r2)
+        assert rep_r2["coverage_status"] == want_cov_r2, (tag_r2, rep_r2)
+        if want_cov_r2 == "INCOMPLETE":
+            assert rep_r2["uncovered_vcrm_ids"] == ["EXTRA"], (tag_r2, rep_r2)
+        ev_r2 = json.loads(ev_r2_p.read_text(encoding="utf-8"))["evidence"]
+        rep_r2_v = verify_package(ch_r2, ev_r2)
+        assert rep_r2_v["outcome"] == want_out_r2 and rep_r2_v["kernel_verified"] is True, (tag_r2, rep_r2_v)
+        assert check_package_outcome(ch_r2, ev_r2)[0] == want_out_r2, tag_r2
+
+    # --- Round-2 P1: dimensionally valid but non-convertible metric `eps_3d_max_mw/mW` -> structured REFUTED (no raw traceback!) ---
+    for st_p1 in ("FAIL", "PASS"):
+        ch_p1 = copy.deepcopy(beam_ch)
+        ch_p1["triadRequirements"] = [{
+            "schema": "triad_requirement.v1",
+            "id": "EXTRA_UNSUP",
+            "statement": "Non-canonical metric with valid mW unit",
+            "source_ref": "TZ",
+            "mode": "static_500N",
+            "target_object": "beam_static_fine",
+            "verification_method": "analysis",
+            "owner_tool": "femis",
+            "criterion": {"metric": "eps_3d_max_mw", "op": "<=", "limit": 10.0, "unit": "mW"},
+            "depends_on": [],
+            "analysis_status": st_p1,
+            "experimental_status": "NOT_REQUIRED",
+        }]
+        ch_p1_p = tmp_path / f"r2_p1_{st_p1}.json"
+        ch_p1_p.write_text(json.dumps(ch_p1, indent=2), encoding="utf-8")
+        cli_proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "eng-cert"), "audit", "--charter", str(ch_p1_p), "--manifest", str(beam_mf_path), "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert cli_proc.returncode == 2, (st_p1, cli_proc.returncode, cli_proc.stdout, cli_proc.stderr)
+        assert "Traceback" not in cli_proc.stderr, cli_proc.stderr
+        cli_json = json.loads(cli_proc.stdout)
+        assert cli_json["outcome"] == "REFUTED" and cli_json["verdict"] == "NO-GO" and cli_json["kernel_verified"] is True, cli_json
+        assert cli_json["coverage_status"] == "INCOMPLETE" and cli_json["uncovered_vcrm_ids"] == ["EXTRA_UNSUP"], cli_json
+        assert any("EXTRA_UNSUP" in ob for ob in cli_json["open_obligations"]), cli_json["open_obligations"]
+        assert check_package_outcome(ch_p1, ev_r2)[0] == "REFUTED"

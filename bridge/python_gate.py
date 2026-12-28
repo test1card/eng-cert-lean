@@ -1163,7 +1163,7 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
         from engcert.requirements import build_vcrm_coverage_data, vcrm_entry_semantically_covered
 
         try:
-            vcrm_cov = build_vcrm_coverage_data(charter)
+            vcrm_cov = build_vcrm_coverage_data(charter, evidence=pkg)
         except Exception as exc:
             errs.append(f"[VCRM/SCHEMA] {exc}")
         else:
@@ -1182,7 +1182,7 @@ def _check_integrity(charter: dict[str, Any], pkg: dict[str, Any]) -> list[str]:
                 else:
                     if ve["importedAnalysisFailed"]:
                         errs.append(f"[VCRM/{tid}] Imported analysis_status failed")
-                    if not vcrm_entry_semantically_covered(reqs, vcrm_cov["vcrmBindings"], ve):
+                    if not vcrm_entry_semantically_covered(reqs, vcrm_cov["vcrmBindings"], ve, evidence=pkg):
                         errs.append(f"[VCRM/{tid}] Mandatory VCRM entry not semantically implied by bound Charter requirement(s)")
             if not _all_distinct(seen_tids):
                 errs.append("[VCRM] Duplicate triadRequirements id")

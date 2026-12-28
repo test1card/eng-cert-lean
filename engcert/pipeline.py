@@ -829,7 +829,7 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
     exts_body = ",\n".join(ext_lines)
     wcs_body = ",\n".join(wc_lines)
     failed_hw_reqs = collect_failed_experimental_reqs(charter)
-    vcrm_data = build_vcrm_coverage_data(charter)
+    vcrm_data = build_vcrm_coverage_data(charter, evidence=pkg)
     vcrm_entries_lean = ",\n    ".join(
         f"{{ reqId := {_lean_str(e['reqId'])}, mode := {_lean_str(e['mode'])}, stage := {_lean_str(e['stage'])}, "
         f"excluded := {_lean_bool(e['excluded'])}, exclusionReason := {_lean_str(e['exclusionReason'])}, "
@@ -841,7 +841,8 @@ def render_lean_defs(charter: dict[str, Any], pkg: dict[str, Any], *, charter_sh
         f"criterionLimitDen := {_lean_nat(e['criterionLimitDen'])}, "
         f"criterionTolNum := {_lean_nat(e['criterionTolNum'])}, "
         f"criterionTolDen := {_lean_nat(e['criterionTolDen'])}, "
-        f"ownerTool := {_lean_str(e['ownerTool'])} }}"
+        f"ownerTool := {_lean_str(e['ownerTool'])}, "
+        f"targetObject := {_lean_str(e['targetObject'])} }}"
         for e in vcrm_data["vcrmEntries"]
     )
     vcrm_bindings_lean = ", ".join(
@@ -990,7 +991,7 @@ def verify_package(
     _ensure_spec_built(env)
     defs = render_lean_defs(charter, pkg, charter_sha256=charter_sha256)
     comp_warnings = compute_completeness_warnings(charter)
-    vcrm_cov = build_vcrm_coverage_data(charter)
+    vcrm_cov = build_vcrm_coverage_data(charter, evidence=pkg)
     hw_test_status = compute_hardware_test_status(charter)
 
     def _finalize(rep: dict[str, Any]) -> dict[str, Any]:

@@ -1279,18 +1279,25 @@ _VCRM_OP_TO_LEAN = {
 
 
 def _normalize_vcrm_criterion_for_lean(treq: dict[str, Any]) -> dict[str, Any]:
-    """Addendum 1.2.1 §A4: Convert a validated `triad_requirement.v1` criterion into exact rational
+    """Addendum 1.2.1 §A4 + Round-2 P1: Convert a validated `triad_requirement.v1` criterion into exact rational
     `(criterionMetric, criterionOp, criterionLimitNum, criterionLimitDen, criterionTolNum, criterionTolDen)`
-    for Lean 4 kernel & Python oracle verification."""
+    for Lean 4 kernel & Python oracle verification.
+    Dimensional mismatches STILL raise `ValueError` fail-closed via `validate_metric_unit_dimension`;
+    dimensionally valid but unregistered/non-convertible metrics (e.g. `eps_3d_max_mw/mW`) return
+    `criterionOp='unsupported'` so `audit --json` / `verify_package` / `python_gate` emit a structured
+    `REFUTED / NO-GO` with `kernel_verified=True` instead of a raw Python traceback."""
     crit = treq["criterion"]
     m_raw = str(crit["metric"]).strip()
     u_raw = str(crit["unit"]).strip()
     op_raw = str(crit["op"])
     lim_raw = crit["limit"]
+    # Always enforce strict quantity_catalog.v1.2 dimensional check first!
+    validate_metric_unit_dimension(m_raw, u_raw, context=f"triad_requirement[{treq['id']}] ")
     try:
         m_key, lim_frac = _convert_criterion_to_charter_frac(m_raw, u_raw, lim_raw)
     except ValueError:
-        # Only generic dimensionless inspection metrics without a physical unit may fall back to `nonNumeric`.
+        # Generic dimensionless inspection metrics without a physical unit map to `nonNumeric` (for RKD/externalCheck);
+        # any other unregistered metric name with a valid physical unit maps to `unsupported` (never raw traceback!).
         if u_raw == "dimensionless" and m_raw not in ("buckling_sf_milli", "min_signed_buckling_sf_milli", "buckling_factor_1", "gci_fine_ratio"):
             return {
                 "criterionMetric": m_raw,
@@ -1300,7 +1307,14 @@ def _normalize_vcrm_criterion_for_lean(treq: dict[str, Any]) -> dict[str, Any]:
                 "criterionTolNum": 0,
                 "criterionTolDen": 1,
             }
-        raise
+        return {
+            "criterionMetric": m_raw,
+            "criterionOp": "unsupported",
+            "criterionLimitNum": 0,
+            "criterionLimitDen": 1,
+            "criterionTolNum": 0,
+            "criterionTolDen": 1,
+        }
     tol_frac = Fraction(0)
     if op_raw == "within":
         exp_abs = Fraction(0)
@@ -1324,6 +1338,8 @@ def _req_compatible_with_vcrm_entry(req: dict[str, Any], entry: dict[str, Any]) 
     """1:1 Python mirror of Lean `EngCert.reqCompatibleWithVcrm`."""
     t = req.get("type")
     op = entry["criterionOp"]
+    if op == "unsupported":
+        return False
     m_v = entry["mode"]
     met_v = entry["criterionMetric"]
     if t in ("runUpperBound", "runLowerBound", "runParity", "intervalUpperBound", "intervalLowerBound", "artifactBound"):
@@ -1344,6 +1360,126 @@ def _req_compatible_with_vcrm_entry(req: dict[str, Any], entry: dict[str, Any]) 
             and owner == entry.get("ownerTool")
             and (str(req.get("mode") or "") == m_v or scope in ("ssot_bom", "dfm_inspection", "tolerance_bearing"))
         )
+    return False
+
+
+def _req_target_matches_vcrm_entry(
+    req: dict[str, Any],
+    entry: dict[str, Any],
+    charter_reqs: list[dict[str, Any]],
+    evidence: dict[str, Any] | None = None,
+) -> bool:
+    """Addendum 1.2.1 §A4 (Round 2 E1): 1:1 Python mirror of Lean `EngCert.reqTargetMatchesVcrm`."""
+    tgt = str(entry.get("targetObject") or "").strip()
+    if not tgt:
+        return False
+    e_mode = str(entry.get("mode") or "")
+    ev = evidence if isinstance(evidence, dict) else {}
+
+    all_runs: set[str] = {str(rn.get("runId") or "") for rn in ev.get("runs", []) if isinstance(rn, dict) and rn.get("runId")}
+    mode_runs: set[str] = {
+        str(rn.get("runId") or "")
+        for rn in ev.get("runs", [])
+        if isinstance(rn, dict) and rn.get("runId") and str(rn.get("mode") or "") == e_mode
+    }
+    all_wcs: set[str] = {str(w.get("clearanceId") or "") for w in ev.get("workingClearances", []) if isinstance(w, dict) and w.get("clearanceId")}
+    mode_wcs: set[str] = {
+        str(w.get("clearanceId") or "")
+        for w in ev.get("workingClearances", [])
+        if isinstance(w, dict) and w.get("clearanceId") and str((w.get("fem") or {}).get("mode") or "") == e_mode
+    }
+    all_rkds: set[str] = {str(rk.get("packageId") or "") for rk in ev.get("rkdPackages", []) if isinstance(rk, dict) and rk.get("packageId")}
+    mode_rkds: set[str] = set(all_rkds)
+    all_arts: set[str] = {str(a.get("artifactId") or "") for a in ev.get("artifacts", []) if isinstance(a, dict) and a.get("artifactId")}
+    mode_arts: set[str] = {
+        str(a.get("artifactId") or "")
+        for a in ev.get("artifacts", [])
+        if isinstance(a, dict) and a.get("artifactId") and str(a.get("mode") or "") == e_mode
+    }
+    all_exts: set[str] = {str(ec.get("checkId") or "") for ec in ev.get("externalChecks", []) if isinstance(ec, dict) and ec.get("checkId")}
+    mode_exts: set[str] = set()
+
+    for q in charter_reqs:
+        if not isinstance(q, dict):
+            continue
+        qt = q.get("type")
+        qm = str(q.get("mode") or "")
+        if qt in ("runParity", "runLowerBound", "runUpperBound", "runUnitSystem", "submodelMassParity", "intervalUpperBound", "intervalLowerBound"):
+            rid_q = str(q.get("runId") or "")
+            if rid_q:
+                all_runs.add(rid_q)
+                if qm == e_mode:
+                    mode_runs.add(rid_q)
+        elif qt == "gciConverged":
+            rid_q = str(q.get("targetRunId") or "")
+            if rid_q:
+                all_runs.add(rid_q)
+                if qm == e_mode:
+                    mode_runs.add(rid_q)
+        elif qt == "workingClearance":
+            cid_q = str(q.get("clearanceId") or "")
+            if cid_q:
+                all_wcs.add(cid_q)
+                if qm == e_mode:
+                    mode_wcs.add(cid_q)
+        elif qt == "rkdPackage":
+            pid_q = str(q.get("packageId") or "")
+            if pid_q:
+                all_rkds.add(pid_q)
+                if qm == e_mode:
+                    mode_rkds.add(pid_q)
+        elif qt == "artifactBound":
+            aid_q = str(q.get("artifactId") or "")
+            if aid_q:
+                all_arts.add(aid_q)
+                if qm == e_mode:
+                    mode_arts.add(aid_q)
+        elif qt == "externalCheckPassed":
+            cid_q = str(q.get("checkId") or "")
+            if cid_q:
+                all_exts.add(cid_q)
+                if qm == e_mode:
+                    mode_exts.add(cid_q)
+
+    t = req.get("type")
+    if t in ("runUpperBound", "runLowerBound", "runParity", "intervalUpperBound", "intervalLowerBound", "gciConverged"):
+        rid = str(req.get("targetRunId") if t == "gciConverged" else req.get("runId") or "")
+        if rid == tgt:
+            return True
+        if tgt in all_runs:
+            return False
+        return not any(other != rid for other in mode_runs)
+    if t == "workingClearance":
+        cid = str(req.get("clearanceId") or "")
+        srid = str(req.get("solverRunId") or "")
+        if cid == tgt or (srid and srid == tgt):
+            return True
+        if tgt in all_wcs or tgt in all_runs:
+            return False
+        return not any(other != cid for other in mode_wcs)
+    if t == "rkdPackage":
+        pid = str(req.get("packageId") or "")
+        if pid == tgt:
+            return True
+        if tgt in all_rkds:
+            return False
+        return not any(other != pid for other in mode_rkds)
+    if t == "artifactBound":
+        aid = str(req.get("artifactId") or "")
+        if aid == tgt:
+            return True
+        if tgt in all_arts:
+            return False
+        return not any(other != aid for other in mode_arts)
+    if t == "externalCheckPassed":
+        cid = str(req.get("checkId") or "")
+        if cid == tgt:
+            return True
+        if tgt in all_exts:
+            return False
+        return not any(other != cid for other in mode_exts)
+    if t in ("cadUpperBound", "cadLowerBound"):
+        return True
     return False
 
 
@@ -1476,8 +1612,10 @@ def vcrm_entry_semantically_covered(
     charter_reqs: list[dict[str, Any]],
     vcrm_bindings: list[tuple[str, list[str]]],
     entry: dict[str, Any],
+    *,
+    evidence: dict[str, Any] | None = None,
 ) -> bool:
-    """Addendum 1.2.1 §A4: 1:1 Python mirror of Lean `EngCert.vcrmCoveredSemantically`."""
+    """Addendum 1.2.1 §A4 (Round 2 E1): 1:1 Python mirror of Lean `EngCert.vcrmCoveredSemantically`."""
     tid = entry["reqId"]
     bind_map = {rid: set(cids) for rid, cids in vcrm_bindings}
     bound = [
@@ -1490,7 +1628,11 @@ def vcrm_entry_semantically_covered(
     ]
     if not bound:
         return False
-    if not all(_req_compatible_with_vcrm_entry(r, entry) for r in bound):
+    if not all(
+        _req_compatible_with_vcrm_entry(r, entry)
+        and _req_target_matches_vcrm_entry(r, entry, charter_reqs, evidence=evidence)
+        for r in bound
+    ):
         return False
     if any(_req_semantically_implies_vcrm(r, entry) for r in bound):
         return True
@@ -1502,7 +1644,11 @@ def vcrm_entry_semantically_covered(
     return False
 
 
-def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
+def build_vcrm_coverage_data(
+    charter: dict[str, Any],
+    *,
+    evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Triad 1.2 §1 + Addendum 1.2.1 §A4: Build Lean-ready `vcrmEntries`, `vcrmBindings`, and semantic coverage metadata."""
     raw_treqs = list(charter.get("triadRequirements") or [])
     raw_creqs = list(charter.get("requirements") or [])
@@ -1552,6 +1698,7 @@ def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
             "importedAnalysisFailed": imp_failed,
             "experimentalFailed": exp_failed,
             "ownerTool": treq["owner_tool"],
+            "targetObject": treq["target_object"],
             **crit_norm,
         }
         vcrm_entries.append(entry_obj)
@@ -1567,7 +1714,7 @@ def build_vcrm_coverage_data(charter: dict[str, Any]) -> dict[str, Any]:
             )
             if not excl_reason.strip():
                 excluded_blank_reason_ids.append(tid)
-        elif not vcrm_entry_semantically_covered(raw_creqs, vcrm_bindings, entry_obj):
+        elif not vcrm_entry_semantically_covered(raw_creqs, vcrm_bindings, entry_obj, evidence=evidence):
             uncovered_ids.append(tid)
 
     coverage_complete = (len(uncovered_ids) == 0) and (len(excluded_blank_reason_ids) == 0)
